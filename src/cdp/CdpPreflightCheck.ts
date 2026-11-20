@@ -507,26 +507,56 @@ function extractIdeVersion(userAgent: string | null, ide: string): string | null
   return match?.[1] ? `v${match[1]}` : null;
 }
 
+/** Infer which Electron IDE answered on the CDP port from its User-Agent. */
+function detectIdeFromUserAgent(userAgent: string | null): "cursor" | "windsurf" | "vscode" | "codex" | null {
+  if (!userAgent) {
+    return null;
+  }
+  if (/Windsurf\//i.test(userAgent)) {
+    return "windsurf";
+  }
+  if (/Cursor\//i.test(userAgent)) {
+    return "cursor";
+  }
+  // VS Code often exposes as "Code/" when Cursor/Windsurf are absent.
+  if (/\bCode\//i.test(userAgent)) {
+    return "vscode";
+  }
+  return null;
+}
+
 /**
  * Builds a compact, self-healing user-facing alert from a preflight report.
- * Each failure type includes a likely cause and actionable quick-fix.
- * Returns null if there are no issues worth reporting.
+ * Startup IM alerts skip "IDE not running yet" (common after login).
+ * Port conflicts (wrong IDE answering on the expected CDP URL) are always reported.
+ * Returns null if there are no issues worth notifying.
  */
 function buildPreflightAlert(report: PreflightReport): string | null {
-  const ideName = report.ide === "windsurf" ? "Windsurf" : report.ide === "vscode" ? "VS Code" : "Cursor";
-  const version = extractIdeVersion(report.connectivity.userAgent, ideName);
+  const ideName =
+    report.ide === "windsurf" ? "Windsurf" : report.ide === "vscode" ? "VS Code" : report.ide === "codex" ? "Codex" : "Cursor";
+  const version = extractIdeVersion(report.connectivity.userAgent, ideName === "VS Code" ? "Code" : ideName);
   const versionTag = version ? ` ${version}` : "";
-  const debugPort = report.ide === "windsurf" ? "9223" : report.ide === "vscode" ? "9224" : "9222";
+  const debugPort =
+    report.ide === "windsurf" ? "9223" : report.ide === "vscode" ? "9224" : report.ide === "codex" ? "9225" : "9222";
   const lines: string[] = [];
 
-  // --- CDP unreachable ---
+  // --- CDP unreachable: normal at boot before IDE is up — log only, do not spam IM ---
   if (!report.connectivity.reachable) {
-    lines.push(`⚠️ 桥接告警（${ideName}）：无法连接 CDP ${report.cdpUrl}`);
-    lines.push(`可能原因：${ideName} 未运行，或启动时没有加 --remote-debugging-port。`);
-    lines.push(`处理办法：用带远程调试的方式重新打开 ${ideName}：--remote-debugging-port=${debugPort}`);
-    if (report.ide === "cursor") {
-      lines.push(`  若 Windsurf 占用了同一端口也会冲突。`);
-    }
+    return null;
+  }
+
+  // --- Real conflict: something else is listening on this debug port ---
+  const actualIde = detectIdeFromUserAgent(report.connectivity.userAgent);
+  // Codex often shares a Cursor-like User-Agent; only flag clear cross-product collisions.
+  const conflicting =
+    Boolean(actualIde) &&
+    actualIde !== report.ide &&
+    !(report.ide === "codex" && actualIde === "cursor");
+  if (conflicting && actualIde) {
+    const actualName =
+      actualIde === "windsurf" ? "Windsurf" : actualIde === "vscode" ? "VS Code" : actualIde === "codex" ? "Codex" : "Cursor";
+    lines.push(`⚠️ 桥接告警：CDP ${report.cdpUrl} 被 ${actualName} 占用，当前目标却是 ${ideName}。`);
+    lines.push(`处理办法：关掉占用端口的应用，或用 --remote-debugging-port=${debugPort} 单独启动 ${ideName}。`);
     return lines.join("\n");
   }
 
@@ -663,7 +693,7 @@ export async function runStartupPreflightCheck(
       );
     }
 
-    // Notify users about issues via messaging platform
+    // Notify users only for actionable conflicts / selector issues (not "IDE offline at boot").
     const alert = buildPreflightAlert(report);
     if (alert && notifyUsers) {
       try {
@@ -676,12 +706,8 @@ export async function runStartupPreflightCheck(
     const chatOk = report.selectors.chatInput.matches > 0 && report.selectors.chatInput.hasVisible;
     return chatOk;
   } catch (error) {
+    // Keep unexpected failures in logs; avoid alarming users on every login boot.
     logger.warn({ error }, "CDP preflight check failed unexpectedly — bridge will attempt to run anyway");
-    if (notifyUsers) {
-      try {
-        await notifyUsers("CDP 预检意外失败，请查看 Courier 日志。");
-      } catch { /* best-effort */ }
-    }
     return false;
   }
 }

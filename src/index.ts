@@ -36,12 +36,14 @@ async function main(): Promise<void> {
     `${ideName} multi-platform bridge started (default=${config.bridgeIdeTarget}, port=${config.port}, adapters=${enabledAdapterNames().join(",")}; /targets lists every IDE window)`
   );
 
-  if (restarted) {
-    notificationHub.notifyAll("Courier 已重启并上线。").catch((error) => {
-      logger.warn({ error }, "Failed to send restart-online notify");
-    });
-  }
+  const startupNotice = restarted
+    ? "Courier 已重启并上线。"
+    : `Courier 已启动（${ideName}，端口 ${config.port}，适配器 ${enabledAdapterNames().join(",") || "无"}）。`;
+  notificationHub.notifyAll(startupNotice).catch((error) => {
+    logger.warn({ error }, "Failed to send startup notify");
+  });
 
+  // Preflight still runs and logs; IM alerts only for real conflicts / selector issues — not "IDE not up yet".
   runStartupPreflightCheck((msg) => notificationHub.notifyAll(msg)).catch(() => {});
 }
 
