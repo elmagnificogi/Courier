@@ -73,26 +73,49 @@ data class Task(val id: String, val target: String, val session: String, val tit
 data class Pc(val endpoint: Endpoint, val status: String = "正在连接", val online: Boolean = false, val code: String = "",
     val controlId: String = "", val controlOk: Boolean = false,
     val windows: List<Window> = emptyList(), val turns: Map<String,Turn> = emptyMap(), val tasks: List<Task> = emptyList(),
-    val sessions: Map<String,List<Session>> = emptyMap()) {
+    val sessions: Map<String,List<Session>> = emptyMap(),
+    val synced: Set<String> = emptySet(), val firstSnapshot: Boolean = false) {
+    // Cached views are for reading only. A new connection must confirm each target.
+    fun live(target: String) = online && target in synced && target in turns && windows.any { it.target == target }
+
+    fun disconnected(reason: String, discard: Boolean = false): Pc =
+        if (discard) Pc(endpoint, status = reason)
+        else copy(online = false, status = reason, code = "", synced = emptySet(), firstSnapshot = false,
+            sessions = emptyMap(), controlId = "", controlOk = false)
+
     fun update(m: JSONObject): Pc = when (m.getString("type")) {
         "ready" -> {
             require(m.getInt("v") == 1 && m.getString("pin") == endpoint.pin)
-            Pc(endpoint.copy(name = m.getString("name")), status = "在线", online = true)
+            copy(endpoint = endpoint.copy(name = m.getString("name")), status = "在线", online = true,
+                code = "", synced = emptySet(), firstSnapshot = true, sessions = emptyMap(),
+                controlId = "", controlOk = false)
         }
         "pending" -> copy(code = m.getString("code"), status = "待电脑确认")
         "controlResult" -> copy(controlId = m.getString("id"), controlOk = m.getBoolean("ok"))
         "windows" -> {
             val list = m.getJSONArray("windows").mapRows { Window(it.getString("target"), it.getString("ide"), it.getString("title")) }
-            copy(windows = list, turns = turns.filterKeys { id -> list.any { it.target == id } })
+            // A freshly started desktop sends an empty snapshot before discovery finishes.
+            if (firstSnapshot && list.isEmpty()) copy(firstSnapshot = false)
+            else {
+                val ids = list.map { it.target }.toSet()
+                copy(windows = list, turns = turns.filterKeys { it in ids }, synced = synced.intersect(ids),
+                    sessions = sessions.filterKeys { it in ids }, firstSnapshot = false)
+            }
         }
-        "view" -> Turn.read(m.getJSONObject("view")).let { copy(turns = turns + (it.target to it)) }
-        "unavailable" -> copy(turns = turns - m.getString("target"))
+        "view" -> Turn.read(m.getJSONObject("view")).let { turn ->
+            copy(turns = turns + (turn.target to turn), synced = synced + turn.target)
+        }
+        "unavailable" -> m.getString("target").let { target ->
+            copy(synced = synced - target, sessions = sessions - target)
+        }
         "sessions" -> copy(sessions = sessions + (m.getString("target") to m.getJSONArray("rows").mapRows {
             Session(it.getString("key"), it.getString("title"), it.getString("project"), it.getBoolean("selected"))
         }))
         "task" -> {
             val task = Task.read(m.getJSONObject("task"))
-            copy(tasks = (listOf(task) + tasks.filterNot { it.id == task.id }).sortedByDescending { it.at }.take(200))
+            val cached = tasks.find { it.id == task.id }
+            if (cached == task || (m.optBoolean("replay") && cached != null && cached.at > task.at)) this
+            else copy(tasks = (listOf(task) + tasks.filterNot { it.id == task.id }).sortedByDescending { it.at }.take(200))
         }
         else -> this
     }

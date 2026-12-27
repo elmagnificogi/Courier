@@ -1,19 +1,16 @@
 package io.courier.mobile
 
-import android.Manifest
-import android.content.Intent
-import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
@@ -76,7 +73,9 @@ fun Badge(label: String, attention: Boolean = false) {
 
 @Composable
 fun Home(app: CourierApp) {
-    var page by rememberSaveable { mutableStateOf(0) }
+    var page by rememberSaveable { mutableIntStateOf(0) }
+    var settingsOpen by rememberSaveable { mutableStateOf(false) }
+    val list = rememberLazyListState()
     var selected by rememberSaveable { mutableStateOf("") }
     var target by rememberSaveable { mutableStateOf("") }
     var remove by remember { mutableStateOf("") }
@@ -93,9 +92,10 @@ fun Home(app: CourierApp) {
         }.onFailure { app.note("无法识别配对信息，请使用 Courier 电脑端生成的二维码。") }
     }
     val scan = rememberLauncherForActivityResult(ScanContract()) { result -> result.contents?.let { bind(it) } }
-    fun startBackground() { app.startForegroundService(Intent(app, ConnectionService::class.java)) }
-    val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
-        if (it) startBackground() else app.note("允许通知后可开启后台连接和任务提醒。")
+    if (settingsOpen) {
+        BackHandler { settingsOpen = false }
+        SettingsScreen(app) { settingsOpen = false }
+        return
     }
     val current = app.pcs[selected]
     if (current != null && target.isNotEmpty()) {
@@ -116,13 +116,14 @@ fun Home(app: CourierApp) {
             Button(onClick = { pairing = true }, contentPadding = PaddingValues(horizontal = 14.dp)) {
                 Icon(Icons.Default.Add, null); Text("配对")
             }
+            IconButton({ settingsOpen = true }) { Icon(Icons.Default.Settings, "设置", tint = pine) }
         }
         Row(Modifier.padding(horizontal = 18.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             listOf("我的电脑", "任务记录").forEachIndexed { index, text ->
                 FilterChip(page == index, { page = index }, { Text(text) })
             }
         }
-        LazyColumn(Modifier.weight(1f).fillMaxWidth(), contentPadding = PaddingValues(16.dp),
+        LazyColumn(Modifier.weight(1f).fillMaxWidth(), state = list, contentPadding = PaddingValues(16.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)) {
             if (pcs.isEmpty()) item {
                 Column(Modifier.fillMaxWidth().background(Color(0xFF104B43), rounded).padding(24.dp)) {
@@ -139,7 +140,7 @@ fun Home(app: CourierApp) {
                 }
             }
             if (page == 0) items(pcs, key = { it.endpoint.pin }) { pc ->
-                DeviceCard(pc, { remove = pc.endpoint.pin }, { app.reconnect(pc.endpoint.pin) }) {
+                DeviceCard(pc, app.settings.hideIp, { remove = pc.endpoint.pin }, { app.reconnect(pc.endpoint.pin) }) {
                     selected = pc.endpoint.pin
                     target = it
                 }
@@ -149,25 +150,13 @@ fun Home(app: CourierApp) {
                 if (tasks.isEmpty() && pcs.isNotEmpty()) item { Label("还没有手机下发的任务。连接电脑后可同步最近记录。") }
                 items(tasks, key = { it.first.endpoint.pin + it.second.id }) { (pc, task) ->
                     TaskCard(task, pc.endpoint.name) {
-                        if (pc.online && pc.windows.any { it.target == task.target }) {
+                        if (pc.windows.any { it.target == task.target } && (pc.online || task.target in pc.turns)) {
                             selected = pc.endpoint.pin
                             target = task.target
                         } else app.note("原窗口已离线，仍可查看任务记录。")
                     }
                 }
             }
-        }
-        if (pcs.isNotEmpty()) Row(Modifier.fillMaxWidth().background(Color.White).padding(horizontal = 20.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically) {
-            Column(Modifier.weight(1f)) {
-                Text("后台连接", fontWeight = FontWeight.Medium)
-                Label(if (app.keep.value) "已开启任务提醒" else "关闭时，离开 APP 后会断开")
-            }
-            Switch(app.keep.value, { on ->
-                if (!on) app.stopService(Intent(app, ConnectionService::class.java))
-                else if (Build.VERSION.SDK_INT >= 33) permission.launch(Manifest.permission.POST_NOTIFICATIONS)
-                else startBackground()
-            })
         }
     }
 
@@ -192,13 +181,13 @@ fun Home(app: CourierApp) {
 }
 
 @Composable
-private fun DeviceCard(pc: Pc, remove: () -> Unit, reconnect: () -> Unit, open: (String) -> Unit) {
+private fun DeviceCard(pc: Pc, hideIp: Boolean, remove: () -> Unit, reconnect: () -> Unit, open: (String) -> Unit) {
     Column(Modifier.fillMaxWidth().background(Color.White, rounded).padding(16.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Box(Modifier.size(10.dp).background(if (pc.online) pine else Color(0xFFA8B6B3), CircleShape))
             Column(Modifier.padding(start = 10.dp).weight(1f)) {
                 Text(pc.endpoint.name, fontSize = 19.sp, fontWeight = FontWeight.SemiBold)
-                Label(pc.endpoint.host + "  ·  " + pc.status, if (pc.online) pine else muted)
+                Label(if (hideIp) pc.status else pc.endpoint.host + "  ·  " + pc.status, if (pc.online) pine else muted)
             }
             if (!pc.online && pc.code.isEmpty()) IconButton(reconnect) { Icon(Icons.Default.Refresh, "重连") }
             IconButton(remove) { Icon(Icons.Default.Close, "移除电脑", tint = muted) }
@@ -212,11 +201,12 @@ private fun DeviceCard(pc: Pc, remove: () -> Unit, reconnect: () -> Unit, open: 
                 else "未发现调试窗口，可使用 Codex 本机会话。部分 Cursor 版本禁止远程调试。",
                 modifier = Modifier.padding(top = 14.dp))
         }
-        if (pc.online) pc.windows.forEach { w ->
+        pc.windows.forEach { w ->
             val turn = pc.turns[w.target]
+            val live = pc.live(w.target)
             val task = pc.tasks.firstOrNull { it.target == w.target && it.session == turn?.session }
             HorizontalDivider(Modifier.padding(top = 12.dp), color = fog)
-            Row(Modifier.fillMaxWidth().clickable { open(w.target) }.padding(vertical = 12.dp),
+            Row(Modifier.fillMaxWidth().clickable(enabled = live || turn != null) { open(w.target) }.padding(vertical = 12.dp),
                 verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f).padding(end = 10.dp)) {
                     Label(when {
@@ -231,6 +221,8 @@ private fun DeviceCard(pc: Pc, remove: () -> Unit, reconnect: () -> Unit, open: 
                         Text(w.title, color = muted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
                 when {
+                    !live && turn != null -> Label("只读缓存")
+                    !pc.online -> Label("离线")
                     turn == null -> Label("读取中")
                     turn.minimized -> Label("已最小化")
                     turn.readOnly -> Label("只读")

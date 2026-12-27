@@ -1,0 +1,155 @@
+package io.courier.mobile
+
+import android.Manifest
+import android.content.Intent
+import android.content.SharedPreferences
+import android.net.Uri
+import android.os.Build
+import android.provider.Settings
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material3.*
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+
+data class AppSettings(
+    val hideIp: Boolean = false,
+    val followReplies: Boolean = true,
+    val background: Boolean = false,
+    val questionAlerts: Boolean = true,
+    val resultAlerts: Boolean = true,
+    val hideDetails: Boolean = false
+) {
+    fun save(prefs: SharedPreferences) {
+        prefs.edit().putBoolean("hideIp", hideIp).putBoolean("followReplies", followReplies)
+            .putBoolean("background", background).putBoolean("questionAlerts", questionAlerts)
+            .putBoolean("resultAlerts", resultAlerts).putBoolean("hideDetails", hideDetails).apply()
+    }
+
+    companion object {
+        fun load(prefs: SharedPreferences) = AppSettings(
+            hideIp = prefs.getBoolean("hideIp", false),
+            followReplies = prefs.getBoolean("followReplies", true),
+            background = prefs.getBoolean("background", false),
+            questionAlerts = prefs.getBoolean("questionAlerts", true),
+            resultAlerts = prefs.getBoolean("resultAlerts", true),
+            hideDetails = prefs.getBoolean("hideDetails", false)
+        )
+    }
+
+    fun alert(computer: String, title: String, status: String): TaskAlert? {
+        val question = status == "question"
+        if (question && !questionAlerts || !question && !resultAlerts) return null
+        val label = when (status) {
+            "question" -> "等待回答"
+            "ended" -> "任务已结束"
+            else -> statusText(status)
+        }
+        return if (hideDetails) TaskAlert("Courier", label) else TaskAlert(computer, "$title · $label")
+    }
+}
+
+data class TaskAlert(val title: String, val text: String)
+
+@Composable
+private fun SettingsGroup(title: String, content: @Composable ColumnScope.() -> Unit) {
+    Text(title, Modifier.padding(start = 8.dp, top = 18.dp, bottom = 8.dp),
+        color = pine, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+    Surface(color = Color.White, shape = rounded) { Column(content = content) }
+}
+
+@Composable
+private fun Option(title: String, description: String, checked: Boolean, enabled: Boolean = true,
+                   change: (Boolean) -> Unit) {
+    Row(Modifier.fillMaxWidth().toggleable(checked, enabled = enabled, role = Role.Switch, onValueChange = change)
+        .padding(horizontal = 18.dp, vertical = 14.dp), verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f).padding(end = 12.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            Text(title, color = if (enabled) ink else muted, fontWeight = FontWeight.Medium)
+            Label(description)
+        }
+        Switch(checked, onCheckedChange = null, enabled = enabled)
+    }
+}
+
+@Composable
+fun SettingsScreen(app: CourierApp, back: () -> Unit) {
+    val settings = app.settings
+    val context = LocalContext.current
+    val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) app.setBackground(true) else app.note("请在系统设置中允许 Courier 发送通知，再开启后台连接。")
+    }
+    Column(Modifier.fillMaxSize()) {
+        Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically) {
+            IconButton(back) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "返回") }
+            Text("设置", fontSize = 22.sp, fontWeight = FontWeight.Bold)
+        }
+        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState())
+            .padding(start = 16.dp, end = 16.dp, bottom = 28.dp)) {
+            SettingsGroup("显示") {
+                Option("隐藏 IP 地址", "电脑列表只显示名称和连接状态", settings.hideIp) {
+                    app.updateSettings(settings.copy(hideIp = it))
+                }
+                HorizontalDivider(Modifier.padding(horizontal = 18.dp), color = fog)
+                Option("自动跟随新回复", "对话有新内容时滚到最新，上滑阅读时暂停", settings.followReplies) {
+                    app.updateSettings(settings.copy(followReplies = it))
+                }
+            }
+            SettingsGroup("连接") {
+                val paired = app.hasPairedComputer
+                Option("后台连接", when {
+                    !paired -> "配对电脑后即可开启"
+                    settings.background -> "离开应用后保持同步，通知栏显示连接状态"
+                    else -> "离开应用约 15 秒后断开，回来时自动重连"
+                }, settings.background, enabled = paired) { on ->
+                    if (on && Build.VERSION.SDK_INT >= 33 && !app.canNotify())
+                        permission.launch(Manifest.permission.POST_NOTIFICATIONS)
+                    else app.setBackground(on)
+                }
+                if (settings.background) {
+                    HorizontalDivider(Modifier.padding(horizontal = 18.dp), color = fog)
+                    Row(Modifier.fillMaxWidth().padding(start = 18.dp, end = 8.dp, top = 6.dp, bottom = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically) {
+                        Label("锁屏后经常断开？请检查系统是否限制了 Courier 的后台用电。",
+                            modifier = Modifier.weight(1f))
+                        TextButton({
+                            val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                Uri.fromParts("package", context.packageName, null))
+                            runCatching { context.startActivity(intent) }
+                                .onFailure { app.note("请在系统设置中打开 Courier 的应用详情。") }
+                        }) { Text("应用详情") }
+                    }
+                }
+            }
+            SettingsGroup("任务提醒") {
+                Option("提问提醒", "电脑需要你回答问题时通知", settings.questionAlerts) {
+                    app.updateSettings(settings.copy(questionAlerts = it))
+                }
+                HorizontalDivider(Modifier.padding(horizontal = 18.dp), color = fog)
+                Option("任务结果提醒", "任务完成、停止或失败时通知", settings.resultAlerts) {
+                    app.updateSettings(settings.copy(resultAlerts = it))
+                }
+                HorizontalDivider(Modifier.padding(horizontal = 18.dp), color = fog)
+                Option("隐藏通知详情", "新通知只显示状态，隐藏电脑名和会话标题", settings.hideDetails) {
+                    app.updateSettings(settings.copy(hideDetails = it))
+                }
+            }
+            if (!settings.background) Label("开启后台连接后，离开应用也能收到任务提醒。",
+                modifier = Modifier.padding(horizontal = 8.dp, vertical = 12.dp))
+        }
+    }
+}

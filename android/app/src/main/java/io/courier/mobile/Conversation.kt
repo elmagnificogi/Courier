@@ -26,6 +26,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import io.noties.markwon.Markwon
 import io.noties.markwon.ext.tables.TablePlugin
+import kotlinx.coroutines.launch
 import java.text.DateFormat
 import java.util.*
 
@@ -68,7 +69,7 @@ fun Conversation(app: CourierApp, pc: Pc, target: String, back: () -> Unit) {
     val id = pc.endpoint.pin
     val turn = pc.turns[target]
     val window = pc.windows.find { it.target == target }
-    val live = pc.online && window != null && turn != null
+    val live = turn != null && pc.live(target)
     val task = pc.tasks.firstOrNull { it.target == target && it.session == turn?.session }
     val running = task?.inFlight == true
     val idle = live && !running && turn?.busy == false && turn.question.isBlank() && !turn.readOnly
@@ -86,7 +87,7 @@ fun Conversation(app: CourierApp, pc: Pc, target: String, back: () -> Unit) {
     var submittedDraft by rememberSaveable { mutableStateOf("") }
     var dismissed by rememberSaveable { mutableStateOf("") }
     val failure = task?.takeIf { it.status in listOf("failed", "interrupted") && it.id != dismissed }
-    var showList by remember { mutableStateOf(false) }
+    var showList by remember(live) { mutableStateOf(false) }
     var confirm by remember(target, live, turn?.stop) { mutableStateOf("") }
     val list = rememberLazyListState()
     fun command(type: String) = obj("type" to type, "target" to target, "revision" to (turn?.revision ?: ""))
@@ -161,9 +162,12 @@ fun Conversation(app: CourierApp, pc: Pc, target: String, back: () -> Unit) {
         val prompt = if (useTask) task!!.prompt else turn?.prompt.orEmpty()
         val answer = if (useTask) task!!.text else turn?.text.orEmpty()
         // Start at the end on the first layout, including when reopening an already loaded conversation.
-        val scroll = remember(turn?.session, app.foregroundEntry.intValue) { ScrollState(Int.MAX_VALUE) }
-        var follow by remember(scroll) { mutableStateOf(true) }
-        LaunchedEffect(scroll) {
+        val scroll = remember(turn?.session) { ScrollState(Int.MAX_VALUE) }
+        val autoFollow = app.settings.followReplies
+        val scope = rememberCoroutineScope()
+        var follow by remember(scroll, autoFollow) { mutableStateOf(autoFollow) }
+        LaunchedEffect(scroll, autoFollow) {
+            if (!autoFollow) return@LaunchedEffect
             snapshotFlow { scroll.isScrollInProgress to scroll.canScrollForward }.collect { (moving, moreBelow) ->
                 // A layout change alone (e.g. streamed Markdown) must not cancel following.
                 if (moving && moreBelow) follow = false
@@ -177,7 +181,8 @@ fun Conversation(app: CourierApp, pc: Pc, target: String, back: () -> Unit) {
         }
         Box(Modifier.weight(1f)) {
             Column(Modifier.fillMaxSize().verticalScroll(scroll).padding(16.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
-                if (!live) Label("暂时无法同步，请检查电脑、调试窗口和 ZeroTier。")
+                if (!live) Label(if (turn != null) "正在显示上次同步的内容，连接恢复后可继续操作。"
+                    else "暂时无法同步，请检查电脑、调试窗口和 ZeroTier。")
                 if (local && live) Label(when {
                     turn.session.isEmpty() -> "在 Courier 项目里发送新任务，或点右上角「会话」选择已有项目。"
                     task?.desktopPending == true -> "由桌面 Codex 接收并执行。可切换会话，或在「任务记录」查看后续进度。"
@@ -194,6 +199,9 @@ fun Conversation(app: CourierApp, pc: Pc, target: String, back: () -> Unit) {
                 if (live && turn.question.isEmpty() && turn.questionHint.isNotBlank()) Label(turn.questionHint, pine)
                 if (live && turn.minimized) OutlinedButton({ action(-5) }) { Text("还原 Cursor 窗口") }
                 if (live && turn.questionHidden) OutlinedButton({ action(-5) }) { Text("展开问题") }
+                if (!live && turn != null && turn.question.isNotBlank() && !answer.endsWith(turn.question)) {
+                    Text(turn.question, fontWeight = FontWeight.Medium)
+                }
                 if (live && turn.question.isNotBlank()) {
                     Column(Modifier.fillMaxWidth().background(Color.White, rounded).padding(16.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -221,9 +229,11 @@ fun Conversation(app: CourierApp, pc: Pc, target: String, back: () -> Unit) {
                         }
                 }
             }
-            if (!follow) FilledTonalButton({ follow = true }, Modifier.align(Alignment.BottomCenter).padding(6.dp)) { Text("回到最新") }
+            if (!follow && scroll.canScrollForward) FilledTonalButton({
+                if (autoFollow) follow = true else scope.launch { scroll.scrollTo(scroll.maxValue) }
+            }, Modifier.align(Alignment.BottomCenter).padding(6.dp)) { Text("回到最新") }
         }
-        if (failure != null) {
+        if (failure != null && live) {
             Column(Modifier.fillMaxWidth().background(Color(0xFFFFF2EA)).padding(horizontal = 16.dp, vertical = 8.dp)) {
                 Text(statusText(failure.status) + " · " + failure.prompt, color = rust, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Text(failure.text, maxLines = 3, overflow = TextOverflow.Ellipsis, fontSize = 14.sp)

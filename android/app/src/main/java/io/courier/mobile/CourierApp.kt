@@ -6,9 +6,10 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.*
 import android.widget.Toast
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import okhttp3.*
 import org.json.JSONObject
 import java.util.concurrent.Executors
@@ -16,8 +17,10 @@ import javax.net.ssl.SSLException
 
 class CourierApp : Application() {
     val pcs = mutableStateMapOf<String, Pc>()
-    val keep = mutableStateOf(false)
-    val foregroundEntry = mutableIntStateOf(0)
+    var settings by mutableStateOf(AppSettings())
+        private set
+    private val preferences by lazy { getSharedPreferences("settings", MODE_PRIVATE) }
+    val hasPairedComputer get() = pcs.keys.any { saved.contains(it) }
     private val links = mutableMapOf<String, Link>()
     private val main = Handler(Looper.getMainLooper())
     private val worker = Executors.newSingleThreadExecutor()
@@ -26,6 +29,7 @@ class CourierApp : Application() {
     var visible = false
     override fun onCreate() {
         super.onCreate()
+        settings = AppSettings.load(preferences)
         notifications.createNotificationChannel(NotificationChannel("connection", "连接状态", NotificationManager.IMPORTANCE_LOW))
         notifications.createNotificationChannel(NotificationChannel("tasks", "任务与提问", NotificationManager.IMPORTANCE_DEFAULT))
         saved.all.values.forEach { text ->
@@ -33,25 +37,68 @@ class CourierApp : Application() {
         }
     }
 
+    fun updateSettings(value: AppSettings) {
+        settings = value
+        value.save(preferences)
+    }
+
+    fun canNotify() = notifications.areNotificationsEnabled() && (Build.VERSION.SDK_INT < 33 ||
+        checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED)
+
+    fun setBackground(on: Boolean) {
+        val service = Intent(this, ConnectionService::class.java)
+        val enable = on && hasPairedComputer && canNotify()
+        if (enable) {
+            try {
+                startForegroundService(service)
+            } catch (_: RuntimeException) {
+                updateSettings(settings.copy(background = false))
+                note("无法启动后台连接，请检查系统对 Courier 的后台限制。")
+                return
+            }
+        } else {
+            stopService(service)
+            if (on && hasPairedComputer) note("请在系统设置中允许 Courier 发送通知，再开启后台连接。")
+        }
+        updateSettings(settings.copy(background = enable))
+    }
+
     fun add(pc: Endpoint, token: String? = null) {
         links.remove(pc.pin)?.stop()
         pcs[pc.pin] = Pc(pc)
         links[pc.pin] = Link(pc, token)
-        if (visible || keep.value) links[pc.pin]?.start()
+        if (visible || backgroundActive) links[pc.pin]?.start()
     }
 
     fun remove(id: String) {
         links.remove(id)?.stop(true)
         pcs.remove(id)
         saved.edit().remove(id).apply()
-        if (pcs.isEmpty()) stopService(Intent(this, ConnectionService::class.java))
+        if (!hasPairedComputer) setBackground(false)
+    }
+
+    private var backgroundActive = false
+    private val stopWhenIdle = Runnable {
+        if (!visible && !backgroundActive) links.values.forEach { it.stop() }
+    }
+
+    fun serviceActive(running: Boolean) {
+        backgroundActive = running
+        updateConnections()
     }
 
     fun active(show: Boolean) {
-        if (show && !visible) foregroundEntry.intValue++
+        if (show == visible) return
         visible = show
-        if (show) links.values.forEach { it.start() }
-        else main.postDelayed({ if (!visible && !keep.value) links.values.forEach { it.stop() } }, 15000)
+        if (show && settings.background && (!backgroundActive || !canNotify())) setBackground(true)
+        updateConnections()
+    }
+
+    private fun updateConnections() {
+        main.removeCallbacks(stopWhenIdle)
+        if (visible) links.values.forEach { it.resume() }
+        else if (!backgroundActive) main.postDelayed(stopWhenIdle, 15000)
+        else links.values.forEach { it.start() }
     }
 
     fun reconnect(id: String) {
@@ -59,6 +106,11 @@ class CourierApp : Application() {
     }
 
     fun send(id: String, data: JSONObject): Boolean {
+        val target = data.optString("target")
+        if (target.isNotEmpty() && pcs[id]?.live(target) != true) {
+            note("正在同步此窗口，请稍后再操作。")
+            return false
+        }
         val ok = pcs[id]?.online == true && links[id]?.socket?.send(data.toString()) == true
         if (!ok) note("电脑未连接，请确认 ZeroTier 和 Courier 正在运行。")
         return ok
@@ -74,9 +126,10 @@ class CourierApp : Application() {
             .setVisibility(Notification.VISIBILITY_PRIVATE).setAutoCancel(channel == "tasks").build()
     }
 
-    private fun alert(id: String, title: String, text: String) {
-        if (visible || Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) return
-        notifications.notify(id, 2, notification("tasks", title, text))
+    private fun alert(id: String, computer: String, title: String, status: String) {
+        if (visible || !canNotify()) return
+        val alert = settings.alert(computer, title, status) ?: return
+        notifications.notify(id, 2, notification("tasks", alert.title, alert.text))
     }
 
     private inner class Link(val endpoint: Endpoint, var token: String?) {
@@ -87,9 +140,17 @@ class CourierApp : Application() {
         var starting = false
         var blocked = false
         var client: OkHttpClient? = null
+        val reconnect = Runnable { start() }
+
+        fun resume() {
+            // Don't replace an active WebSocket on wake, or wait out a background backoff.
+            main.removeCallbacks(reconnect)
+            retry = 1L
+            start()
+        }
 
         fun start() {
-            if (starting || socket != null || blocked || links[id] !== this || !visible && !keep.value) return
+            if (starting || socket != null || blocked || links[id] !== this || !visible && !backgroundActive) return
             starting = true
             val serial = ++generation
             pcs[id] = pcs.getValue(id).copy(status = "正在连接")
@@ -110,13 +171,14 @@ class CourierApp : Application() {
         }
 
         fun stop(forget: Boolean = false) {
+            main.removeCallbacks(reconnect)
             generation++
             starting = false
             blocked = false
             if (forget) socket?.send(obj("type" to "forget").toString())
             socket?.close(1000, "bye")
             socket = null
-            pcs[id]?.let { pcs[id] = it.copy(online = false, status = "已断开") }
+            pcs[id]?.let { pcs[id] = it.disconnected("已断开") }
         }
 
         fun lost(serial: Int, reason: String, fatal: Boolean) {
@@ -124,10 +186,11 @@ class CourierApp : Application() {
             generation++
             socket = null
             blocked = fatal
-            pcs[id] = pcs.getValue(id).copy(online = false, code = "", status = reason)
+            pcs[id] = pcs.getValue(id).disconnected(reason, discard = fatal)
             if (!fatal) {
-                main.postDelayed({ start() }, retry * 1000)
-                retry = (retry * 2).coerceAtMost(30)
+                main.removeCallbacks(reconnect)
+                main.postDelayed(reconnect, retry * 1000)
+                retry = (retry * 2).coerceAtMost(if (visible) 8L else 30L)
             }
         }
 
@@ -161,7 +224,7 @@ class CourierApp : Application() {
                         }
                         "task" -> if (!msg.optBoolean("replay")) {
                             val task = Task.read(msg.getJSONObject("task"))
-                            if (!task.inFlight) alert(id + task.id, next.endpoint.name, task.title + " · " + statusText(task.status))
+                            if (!task.inFlight) alert(id + task.id, next.endpoint.name, task.title, task.status)
                         }
                         "view" -> {
                             val target = msg.getJSONObject("view").getString("target")
@@ -169,9 +232,10 @@ class CourierApp : Application() {
                             val old = previous.turns[target]
                             if (turn.question.isNotBlank() && (old?.question != turn.question ||
                                     turn.asyncQuestion && old.revision != turn.revision))
-                                alert(id + target, next.endpoint.name, turn.title + " · 等待回答")
-                            else if (old?.busy == true && !turn.busy && next.tasks.none { it.target == target && it.inFlight })
-                                alert(id + target, next.endpoint.name, turn.title + " · 任务已结束")
+                                alert(id + target, next.endpoint.name, turn.title, "question")
+                            else if (turn.question.isBlank() && old?.busy == true && !turn.busy &&
+                                next.tasks.none { it.target == target && it.inFlight })
+                                alert(id + target, next.endpoint.name, turn.title, "ended")
                         }
                     }
                 }
@@ -202,15 +266,13 @@ class ConnectionService : Service() {
     override fun onBind(intent: Intent?) = null
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val app = application as CourierApp
-        startForeground(1, app.notification("connection", "Courier 后台连接", "正在同步已配对的电脑，点按管理连接"))
-        app.keep.value = true
-        app.active(app.visible)
+        startForeground(1, app.notification("connection", "Courier 后台连接", "正在同步已配对的电脑，点按打开 Courier"))
+        app.serviceActive(true)
         return START_NOT_STICKY
     }
     override fun onDestroy() {
         val app = application as CourierApp
-        app.keep.value = false
-        app.active(app.visible)
+        app.serviceActive(false)
         super.onDestroy()
     }
 }
