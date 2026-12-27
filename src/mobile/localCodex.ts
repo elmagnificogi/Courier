@@ -79,7 +79,7 @@ export class CodexRpc {
       }
       else this.pending.get(message.id)?.(message.result, message.error);
     });
-    return this.invoke("initialize", { clientInfo: { name: "courier_mobile", title: "Courier", version: "0.1.0" },
+    return this.invoke("initialize", { clientInfo: { name: "courier_mobile", title: "Courier", version: "0.2.0" },
       capabilities: { experimentalApi: true } }).then(() => this.write({ method: "initialized", params: {} }))
       .catch(error => { child.kill(); throw error; });
   }

@@ -7,6 +7,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-28
+
 ### Fixed
 - 修复 Codex 桌面正在执行时安卓端误报「空闲」的问题。列表与聊天页同步区分执行中、待回答和未选会话。
 

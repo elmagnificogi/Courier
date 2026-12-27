@@ -21,6 +21,8 @@
 
 ## 安卓手机连接多台电脑
 
+在 [GitHub Releases](https://github.com/elmagnificogi/Courier/releases/latest) 下载安卓安装包和电脑端压缩包。安卓正式版与调试版签名不同，切换版本需要卸载原应用并重新配对。
+
 手机和每台电脑加入同一个 ZeroTier 网络。电脑端使用 Node.js 22.13 或更新版本，启动 Courier 后另开终端运行 `npm run mobile:pair`。在 APP 点「配对」扫码，在电脑输入手机显示的六位确认码。每台电脑配对一次，之后自动重连。
 
 在「我的电脑」选择 Codex 本机会话、Cursor 本机窗口或可用的调试窗口。Windows x64 上普通启动的 Cursor 可以通过系统辅助功能连接安卓端，支持原生题卡、文字回答、下发任务和查看结果。「会话」切换已有标签或查看只读记录，加号新建对话。「任务记录」汇总各台电脑上的手机任务。详见 [安装、构建、权限和使用限制](docs/mobile.md)。
