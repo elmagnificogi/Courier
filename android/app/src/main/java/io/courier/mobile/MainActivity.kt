@@ -236,9 +236,10 @@ private fun DeviceCard(pc: Pc, remove: () -> Unit, reconnect: () -> Unit, open: 
                     turn.readOnly -> Label("只读")
                     turn.question.isNotBlank() -> Badge("待回答", true)
                     task?.desktopPending == true -> Badge(statusText(task.status), false)
+                    turn.busy || task?.inFlight == true -> Badge("执行中")
                     task?.status == "failed" -> Badge("发送失败", true)
-                    !turn.busy && turn.text.trimEnd().lastOrNull() in listOf('?', '？') -> Badge("待回答", true)
-                    turn.busy -> Badge("执行中")
+                    w.target == "codex:local" && turn.session.isEmpty() -> Label("未选会话")
+                    turn.text.trimEnd().lastOrNull() in listOf('?', '？') -> Badge("待回答", true)
                     else -> Label("空闲")
                 }
                 Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, tint = muted)

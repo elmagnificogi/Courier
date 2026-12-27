@@ -48,6 +48,7 @@ async function testQuestions(store: MobileStore) {
   const local = await connect();
   const first = await local.view();
   assert.equal(first.question, "第一题");
+  assert.equal(first.busy, true);
   assert.deepEqual(first.choices, ["甲", "乙", "丙"]);
   assert.equal(first.asyncQuestion, true);
   await assert.rejects(local.control(first.revision, 9));
@@ -121,6 +122,7 @@ async function testQuestionSnapshot() {
   const task: Task = { id: "t", target: "codex:local", session: thread.id, prompt: "go", title: "test",
     at: Date.now(), status: "queued", text: "", queue: { since: Date.now(), after: old.id, digest: promptDigest("go") } };
   const tracking = (await local.follow(task))!;
+  assert.equal(updates[0]?.busy, true);
   assert.equal(updates[0]?.text, "正在处理");
   assert.equal(updates[0]?.question, "");
   latest = { ...turn, items: [...items, card] };
@@ -243,8 +245,22 @@ async function testLocalCodex() {
   assert.equal(await local.follow(waiting), undefined);
   const observed = { ...previous, id: "new", status: "interrupted", completedAt: null };
   current = [observed, other, previous];
+  const executing = await local.view(true);
+  assert.equal(executing.busy, true, "desktop writer still running");
+  assert.equal(executing.stop, false, "a reader cannot interrupt the desktop writer");
+  await assert.rejects(local.send(executing.revision, "again", {}), /桌面会话已变化/);
   const tracking = (await local.follow(waiting))!;
   assert.equal(tracking.status, "tracking");
+  // Same ID, text and status. Only the completion timestamp changes.
+  current = [{ ...observed, completedAt: 123 }, other, previous];
+  const ended = await local.view(true);
+  assert.equal(ended.busy, false);
+  assert.notEqual(ended.revision, executing.revision);
+  assert.equal((await local.follow(tracking))?.status, "stopped");
+  for (const [status, busy] of [["inProgress",true],["completed",false],["failed",false]] as const) {
+    current = [{ ...observed, status }];
+    assert.equal((await local.view(true)).busy, busy);
+  }
   current = [other, { ...observed, status: "completed", items: [...observed.items, { type: "agentMessage", text: "OK" }] }];
   const result = (await local.follow(tracking))!;
   assert.equal(result.text, "OK");

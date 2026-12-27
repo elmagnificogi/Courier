@@ -145,8 +145,9 @@ fun Conversation(app: CourierApp, pc: Pc, target: String, back: () -> Unit) {
                     turn?.readOnly == true -> "只读"
                     !turn?.question.isNullOrEmpty() -> "等待回答"
                     task?.desktopPending == true -> statusText(task.status)
-                    failure != null -> statusText(failure.status)
                     turn?.busy == true || running -> "执行中"
+                    failure != null -> statusText(failure.status)
+                    local && turn?.session.isNullOrEmpty() -> "未选会话"
                     else -> "已同步"
                 }, pine)
             }

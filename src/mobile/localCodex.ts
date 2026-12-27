@@ -202,15 +202,15 @@ export class LocalCodex {
     const cards = new Set(questions.map(q => q.group));
     // Hold an unfinished async item until its question metadata arrives. A
     // finished turn can also contain plain notices without an item timestamp.
-    const pending = turn && unfinished(turn);
+    const pending = !!turn && unfinished(turn);
     const text = turn?.items.filter(i => !cards.has(i.id) &&
       !(pending && i.type === "agentMessage" && i.delivery === "async" && i.completedAtMs === null))
       .map(itemText).filter(Boolean).join("\n\n") ?? "";
     const session = thread?.id ?? "";
     const view = { target, title: thread ? sanitize((thread.name || thread.preview || "本机会话").slice(0, 160)) :
       "新任务 · " + basename(process.cwd()), session, prompt: sanitize(displayPrompt(prompt)).slice(0, 16000), text: sanitize(text).slice(-120000),
-      busy: turn?.status === "inProgress", stop: false, question: "", choices: [], submit: false,
-      revision: sha(JSON.stringify([session, turn?.id, turn?.status, prompt, text])) };
+      busy: pending, stop: false, question: "", choices: [], submit: false,
+      revision: sha(JSON.stringify([session, turn?.id, turn?.status, pending, prompt, text])) };
     this.readVersion++;
     if (thread) this.lastRead = { id: thread.id, time: Date.now(), view, turn: turn?.id ?? "", questions };
     return this.forms.decorate(view, turn?.id ?? "", questions);

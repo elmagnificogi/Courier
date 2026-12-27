@@ -7,6 +7,9 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Fixed
+- 修复 Codex 桌面正在执行时安卓端误报「空闲」的问题。列表与聊天页同步区分执行中、待回答和未选会话。
+
 ### Added
 - Windows 安卓桥接支持普通启动的 Cursor。本机窗口通过 Windows UI Automation 读取原生提问、选择或填写答案并提交，支持新建对话、切换标签、读取项目记录和还原最小化窗口。
 - 安卓端支持 Codex 原生问题卡片、选项和文字回答。支持多题依次作答、提交回执和过期校验。桌面异步提问按题目编号排队回传，Courier 发起的阻塞式提问可直接应答。
