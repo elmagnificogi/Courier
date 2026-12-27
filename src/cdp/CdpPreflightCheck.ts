@@ -3,7 +3,8 @@ import { CursorCdpClient } from "../cursor/CursorCdpClient";
 import { WindsurfCdpClient } from "../windsurf/WindsurfCdpClient";
 import { VscodeCdpClient } from "../vscode/VscodeCdpClient";
 import { CodexCdpClient } from "../codex/CodexCdpClient";
-import { config } from "../config";
+import { config, ideDebugUrl, ideDisplayName, IdeTarget } from "../config";
+import { conflictingIde } from "./AutoIde";
 import { logger } from "../logger";
 
 export interface SelectorProbeResult {
@@ -46,29 +47,29 @@ export interface PreflightReport {
   suggestions: string[];
 }
 
-function createCdpClient(): BaseCdpClient {
-  if (config.bridgeIdeTarget === "windsurf") return new WindsurfCdpClient();
-  if (config.bridgeIdeTarget === "vscode") return new VscodeCdpClient();
-  if (config.bridgeIdeTarget === "codex") return new CodexCdpClient();
+function createCdpClient(ide: IdeTarget): BaseCdpClient {
+  if (ide === "windsurf") return new WindsurfCdpClient();
+  if (ide === "vscode") return new VscodeCdpClient();
+  if (ide === "codex") return new CodexCdpClient();
   return new CursorCdpClient();
 }
 
-function getConfiguredSelectors(): { chatInput: string; response: string; mode: string } {
-  if (config.bridgeIdeTarget === "windsurf") {
+function getConfiguredSelectors(ide: IdeTarget): { chatInput: string; response: string; mode: string } {
+  if (ide === "windsurf") {
     return {
       chatInput: config.windsurfChatInputSelector,
       response: config.windsurfResponseSelector,
       mode: ""
     };
   }
-  if (config.bridgeIdeTarget === "vscode") {
+  if (ide === "vscode") {
     return {
       chatInput: config.vscodeChatInputSelector,
       response: config.vscodeResponseSelector,
       mode: config.vscodeModeSelector
     };
   }
-  if (config.bridgeIdeTarget === "codex") {
+  if (ide === "codex") {
     return {
       chatInput: config.codexChatInputSelector,
       response: config.codexResponseSelector,
@@ -221,14 +222,15 @@ async function discoverResponseCandidates(
  * Auto-discovers mode indicator candidates from the live DOM.
  */
 async function discoverModeIndicatorCandidates(
+  ide: IdeTarget,
   cdp: BaseCdpClient,
   client: ClientDomains
 ): Promise<DiscoveredCandidate[]> {
-  const modeKeywords = config.bridgeIdeTarget === "windsurf"
+  const modeKeywords = ide === "windsurf"
     ? "write|chat|plan"
-    : config.bridgeIdeTarget === "vscode"
+    : ide === "vscode"
       ? "chat|ask|agent|edit|plan|debug|code"
-      : config.bridgeIdeTarget === "codex"
+      : ide === "codex"
         ? "ask|agent|plan|codex"
     : "agent|code|ask|debug|plan";
   const raw = await cdp.evaluateJson<DiscoveredCandidate[]>(
@@ -267,18 +269,10 @@ async function discoverModeIndicatorCandidates(
 /**
  * Runs the full CDP preflight check for the configured IDE target.
  */
-export async function runPreflightCheck(): Promise<PreflightReport> {
-  const ide = config.bridgeIdeTarget;
-  const cdpUrl =
-    ide === "windsurf"
-      ? config.windsurfRemoteDebugUrl
-      : ide === "vscode"
-        ? config.vscodeRemoteDebugUrl
-        : ide === "codex"
-          ? config.codexRemoteDebugUrl
-          : config.cursorRemoteDebugUrl;
-  const cdp = createCdpClient();
-  const selectors = getConfiguredSelectors();
+export async function runPreflightCheck(ide: IdeTarget = config.bridgeIdeTarget): Promise<PreflightReport> {
+  const cdpUrl = ideDebugUrl(ide);
+  const cdp = createCdpClient(ide);
+  const selectors = getConfiguredSelectors(ide);
   const warnings: string[] = [];
   const suggestions: string[] = [];
 
@@ -310,7 +304,7 @@ export async function runPreflightCheck(): Promise<PreflightReport> {
       discovery: { chatInputCandidates: [], responseCandidates: [], modeIndicatorCandidates: [] },
       warnings,
       suggestions: [
-        `请用带远程调试的方式启动 ${ide === "windsurf" ? "Windsurf" : ide === "vscode" ? "VS Code" : "Cursor"}：--remote-debugging-port=${ide === "windsurf" ? "9223" : ide === "vscode" ? "9224" : "9222"}`
+        `请用带远程调试的方式启动 ${ideDisplayName(ide)}：--remote-debugging-port=${new URL(cdpUrl).port}`
       ]
     };
   }
@@ -363,7 +357,7 @@ export async function runPreflightCheck(): Promise<PreflightReport> {
       // Auto-discover candidates
       chatInputCandidates = await discoverChatInputCandidates(cdp, client);
       responseCandidates = await discoverResponseCandidates(cdp, client);
-      modeIndicatorCandidates = await discoverModeIndicatorCandidates(cdp, client);
+      modeIndicatorCandidates = await discoverModeIndicatorCandidates(ide, cdp, client);
     });
   } catch {
     warnings.push("探测选择器时 CDP 执行失败。");
@@ -417,7 +411,7 @@ export async function runPreflightCheck(): Promise<PreflightReport> {
  * Formats a preflight report as a human-readable string.
  */
 export function formatPreflightReport(report: PreflightReport): string {
-  const ideName = report.ide === "windsurf" ? "Windsurf" : report.ide === "vscode" ? "VS Code" : "Cursor";
+  const ideName = ideDisplayName(report.ide);
   const lines: string[] = [];
 
   lines.push(`=== CDP 预检：${ideName} ===`);
@@ -507,24 +501,6 @@ function extractIdeVersion(userAgent: string | null, ide: string): string | null
   return match?.[1] ? `v${match[1]}` : null;
 }
 
-/** Infer which Electron IDE answered on the CDP port from its User-Agent. */
-function detectIdeFromUserAgent(userAgent: string | null): "cursor" | "windsurf" | "vscode" | "codex" | null {
-  if (!userAgent) {
-    return null;
-  }
-  if (/Windsurf\//i.test(userAgent)) {
-    return "windsurf";
-  }
-  if (/Cursor\//i.test(userAgent)) {
-    return "cursor";
-  }
-  // VS Code often exposes as "Code/" when Cursor/Windsurf are absent.
-  if (/\bCode\//i.test(userAgent)) {
-    return "vscode";
-  }
-  return null;
-}
-
 /**
  * Builds a compact, self-healing user-facing alert from a preflight report.
  * Startup IM alerts skip "IDE not running yet" (common after login).
@@ -532,8 +508,7 @@ function detectIdeFromUserAgent(userAgent: string | null): "cursor" | "windsurf"
  * Returns null if there are no issues worth notifying.
  */
 function buildPreflightAlert(report: PreflightReport): string | null {
-  const ideName =
-    report.ide === "windsurf" ? "Windsurf" : report.ide === "vscode" ? "VS Code" : report.ide === "codex" ? "Codex" : "Cursor";
+  const ideName = ideDisplayName(report.ide);
   const version = extractIdeVersion(report.connectivity.userAgent, ideName === "VS Code" ? "Code" : ideName);
   const versionTag = version ? ` ${version}` : "";
   const debugPort =
@@ -546,15 +521,9 @@ function buildPreflightAlert(report: PreflightReport): string | null {
   }
 
   // --- Real conflict: something else is listening on this debug port ---
-  const actualIde = detectIdeFromUserAgent(report.connectivity.userAgent);
-  // Codex often shares a Cursor-like User-Agent; only flag clear cross-product collisions.
-  const conflicting =
-    Boolean(actualIde) &&
-    actualIde !== report.ide &&
-    !(report.ide === "codex" && actualIde === "cursor");
-  if (conflicting && actualIde) {
-    const actualName =
-      actualIde === "windsurf" ? "Windsurf" : actualIde === "vscode" ? "VS Code" : actualIde === "codex" ? "Codex" : "Cursor";
+  const actualIde = conflictingIde(report.ide, report.connectivity.userAgent);
+  if (actualIde) {
+    const actualName = ideDisplayName(actualIde);
     lines.push(`⚠️ 桥接告警：CDP ${report.cdpUrl} 被 ${actualName} 占用，当前目标却是 ${ideName}。`);
     lines.push(`处理办法：关掉占用端口的应用，或用 --remote-debugging-port=${debugPort} 单独启动 ${ideName}。`);
     return lines.join("\n");
@@ -656,11 +625,12 @@ function buildPreflightAlert(report: PreflightReport): string | null {
  * If notifyUsers is provided, sends a compact alert to users when issues are found.
  */
 export async function runStartupPreflightCheck(
-  notifyUsers?: (message: string) => Promise<void>
+  notifyUsers?: (message: string) => Promise<void>,
+  ide: IdeTarget = config.bridgeIdeTarget
 ): Promise<boolean> {
   try {
-    const report = await runPreflightCheck();
-    const ideName = report.ide === "windsurf" ? "Windsurf" : report.ide === "vscode" ? "VS Code" : "Cursor";
+    const report = await runPreflightCheck(ide);
+    const ideName = ideDisplayName(report.ide);
 
     if (!report.connectivity.reachable) {
       logger.warn(

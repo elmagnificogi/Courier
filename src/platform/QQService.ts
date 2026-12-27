@@ -6,6 +6,8 @@ import { config } from "../config";
 import { logger } from "../logger";
 import { AgentProgressEvent } from "../types";
 import { CommandRouter } from "./CommandRouter";
+import { noIdeMessage, menuText, QuickMenu } from "./quickMenu";
+import { finalDisplay, previewText, textDelta, TextProgress } from "./liveReply";
 import { notificationHub } from "./NotificationHub";
 import { HttpResult } from "./HttpResult";
 import { TextSecurityGuard } from "../security/TextSecurityGuard";
@@ -14,8 +16,6 @@ import { ed25519PrivateKeyDer, MessageDeduper, splitMessage } from "./weixinCryp
 
 /** QQ C2C stream_messages hard limit for a single content_raw. */
 const QQ_STREAM_MAX_CHARS = 4000;
-/** Match AstrBot: throttle mid-stream replace updates (~1s). */
-const QQ_STREAM_THROTTLE_MS = 1000;
 /**
  * If Cursor pauses mid-turn (tools / thinking), seal the open stream segment so PC QQ
  * does not keep an input_state=1 bubble that shows as 「不支持的消息类型」.
@@ -28,10 +28,8 @@ interface C2cStreamState {
   /** Exact content_raw last accepted by QQ (immutable prefix for replace mode). */
   sent: string;
   msgSeq: number | null;
-  failed: boolean;
   /** True after input_state=10 was accepted (or stream never started). */
   finished: boolean;
-  lastPushAt: number;
   /** Passive-reply msg_id / event_id anchor from the inbound user message. */
   replyMsgId: string;
 }
@@ -63,6 +61,9 @@ interface QQWebhookPayload {
     id?: string;
     content?: string;
     group_openid?: string;
+    user_openid?: string;
+    type?: number;
+    data?: { resolved?: { feature_id?: string } };
     attachments?: QQAttachment[];
     author?: {
       user_openid?: string;
@@ -73,8 +74,36 @@ interface QQWebhookPayload {
 }
 
 const GROUP_AND_C2C_EVENT = 1 << 25;
+const INTERACTION_EVENT = 1 << 26;
+
+function qqKeyboard(menu: QuickMenu, memberOpenId?: string) {
+  if (menu.home && config.qq.keyboardTemplateId) return { id: config.qq.keyboardTemplateId };
+  // Command buttons send a normal incoming message, so ACLs, queuing and streaming still apply.
+  const rows = [];
+  const columns = menu.layout === "sessionGrid" ? 5 : 2;
+  for (let i = 0; i < menu.buttons.length; i += columns) {
+    rows.push({
+      buttons: menu.buttons.slice(i, i + columns).map(({ label, input }, j) => {
+        // Keep the full, snapshot-bound command in action.data, even for numeric labels.
+        const text = menu.layout === "sessionGrid" ? label.replace(/^会话/, "").replace(/^返回菜单$/, "菜单") : label;
+        return {
+          id: `courier_${i + j}`,
+          render_data: { label: text, visited_label: text, style: 1 },
+          action: {
+            type: 2, data: input, enter: true, reply: false,
+            permission: memberOpenId ? { type: 0, specify_user_ids: [memberOpenId] } : { type: 2 },
+            unsupport_tips: `请发送「${label}」`
+          }
+        };
+      })
+    });
+  }
+  return { content: { rows } };
+}
 
 export class QQService {
+  constructor(private readonly idleSealMs = QQ_STREAM_IDLE_SEAL_MS) {}
+
   private readonly router = new CommandRouter();
   private readonly deduper = new MessageDeduper();
   private readonly seqByMsgId = new Map<string, number>();
@@ -149,7 +178,7 @@ export class QQService {
       return { status: 401, body: { ok: false, error: "invalid qq signature" } };
     }
 
-    if (payload.t === "C2C_MESSAGE_CREATE" || payload.t === "GROUP_AT_MESSAGE_CREATE" || payload.t === "GROUP_MESSAGE_CREATE") {
+    if (payload.t === "C2C_MESSAGE_CREATE" || payload.t === "GROUP_AT_MESSAGE_CREATE" || payload.t === "GROUP_MESSAGE_CREATE" || payload.t === "INTERACTION_CREATE") {
       this.dispatchEvent(payload);
       return { status: 200, body: { ok: true } };
     }
@@ -158,6 +187,10 @@ export class QQService {
   }
 
   private dispatchEvent(payload: QQWebhookPayload): void {
+    if (payload.t === "INTERACTION_CREATE") {
+      void this.handleMenuInteraction(payload).catch((error) => logger.warn({ error }, "QQ menu interaction failed"));
+      return;
+    }
     if (payload.t === "C2C_MESSAGE_CREATE") {
       const openId = payload.d?.author?.user_openid || payload.d?.author?.id || "";
       const msgId = payload.d?.id ?? "";
@@ -238,15 +271,11 @@ export class QQService {
       return;
     }
     if (!text) {
-      await this.sendPrivate(openId, "请发送文本命令，例如 /help。图片和文件可以直接发。", msgId);
+      await this.sendPrivate(openId, "发送「菜单」查看快捷操作，也可以直接发文字、图片或文件。", msgId);
       return;
     }
     try {
-      if (this.isRelayText(text)) {
-        await this.enqueuePrivateJob(openId, msgId, () => this.relayPrivateStream(openId, msgId, text, `qq:${openId}`));
-      } else {
-        await this.relayAndReply(openId, msgId, text, "private");
-      }
+      await this.relayAndReply(openId, msgId, text, "private");
     } catch (error) {
       logger.warn({ error, openId }, "QQ command failed");
       await this.sendPrivate(openId, "请求失败，请查看 Courier 日志。", msgId);
@@ -270,7 +299,7 @@ export class QQService {
     if (config.qq.allowedGroupOpenIds.length > 0 && !config.qq.allowedGroupOpenIds.includes(groupOpenId)) {
       return;
     }
-    if (config.qq.allowedOpenIds.length > 0 && memberOpenId && !config.qq.allowedOpenIds.includes(memberOpenId)) {
+    if (config.qq.allowedOpenIds.length > 0 && !config.qq.allowedOpenIds.includes(memberOpenId)) {
       return;
     }
     const images = attachments.filter((item) => isQqImageAttachment(item));
@@ -280,7 +309,7 @@ export class QQService {
       return;
     }
     if (!text) {
-      await this.sendGroup(groupOpenId, "请发送文本命令，例如 /help。图片和文件可以直接发。", msgId);
+      await this.sendGroup(groupOpenId, "发送「菜单」查看快捷操作，也可以直接发文字、图片或文件。", msgId);
       return;
     }
     try {
@@ -331,52 +360,17 @@ export class QQService {
         if (downloaded.mimeType) {
           attachOptions.mimeType = downloaded.mimeType;
         }
-        const stream: C2cStreamState | null =
-          isLast && prompt && this.isRelayText(prompt) && kind === "private"
-            ? {
-                streamMsgId: null,
-                index: 0,
-                sent: "",
-                msgSeq: null,
-                failed: false,
-                finished: false,
-                lastPushAt: 0,
-                replyMsgId: msgId
-              }
-            : null;
         if (prompt && this.isRelayText(prompt)) {
           attachOptions.prompt = prompt;
-          if (stream) {
-            await send(`附件已收到，正在转发给 ${this.router.ideLabel(channelId)}…`);
-            attachOptions.onProgress = async (event) => {
-              const snapshot = event.content?.trim();
-              if (snapshot) {
-                await this.pushC2cStream(targetId, msgId, stream, snapshot, false);
-              }
-            };
-          }
-        }
-        try {
-          reply = await this.router.attachMedia(channelId, downloaded.path, item.mediaKind, attachOptions);
-          if (stream) {
-            const finalText = (reply || stream.sent || "").trim();
-            if (!finalText) {
-              await this.finishC2cStream(targetId, msgId, stream);
-              await send("附件已送达，但还没有捕获到完整回复。");
-              return;
-            }
-            const closed = await this.pushC2cStream(targetId, msgId, stream, finalText, true);
-            if (!closed) {
-              await this.finishC2cStream(targetId, msgId, stream);
-              await this.sendPrivate(targetId, finalText, msgId, false);
-            }
+          if (kind === "private") {
+            await this.relayPrivateStream(targetId, msgId, prompt, channelId, (onProgress) =>
+              this.router.attachMedia(channelId, downloaded.path, item.mediaKind, { ...attachOptions, onProgress }));
             return;
           }
-        } finally {
-          if (stream && stream.streamMsgId && !stream.finished) {
-            await this.finishC2cStream(targetId, msgId, stream);
-          }
+          const updates = new TextProgress(send, 2);
+          attachOptions.onProgress = (event) => updates.update(event);
         }
+        reply = await this.router.attachMedia(channelId, downloaded.path, item.mediaKind, attachOptions);
       }
       await send(reply);
     } catch (error) {
@@ -439,10 +433,6 @@ export class QQService {
     return /^\/(resume|choose)(\s|$)/i.test(value);
   }
 
-  private formatProgress(event: AgentProgressEvent): string {
-    return event.text;
-  }
-
   private async enqueuePrivateJob(openId: string, msgId: string, job: () => Promise<void>): Promise<void> {
     const depth = (this.privateQueueDepth.get(openId) ?? 0) + 1;
     this.privateQueueDepth.set(openId, depth);
@@ -478,127 +468,128 @@ export class QQService {
   }
 
   private async relayPrivateStream(
-    targetId: string,
-    msgId: string,
-    text: string,
-    channelId: string
+    targetId: string, msgId: string, text: string, channelId: string,
+    media?: (onProgress: (event: AgentProgressEvent) => Promise<void>) => Promise<string>
   ): Promise<void> {
-    await this.sendPrivate(targetId, `已转发给 ${this.router.ideLabel(channelId)}，正在流式同步回复…`, msgId);
+    const send = (content: string) => this.sendPrivate(targetId, content, msgId);
+    if (!await this.router.refreshIde(channelId)) return send(noIdeMessage);
+    await send(`已收到，正在同步 ${this.router.ideLabel(channelId)} 的回复…`);
     const stream: C2cStreamState = {
-      streamMsgId: null,
-      index: 0,
-      sent: "",
-      msgSeq: null,
-      failed: false,
-      finished: false,
-      lastPushAt: 0,
-      replyMsgId: msgId
+      streamMsgId: null, index: 0, sent: "", msgSeq: null, finished: false, replyMsgId: msgId
     };
-    let sealedText = "";
-    let finalText = "";
-    let idleTimer: ReturnType<typeof setTimeout> | null = null;
-    const clearIdle = () => {
-      if (idleTimer) {
-        clearTimeout(idleTimer);
-        idleTimer = null;
+    const fallback = new TextProgress(send, 2);
+    let previous = "";
+    let latest: AgentProgressEvent | undefined;
+    let failed = false;
+    let timer: NodeJS.Timeout | undefined;
+    let closing = Promise.resolve();
+
+    const seal = async () => {
+      if (!stream.streamMsgId || stream.finished) return;
+      const ok = await this.sendC2cStreamChunk(targetId, msgId, stream, stream.sent + "\n", true);
+      if (!ok) throw new Error("QQ stream seal rejected");
+      this.resetC2cStreamSegment(stream);
+    };
+    const armIdle = () => {
+      clearTimeout(timer);
+      if (failed || !stream.streamMsgId || stream.finished) return;
+      timer = setTimeout(() => {
+        closing = seal().catch((error) => {
+          failed = true;
+          logger.warn({ error }, "QQ idle seal failed");
+        });
+      }, this.idleSealMs);
+    };
+    const update = async (value: string, done: boolean) => {
+      clearTimeout(timer);
+      await closing;
+      if (failed) return;
+      let delta = textDelta(previous, value);
+      if (!delta && !done) return;
+      if (delta && previous && !value.startsWith(previous)) {
+        await seal();
       }
+      // QQ requires an immutable prefix per message. Keep the cursor across idle seals.
+      while (delta || (done && stream.streamMsgId && !stream.finished)) {
+        const capacity = QQ_STREAM_MAX_CHARS - 1 - stream.sent.length;
+        let cut = Math.min(delta.length, capacity);
+        if (cut < delta.length && cut > 0 && /[\uD800-\uDBFF]/.test(delta[cut - 1]!)) cut--;
+        const raw = stream.sent + delta.slice(0, cut);
+        const finish = done || cut < delta.length || raw.length === QQ_STREAM_MAX_CHARS - 1;
+        const ok = await this.sendC2cStreamChunk(targetId, msgId, stream, raw + (finish ? "\n" : ""), finish);
+        if (!ok) throw new Error("QQ stream update rejected");
+        delta = delta.slice(cut);
+        if (finish) this.resetC2cStreamSegment(stream);
+        if (!delta) break;
+      }
+      previous = value;
+      if (!done) armIdle();
     };
-    const armIdleSeal = () => {
-      clearIdle();
-      idleTimer = setTimeout(() => {
-        void (async () => {
-          if (!stream.streamMsgId || stream.finished) {
-            return;
-          }
-          logger.info(
-            { streamed: stream.sent.length },
-            "QQ stream idle mid-turn, sealing segment with input_state=10 for desktop clients"
-          );
-          await this.finishC2cStream(targetId, msgId, stream);
-          sealedText = stream.sent.replace(/\n$/, "").trim() || sealedText;
-          this.resetC2cStreamSegment(stream);
-        })();
-      }, QQ_STREAM_IDLE_SEAL_MS);
-    };
-    try {
-      const reply = await this.router.handle(channelId, text, {
-        onProgress: async (event) => {
-          const snapshot = event.content?.trim();
-          if (!snapshot) {
-            return;
-          }
-          await this.pushC2cStream(targetId, msgId, stream, snapshot, false);
-          if (stream.streamMsgId && !stream.finished) {
-            armIdleSeal();
-          }
+
+    const onProgress = async (event: AgentProgressEvent) => {
+      latest = event;
+      if (!failed) {
+        try { await update(previewText(event), false); }
+        catch (error) {
+          logger.warn({ error }, "QQ stream unavailable, switching to periodic text updates");
+          failed = true;
+          await seal().catch(() => undefined);
         }
-      });
-      clearIdle();
-      finalText = (reply || stream.sent || sealedText || "").trim();
-      if (!finalText) {
-        await this.finishC2cStream(targetId, msgId, stream);
-        await this.sendPrivate(targetId, "提示词已送达，但还没有捕获到完整回复。", msgId);
-        return;
       }
-      // Already sealed an identical segment during idle — nothing more to stream.
-      if (!stream.streamMsgId && sealedText && finalText === sealedText) {
-        return;
-      }
-      const closed = await this.pushC2cStream(targetId, msgId, stream, finalText, true);
-      if (!closed) {
-        await this.finishC2cStream(targetId, msgId, stream);
-        logger.warn(
-          { chars: finalText.length, streamed: stream.sent.length },
-          "QQ stream incomplete after finalize attempt, sending full reply as normal text"
-        );
-        await this.sendPrivate(targetId, finalText, msgId, false);
-      }
+      if (failed) await fallback.update(event);
+    };
+    let reply: string;
+    try {
+      reply = media ? await media(onProgress) : await this.router.handle(channelId, text, { onProgress });
     } catch (error) {
-      clearIdle();
-      logger.warn({ error, targetId }, "QQ private stream relay failed");
-      await this.finishC2cStream(targetId, msgId, stream);
-      const fallback = (finalText || stream.sent || sealedText || "").trim();
-      if (fallback) {
-        await this.sendPrivate(targetId, fallback, msgId, false);
-      } else {
-        await this.sendPrivate(targetId, "请求失败，请查看 Courier 日志。", msgId);
-      }
+      clearTimeout(timer);
+      await closing;
+      await seal().catch(() => undefined);
+      throw error;
     } finally {
-      clearIdle();
-      // AstrBot #10066/#10069: missing input_state=10 → PC 「无法查看」/回滚.
-      if (stream.streamMsgId && !stream.finished) {
-        await this.finishC2cStream(targetId, msgId, stream);
-      }
+      clearTimeout(timer);
+      await closing;
     }
+    const answer = reply.trim() || latest?.content || "本轮未捕获到正文。";
+    try {
+      await update(finalDisplay(latest, answer), true);
+    } catch (error) {
+      logger.warn({ error }, "QQ stream completion failed");
+      failed = true;
+    } finally {
+      await seal().catch((error) => logger.warn({ error }, "QQ stream cleanup failed"));
+    }
+    if (failed) await send(answer);
   }
 
-  /** After sealing a segment, allow the next progress snapshot to open a new stream. */
   private resetC2cStreamSegment(state: C2cStreamState): void {
     state.streamMsgId = null;
     state.index = 0;
     state.sent = "";
     state.msgSeq = null;
-    state.failed = false;
     state.finished = false;
-    state.lastPushAt = 0;
   }
 
   private async relayAndReply(
     targetId: string,
     msgId: string,
-    text: string,
+    rawText: string,
     kind: "private" | "group",
     memberOpenId?: string
   ): Promise<void> {
     const channelId = kind === "private" ? `qq:${targetId}` : `qq-group:${targetId}:${memberOpenId ?? ""}`;
+    const text = await this.router.prepareImInput(channelId, rawText);
+    if (typeof text !== "string") {
+      await this.sendMenu(targetId, kind, text, { msgId }, memberOpenId);
+      return;
+    }
     const send = (content: string, markdown = false) =>
       kind === "private"
         ? this.sendPrivate(targetId, content, msgId, markdown)
         : this.sendGroup(targetId, content, msgId, markdown);
 
     if (!this.isRelayText(text)) {
-      const reply = await this.router.handle(channelId, text);
-      await send(reply);
+      await send(await this.router.handle(channelId, text));
       return;
     }
 
@@ -607,25 +598,11 @@ export class QQService {
       return;
     }
 
+    if (!await this.router.refreshIde(channelId)) return send(noIdeMessage);
     await send(`已转发给 ${this.router.ideLabel(channelId)}，正在同步完整回复…`);
-    let lastProgress = "";
-    let lastProgressAt = 0;
-    const reply = await this.router.handle(channelId, text, {
-      onProgress: async (event) => {
-        if (event.content) {
-          return;
-        }
-        const formatted = this.formatProgress(event);
-        const now = Date.now();
-        if (formatted === lastProgress || now - lastProgressAt < 8000) {
-          return;
-        }
-        lastProgress = formatted;
-        lastProgressAt = now;
-        await send(formatted);
-      }
-    });
-    if (reply && reply !== lastProgress) {
+    const updates = new TextProgress(send, 2);
+    const reply = await this.router.handle(channelId, text, { onProgress: (event) => updates.update(event) });
+    if (reply) {
       await send(reply, true);
     }
   }
@@ -785,7 +762,7 @@ export class QQService {
           op: 2,
           d: {
             token: `QQBot ${token}`,
-            intents: GROUP_AND_C2C_EVENT,
+            intents: GROUP_AND_C2C_EVENT | (config.qq.menuFeatureId ? INTERACTION_EVENT : 0),
             shard: [0, 1],
             properties: {
               $os: process.platform,
@@ -901,6 +878,51 @@ export class QQService {
     return this.token.value;
   }
 
+  private async handleMenuInteraction(payload: QQWebhookPayload): Promise<void> {
+    const event = payload.d;
+    if (!config.qq.menuFeatureId || event?.type !== 12 || !event.id || !event.user_openid) return;
+    if (this.deduper.seenBefore(`qq:interaction:${event.id}`)) return;
+    const openId = event.user_openid;
+    const allowed = !config.qq.allowedOpenIds.length || config.qq.allowedOpenIds.includes(openId);
+    const matches = event.data?.resolved?.feature_id === config.qq.menuFeatureId;
+    const token = await this.getAccessToken();
+    const ack = await fetch(`${config.qq.apiBase}/interactions/${encodeURIComponent(event.id)}`, {
+      method: "PUT",
+      headers: { "content-type": "application/json", authorization: `QQBot ${token}`, "x-union-appid": config.qq.appId },
+      body: JSON.stringify({ code: !allowed ? 4 : matches ? 0 : 1 })
+    });
+    if (!ack.ok) logger.warn({ status: ack.status }, "QQ menu acknowledgement failed");
+    if (!allowed || !matches) return;
+    const menu = await this.router.mainMenu(`qq:${openId}`);
+    const eventId = payload.id || (event.id.startsWith("INTERACTION_CREATE:") ? event.id : `INTERACTION_CREATE:${event.id}`);
+    await this.sendMenu(openId, "private", menu, { eventId });
+  }
+
+  private async sendMenu(
+    targetId: string, kind: "private" | "group", menu: QuickMenu,
+    anchor: { msgId: string } | { eventId: string }, memberOpenId?: string
+  ): Promise<void> {
+    const path = `/v2/${kind === "private" ? "users" : "groups"}/${encodeURIComponent(targetId)}/messages`;
+    const token = await this.getAccessToken();
+    const content = menuText(menu);
+    const msgId = "msgId" in anchor ? anchor.msgId : undefined;
+    const eventId = "eventId" in anchor ? anchor.eventId : undefined;
+    const keyboard = qqKeyboard(menu, memberOpenId);
+    // QQ's SDK also supports a keyboard on a text message for bots without Markdown permission.
+    for (const format of ["markdown", "text-keyboard", "text"]) {
+      const response = await this.postMessage(path, token, content, msgId, format === "markdown",
+        eventId, format === "text" ? undefined : keyboard);
+      const data = await response.json().catch(() => null) as { code?: number } | null;
+      if (response.ok && !data?.code) {
+        logger.info({ kind, format }, "QQ menu sent");
+        return;
+      }
+      logger.warn({ format, status: response.status, code: data?.code }, "QQ menu rejected");
+      if (response.status === 429 || response.status >= 500) break;
+    }
+    throw new Error("QQ menu delivery failed");
+  }
+
   private async sendPrivate(openId: string, text: string, msgId?: string, markdown = false): Promise<void> {
     await this.sendChunks(`/v2/users/${encodeURIComponent(openId)}/messages`, text, msgId, markdown);
   }
@@ -934,34 +956,6 @@ export class QQService {
         throw new Error(`QQ send failed: ${response.status} ${errBody}`);
       }
       logger.info({ path, chars: content.length, markdown: usedMarkdown }, "QQ message sent");
-    }
-  }
-
-  /**
-   * Always seal with input_state=10 once a stream_msg_id exists.
-   * Empty tail uses "\n" (AstrBot #10069). Final frame must end with "\n".
-   */
-  private async finishC2cStream(openId: string, msgId: string, state: C2cStreamState): Promise<void> {
-    if (state.finished || !state.streamMsgId) {
-      state.finished = true;
-      return;
-    }
-    let closeContent = state.sent || "\n";
-    if (!closeContent.endsWith("\n")) {
-      closeContent = `${closeContent}\n`;
-    }
-    const previousFailed = state.failed;
-    state.failed = false;
-    const ok = await this.sendC2cStreamChunk(openId, msgId, state, closeContent, true);
-    if (!ok) {
-      state.failed = true;
-      logger.warn(
-        { streamedChars: state.sent.length, index: state.index },
-        "QQ stream force-finish (input_state=10) failed"
-      );
-    }
-    if (previousFailed) {
-      state.failed = true;
     }
   }
 
@@ -1004,7 +998,8 @@ export class QQService {
         authorization: `QQBot ${token}`,
         "x-union-appid": config.qq.appId
       },
-      body: JSON.stringify(body)
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(8000)
     });
     const raw = await response.text().catch(() => "");
     if (!response.ok) {
@@ -1018,11 +1013,15 @@ export class QQService {
       );
       return false;
     }
-    let parsed: { id?: string; remain_msg_len?: number } = {};
+    let parsed: { id?: string; code?: number; remain_msg_len?: number } = {};
     try {
       parsed = raw ? (JSON.parse(raw) as { id?: string; remain_msg_len?: number }) : {};
     } catch {
       parsed = {};
+    }
+    if (parsed.code || (!done && !state.streamMsgId && !parsed.id)) {
+      logger.warn({ code: parsed.code, done }, "QQ stream missing acknowledgement");
+      return false;
     }
     if (!state.streamMsgId && parsed.id) {
       state.streamMsgId = parsed.id;
@@ -1030,7 +1029,6 @@ export class QQService {
     // Store exact accepted content_raw — replace mode forbids changing this prefix.
     state.sent = contentRaw;
     state.index += 1;
-    state.lastPushAt = Date.now();
     if (done) {
       state.finished = true;
     }
@@ -1048,109 +1046,24 @@ export class QQService {
     return true;
   }
 
-  private async pushC2cStream(
-    openId: string,
-    msgId: string,
-    state: C2cStreamState,
-    full: string,
-    done: boolean
-  ): Promise<boolean> {
-    // A sealed idle segment sets finished=true; reopen for the next snapshot / final.
-    if (state.finished && state.streamMsgId) {
-      return true;
-    }
-    if (state.finished && !state.streamMsgId) {
-      state.finished = false;
-    }
-    if (state.failed && !done) {
-      return false;
-    }
-    const sanitized = TextSecurityGuard.sanitizeOutbound(full).trim();
-    if (!sanitized && !done) {
-      return true;
-    }
-    // Skip tiny first crumbs; avoid opening a stream on a 1-char flicker.
-    if (!done && !state.streamMsgId && sanitized.length < 8) {
-      return true;
-    }
-    // Throttle mid-stream updates (AstrBot uses ~1s).
-    if (!done && state.streamMsgId && Date.now() - state.lastPushAt < QQ_STREAM_THROTTLE_MS) {
-      return true;
-    }
-    const sentLogical = state.sent.replace(/\n$/, "");
-    if (sentLogical && sanitized && sanitized.length < sentLogical.length && sentLogical.startsWith(sanitized)) {
-      if (!done) {
-        return true;
-      }
-    }
-    // replace: content_raw must keep SentContent as prefix. Cursor DOM rewrites break that —
-    // seal the old segment (AstrBot tool-break pattern) and start a fresh stream.
-    const diverged = Boolean(sentLogical && sanitized && !sanitized.startsWith(sentLogical));
-    if (diverged && state.streamMsgId) {
-      logger.info(
-        { prev: sentLogical.length, next: sanitized.length },
-        "QQ stream prefix diverged, sealing segment and starting a new one"
-      );
-      await this.finishC2cStream(openId, msgId, state);
-      this.resetC2cStreamSegment(state);
-    }
-    let next = sanitized || state.sent;
-    if (next.length > QQ_STREAM_MAX_CHARS) {
-      next = next.slice(0, QQ_STREAM_MAX_CHARS);
-      if (state.sent && !next.startsWith(state.sent.replace(/\n$/, ""))) {
-        next = state.sent;
-      }
-    }
-    if (!next) {
-      if (!done) {
-        return true;
-      }
-      // Empty finalize placeholder — required once stream_msg_id exists.
-      next = state.streamMsgId ? "\n" : "";
-      if (!next) {
-        return false;
-      }
-    }
-    // Mid-stream: never append "\n" (poisons SentContent → 40007 on next replace).
-    // Final: must end with "\n" (QQ API / AstrBot STREAM_MARKDOWN_NEWLINE_ERROR).
-    if (done && !next.endsWith("\n")) {
-      next = `${next}\n`;
-    }
-    if (!done && next === state.sent) {
-      return true;
-    }
-
-    const ok = await this.sendC2cStreamChunk(openId, msgId, state, next, done);
-    if (!ok) {
-      logger.warn(
-        { streamedChars: state.sent.length, index: state.index, done },
-        "QQ stream unavailable, will finalize and fall back to normal messages"
-      );
-      state.failed = true;
-      return false;
-    }
-    // Truncated to max chars — caller should plain-text the remainder.
-    const acceptedLogical = state.sent.replace(/\n$/, "");
-    if (done && sanitized.length > acceptedLogical.length && sanitized.startsWith(acceptedLogical)) {
-      return false;
-    }
-    return true;
-  }
-
   private async postMessage(
     path: string,
     token: string,
     content: string,
     msgId: string | undefined,
-    markdown = false
+    markdown = false,
+    eventId?: string,
+    keyboard?: ReturnType<typeof qqKeyboard>
   ): Promise<Response> {
     const body: Record<string, unknown> = markdown
       ? { msg_type: 2, markdown: { content } }
       : { content, msg_type: 0 };
-    if (msgId) {
-      body.msg_id = msgId;
-      const nextSeq = (this.seqByMsgId.get(msgId) ?? 0) + 1;
-      this.seqByMsgId.set(msgId, nextSeq);
+    if (keyboard) body.keyboard = keyboard;
+    const anchor = msgId || eventId;
+    if (anchor) {
+      body[msgId ? "msg_id" : "event_id"] = anchor;
+      const nextSeq = (this.seqByMsgId.get(anchor) ?? 0) + 1;
+      this.seqByMsgId.set(anchor, nextSeq);
       body.msg_seq = nextSeq;
     }
     return await fetch(`${config.qq.apiBase}${path}`, {

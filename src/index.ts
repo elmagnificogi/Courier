@@ -7,6 +7,8 @@ import { logger } from "./logger";
 import { DiscordService } from "./platform/DiscordService";
 import { EmailService } from "./platform/EmailService";
 import { notificationHub } from "./platform/NotificationHub";
+import { autoIde } from "./cdp/AutoIde";
+import { startMobile } from "./mobile/start";
 import { runStartupPreflightCheck } from "./cdp/CdpPreflightCheck";
 
 function consumeRestartFlag(): boolean {
@@ -24,6 +26,8 @@ function consumeRestartFlag(): boolean {
 
 async function main(): Promise<void> {
   const restarted = consumeRestartFlag();
+  const conflicts = await autoIde.start();
+  const target = autoIde.current;
   const bot = new TelegramBotService();
   const discord = new DiscordService();
   const email = new EmailService();
@@ -31,20 +35,21 @@ async function main(): Promise<void> {
   discord.start();
   email.start();
   startHealthServer();
-  const ideName = ideDisplayName();
+  startMobile();
+  const ideName = target ? ideDisplayName(target) : "未连接 IDE";
   logger.info(
-    `${ideName} multi-platform bridge started (default=${config.bridgeIdeTarget}, port=${config.port}, adapters=${enabledAdapterNames().join(",")}; /targets lists every IDE window)`
+    `${ideName} multi-platform bridge started (auto=${target ?? "none"}, preferred=${config.bridgeIdeTarget}, port=${config.port}, adapters=${enabledAdapterNames().join(",")}; /targets lists every IDE window)`
   );
 
-  const startupNotice = restarted
-    ? "Courier 已重启并上线。"
-    : `Courier 已启动（${ideName}，端口 ${config.port}，适配器 ${enabledAdapterNames().join(",") || "无"}）。`;
-  notificationHub.notifyAll(startupNotice).catch((error) => {
+  const startupNotice = `Courier 已${restarted ? "重启" : "启动"}（${ideName}，端口 ${config.port}，适配器 ${enabledAdapterNames().join(",") || "无"}）。`;
+  notificationHub.notifyAll([startupNotice, ...conflicts].join("\n")).catch((error) => {
     logger.warn({ error }, "Failed to send startup notify");
   });
 
-  // Preflight still runs and logs; IM alerts only for real conflicts / selector issues — not "IDE not up yet".
-  runStartupPreflightCheck((msg) => notificationHub.notifyAll(msg)).catch(() => {});
+  if (target && config.bridgeBackendMode === "cdp") {
+    // Confirmed port conflicts are already in the startup notice. Keep DOM diagnostics in the log.
+    void runStartupPreflightCheck(undefined, target);
+  }
 }
 
 main().catch((error) => {

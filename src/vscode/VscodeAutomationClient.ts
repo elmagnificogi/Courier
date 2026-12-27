@@ -27,13 +27,13 @@ export class VscodeAutomationClient {
     }
   }
 
-  async selectTarget(selection: "auto" | number): Promise<BridgeResponse> {
+  async selectTarget(selection: "auto" | number, expectedId?: string): Promise<BridgeResponse> {
     if (selection === "auto") {
       this.cdp.clearManualTarget();
       return { text: "Target selection set to auto.", metadata: { target_mode: "auto" } };
     }
 
-    const target = await this.cdp.setManualTargetByPageIndex(selection - 1);
+    const target = await this.cdp.setManualTargetByPageIndex(selection - 1, expectedId);
     if (!target) {
       const pages = await this.cdp.listPageTargets();
       return {

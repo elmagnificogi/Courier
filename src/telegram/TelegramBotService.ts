@@ -4,16 +4,20 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { access } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { config, IdeTarget, ideDisplayName, ideSupportsDebugMode } from "../config";
+import { autoIde } from "../cdp/AutoIde";
+import { canRunWithoutIde, noIdeMessage } from "../platform/quickMenu";
 import { logger } from "../logger";
 import { BridgeService } from "../bridge/BridgeService";
 import { BridgeMode } from "../types";
 import { ChatStateStore } from "./ChatStateStore";
 import { TextSecurityGuard } from "../security/TextSecurityGuard";
 import { notificationHub } from "../platform/NotificationHub";
+import { SessionMenu, sessionCommand } from "../platform/sessionMenu";
 
 export class TelegramBotService {
   private readonly bot = new Bot(config.telegramBotToken || "0:disabled");
   private readonly bridge = new BridgeService();
+  private readonly sessions = new SessionMenu(this.bridge);
   private nextRequestId = 1;
   private readonly latestDeliveredByChat = new Map<number, { requestId: number; text: string; at: number }>();
   private readonly activeRequestByChat = new Map<number, number>();
@@ -127,6 +131,11 @@ export class TelegramBotService {
     }
 
     const text = msg.text?.trim();
+    if (!this.ideByChat.has(msg.chat.id)) await autoIde.refresh();
+    if (!this.currentIde(msg.chat.id) && !canRunWithoutIde(text ?? "")) {
+      await this.sendText(msg.chat.id, noIdeMessage);
+      return;
+    }
     if (msg.photo && msg.photo.length > 0) {
       await this.handlePhotoMessage(msg);
       return;
@@ -137,6 +146,12 @@ export class TelegramBotService {
     }
 
     if (!text) {
+      return;
+    }
+
+    const session = sessionCommand(text);
+    if (session) {
+      await this.handleSessionCommand(msg.chat.id, msg.from?.id, session);
       return;
     }
 
@@ -306,6 +321,17 @@ export class TelegramBotService {
       return;
     }
 
+    if (!this.ideByChat.has(chatId)) await autoIde.refresh();
+    if (!this.currentIde(chatId) && !canRunWithoutIde(command)) {
+      await this.sendText(chatId, noIdeMessage);
+      return;
+    }
+    if (/^\/sessions?(?:\s|$)/.test(command)) {
+      if (config.allowedTelegramUserIds.length && !config.allowedTelegramUserIds.includes(String(query.from.id))) return;
+      await this.handleSessionCommand(chatId, query.from.id, command);
+      return;
+    }
+
     if (command === "/models") {
       await this.sendText(chatId, await this.withTimeout(this.bridge.listModels(this.ideFor(chatId)), "Model listing timed out."));
       return;
@@ -383,9 +409,9 @@ export class TelegramBotService {
   }
 
   private helpTextCompact(chatId?: number): string {
-    const selected = chatId === undefined ? config.bridgeIdeTarget : this.ideFor(chatId);
-    const ide = ideDisplayName(selected);
-    const modeHelp = ideSupportsDebugMode(selected) ? "ask|code|plan|debug" : "ask|code|plan";
+    const selected = chatId === undefined ? autoIde.current : this.currentIde(chatId);
+    const ide = selected ? ideDisplayName(selected) : "未连接";
+    const modeHelp = selected && ideSupportsDebugMode(selected) ? "ask|code|plan|debug" : "ask|code|plan";
     const vscodeNote =
       selected === "vscode"
         ? "- VS Code mode/new-chat only report success when confirmed; otherwise they return explicit unverified/failed status."
@@ -399,7 +425,7 @@ export class TelegramBotService {
       "- `/queue` view pending attachments",
       "- `/last` show the last AI reply",
       "- `/targets` list open windows across Cursor, Codex, Windsurf, and VS Code",
-      "- `/resume` continue from where we left off",
+      "- `/sessions` 选择当前窗口中的 Codex 或 Cursor 会话",
       "- `/launch [cursor|codex]` start Cursor or Codex with remote debugging",
       "",
       "## Common Commands",
@@ -417,9 +443,9 @@ export class TelegramBotService {
   }
 
   private helpTextAll(chatId?: number): string {
-    const selected = chatId === undefined ? config.bridgeIdeTarget : this.ideFor(chatId);
-    const ide = ideDisplayName(selected);
-    const modeHelp = ideSupportsDebugMode(selected) ? "ask|code|plan|debug" : "ask|code|plan";
+    const selected = chatId === undefined ? autoIde.current : this.currentIde(chatId);
+    const ide = selected ? ideDisplayName(selected) : "未连接";
+    const modeHelp = selected && ideSupportsDebugMode(selected) ? "ask|code|plan|debug" : "ask|code|plan";
     const vscodeBoundaryNote =
       selected === "vscode"
         ? "- VS Code mode/new-chat use strict confirmation semantics: switched only on exact Ask/Agent/Plan or new-chat signal; otherwise explicit unverified/failed."
@@ -441,6 +467,7 @@ export class TelegramBotService {
       "- `/usage` show usage diagnostics",
       "- `/progress` show active request progress",
       "- `/targets` list open windows across IDEs",
+      "- `/sessions` 查看会话，`/session 2` 切换至第 2 个会话",
       "- `/target <index>|auto` send this chat to that window, or return to automatic selection",
       "- `/chats` alias for target list/status",
       "- `/diag` show bridge diagnostics",
@@ -467,29 +494,6 @@ export class TelegramBotService {
   }
 
   private quickActionsKeyboard(): InlineKeyboardMarkup {
-    if (config.bridgeIdeTarget === "windsurf") {
-      return {
-        inline_keyboard: [
-          [
-            { text: "New chat", callback_data: "cmd:/newchat" },
-            { text: "Last", callback_data: "cmd:/last" }
-          ],
-          [
-            { text: "Mode Ask", callback_data: "cmd:/mode ask" },
-            { text: "Mode Code", callback_data: "cmd:/mode code" }
-          ],
-          [
-            { text: "Mode Plan", callback_data: "cmd:/mode plan" },
-            { text: "Context %", callback_data: "cmd:/context" }
-          ],
-          [
-            { text: "Restart", callback_data: "cmd:/restart" },
-            { text: "Help", callback_data: "cmd:/help" }
-          ]
-        ]
-      };
-    }
-
     return {
       inline_keyboard: [
         [
@@ -513,7 +517,8 @@ export class TelegramBotService {
   }
 
   private async handleLastCommand(chatId: number): Promise<void> {
-    const latest = await this.bridge.latestResponse(this.ideFor(chatId));
+    const current = this.currentIde(chatId);
+    const latest = current ? await this.bridge.latestResponse(current) : null;
     const cached = this.latestDeliveredByChat.get(chatId);
     const stored = this.stateStore.getLastDelivered(chatId);
     const lastPrompt = this.lastPromptByChat.get(chatId)?.prompt ?? this.stateStore.getLastPrompt(chatId)?.prompt ?? null;
@@ -726,8 +731,39 @@ export class TelegramBotService {
     await this.sendText(chatId, await this.bridge.switchMode(mode, this.ideFor(chatId)));
   }
 
+  private currentIde(chatId: number): IdeTarget | null {
+    return this.ideByChat.get(chatId) ?? autoIde.current;
+  }
+
   private ideFor(chatId: number): IdeTarget {
-    return this.ideByChat.get(chatId) ?? config.bridgeIdeTarget;
+    return this.currentIde(chatId) ?? config.bridgeIdeTarget;
+  }
+
+  private async handleSessionCommand(chatId: number, userId: number | undefined, command: string): Promise<void> {
+    if (!userId) return;
+    const channel = `telegram:${chatId}:${userId}`;
+    const ide = this.ideFor(chatId);
+    if (command.startsWith("/sessions")) {
+      const page = await this.sessions.page(channel, ide, command);
+      const inline_keyboard = page.buttons.flatMap(button => {
+        const action = sessionCommand(button.input);
+        return action ? [[{ text: button.label, callback_data: "cmd:" + action }]] : [];
+      });
+      await this.sendText(chatId, `${page.title}\n${page.description}`, { reply_markup: { inline_keyboard } });
+      return;
+    }
+    if (this.activeRequestByChat.has(chatId) || this.pendingAttachmentByChat.has(chatId)) {
+      await this.sendText(chatId, "请先处理当前请求或待发送的附件，再切换会话。");
+      return;
+    }
+    const result = await this.sessions.select(channel, ide, command);
+    if (result.ok) {
+      this.latestDeliveredByChat.delete(chatId);
+      this.lastPromptByChat.delete(chatId);
+      this.pendingAssistantQuestionByChat.delete(chatId);
+      this.stateStore.clearLastExchange(chatId);
+    }
+    await this.sendText(chatId, result.text);
   }
 
   private async handleTargetCommand(chatId: number, text: string): Promise<void> {

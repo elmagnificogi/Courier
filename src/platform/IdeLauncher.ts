@@ -20,45 +20,90 @@ export function resolveLaunchIde(arg: string, current: IdeTarget): { ide: IdeTar
   return { error: "用法：/launch、/launch cursor 或 /launch codex。" };
 }
 
-export async function launchIde(ide: IdeTarget): Promise<string> {
-  const name = ideDisplayName(ide);
-  if (!LAUNCHABLE.has(ide)) {
-    return "目前只能启动 Cursor 或 Codex。用法：/launch cursor 或 /launch codex。";
-  }
-  if (process.platform !== "win32") {
-    return "启动 IDE 目前只支持 Windows。";
-  }
-
-  const debugUrl = ideDebugUrl(ide).replace(/\/$/, "");
-  const port = debugPort(debugUrl, ide);
-  if (await debugPortOpen(debugUrl)) {
-    return `${name} 已在运行，调试端口已打开。`;
-  }
-
-  const state = await inspectMainProcesses(processNames(ide), port);
-  if (state === "plain") {
-    return `${name} 已在运行，但没有打开远程调试端口。请先完全退出 ${name}，再发送 /launch。`;
-  }
-  if (state === "debug") {
-    const ready = await waitForDebug(debugUrl, 15000);
-    return ready
-      ? `${name} 已在运行，调试端口已打开。`
-      : `${name} 已带调试参数启动，但端口还没打开。过几秒再发指令。`;
-  }
-
-  const started = await startIde(ide, port);
-  if (!started.ok) {
-    return started.message;
-  }
-  const ready = await waitForDebug(debugUrl, 20000);
-  if (ready) {
-    return `已启动 ${name}，调试端口已打开。可以直接发指令。`;
-  }
-  return `已尝试启动 ${name}，但调试端口还没打开。如果窗口没出现，请确认本机已安装 ${name}；如果它本来就开着，请先完全退出再发 /launch。`;
+export interface IdeSession {
+  state: "absent" | "plain" | "ambiguous" | "conflict" | "debug" | "changed" | "closed" | "blocked" | "unknown";
+  identity: string;
+  exe: string;
 }
 
-function processNames(ide: IdeTarget): string[] {
-  return ide === "codex" ? ["Codex.exe", "ChatGPT.exe"] : ["Cursor.exe"];
+interface CloseRequest {
+  identity: string;
+  force: boolean;
+}
+
+export function inspectIde(ide: IdeTarget): Promise<IdeSession> {
+  return checkSession(ide);
+}
+
+async function checkSession(ide: IdeTarget, request?: CloseRequest): Promise<IdeSession> {
+  const unknown: IdeSession = { state: "unknown", identity: "", exe: "" };
+  if (process.platform !== "win32" || !LAUNCHABLE.has(ide)) return unknown;
+  const url = new URL(ideDebugUrl(ide));
+  if (!["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)) return unknown;
+  if (request && !/^\d+-\d+$/.test(request.identity)) return unknown;
+  const script = path.resolve(__dirname, "../../scripts/windows/ide-session.ps1").replace(/'/g, "''");
+  const close = request ? ` -CloseIdentity '${request.identity}'${request.force ? " -ForceClose" : ""}` : "";
+  const result = await runPowerShell(`& '${script}' -Ide ${ide} -Port ${debugPort(url.href, ide)}${close}`, 25000);
+  if (result.code === 0) {
+    try { return JSON.parse(result.stdout) as IdeSession; } catch { return unknown; }
+  }
+  logger.warn({ ide, code: result.code }, "Desktop process inspection failed");
+  return unknown;
+}
+
+const launching = new Set<IdeTarget>();
+
+export function launchIde(ide: IdeTarget): Promise<string>;
+export function launchIde(ide: IdeTarget, request: CloseRequest): Promise<string | { blocked: true }>;
+export async function launchIde(ide: IdeTarget, request?: CloseRequest): Promise<string | { blocked: true }> {
+  const name = ideDisplayName(ide);
+  if (!LAUNCHABLE.has(ide)) return "目前只能启动 Cursor 或 Codex。";
+  if (process.platform !== "win32") return "启动 IDE 目前只支持 Windows。";
+  if (launching.has(ide)) return `${name} 正在启动或重开，请稍候。`;
+  launching.add(ide);
+  try {
+    const debugUrl = ideDebugUrl(ide).replace(/\/$/, "");
+    const port = debugPort(debugUrl, ide);
+    const session = await inspectIde(ide);
+    logger.info({ ide, port, state: session.state, action: request ? (request.force ? "force" : "close") : "launch" }, "Desktop session checked");
+    if (session.state === "conflict") return `端口 ${port} 已被其他进程占用，未关闭任何应用。`;
+    if (session.state === "ambiguous") return `检测到多个独立的 ${name} 进程，无法安全确定要重开的实例。`;
+    if (session.state === "unknown") return `无法确认本机 ${name} 的运行状态，未执行操作。`;
+    if (session.state === "debug") {
+      return await debugPortOpen(debugUrl) ? `${name} 已开启调试。请用「切换已有窗口」选择目标。` :
+        `${name} 已占用端口 ${port}，但调试接口尚未就绪。`;
+    }
+    if (request && (session.state !== "plain" || session.identity !== request.identity)) {
+      return "应用实例已变化，未执行关闭。请重新选择重开。";
+    }
+    if (session.state === "plain") {
+      if (!request) return `${name} 已运行但未开启调试。发送「重开 ${name}」可确认退出后重新启动。`;
+      const result = await checkSession(ide, request);
+      logger.info({ ide, state: result.state, force: request.force }, "Desktop shutdown result");
+      if (result.state === "blocked" && result.identity === request.identity) {
+        return request.force ? `${name} 仍未退出，已停止重开。请在电脑上检查。` : { blocked: true };
+      }
+      if (result.state !== "closed" || result.identity !== request.identity || (await inspectIde(ide)).state !== "absent") {
+        return "应用或端口状态已变化，未继续启动。请重新检查窗口。";
+      }
+    } else if (session.state !== "absent") {
+      return "应用状态异常，未继续启动。";
+    }
+    const started = await startIde(ide, port, session.exe);
+    if (!started.ok) return started.message;
+    const ready = await waitForDebug(debugUrl, 40000);
+    const current = await inspectIde(ide);
+    logger.info({ ide, port, state: current.state, ready }, "Desktop launch result");
+    if (ready && current.state === "debug") {
+      return `已${request ? "重开" : "启动"} ${name}，调试端口 ${port} 已就绪。用「切换已有窗口」选择接收任务的窗口。`;
+    }
+    if (current.state === "conflict") return `启动后端口 ${port} 已被其他进程占用，未连接到 ${name}。`;
+    if (current.state === "absent") return `未检测到 ${name} 进程。请检查安装路径和启动权限。`;
+    if (current.state === "plain") return `${name} 正在运行，但调试端口 ${port} 仍未开启。请检查电脑上的提示或发送「重开 ${name}」。`;
+    return `已请求启动 ${name}，尚未确认调试端口 ${port} 就绪。请稍后查看「切换已有窗口」。`;
+  } finally {
+    launching.delete(ide);
+  }
 }
 
 function debugPort(debugUrl: string, ide: IdeTarget): string {
@@ -76,7 +121,9 @@ function debugPort(debugUrl: string, ide: IdeTarget): string {
 async function debugPortOpen(debugUrl: string): Promise<boolean> {
   try {
     const response = await fetch(`${debugUrl}/json/version`, { signal: AbortSignal.timeout(1500) });
-    return response.ok;
+    if (!response.ok) return false;
+    const data = await response.json() as { webSocketDebuggerUrl?: string };
+    return Boolean(data.webSocketDebuggerUrl);
   } catch {
     return false;
   }
@@ -99,31 +146,11 @@ function delay(ms: number): Promise<void> {
   });
 }
 
-async function inspectMainProcesses(names: string[], port: string): Promise<"absent" | "debug" | "plain" | "unknown"> {
-  const nameList = names.map((name) => `'${name.replace(/'/g, "''")}'`).join(",");
-  const script = [
-    `$names = @(${nameList})`,
-    "$procs = @()",
-    "foreach ($name in $names) {",
-    "  $procs += @(Get-CimInstance Win32_Process -Filter \"Name = '$name'\" | Where-Object { $_.CommandLine -and $_.CommandLine -notlike '*--type=*' })",
-    "}",
-    "if ($procs.Count -eq 0) { 'absent' }",
-    `elseif (@($procs | Where-Object { $_.CommandLine -like '*--remote-debugging-port=${port}*' }).Count -gt 0) { 'debug' }`,
-    "else { 'plain' }"
-  ].join("\n");
-  const result = await runPowerShell(script, 20000);
-  const token = result.stdout.trim().split(/\s+/).pop() ?? "";
-  if (token === "absent" || token === "debug" || token === "plain") {
-    return token;
-  }
-  logger.warn({ code: result.code, stderr: result.stderr.slice(0, 500) }, "IDE process inspection failed");
-  return "unknown";
-}
-
-async function startIde(ide: IdeTarget, port: string): Promise<{ ok: true } | { ok: false; message: string }> {
+async function startIde(ide: IdeTarget, port: string, previousExe: string): Promise<{ ok: true } | { ok: false; message: string }> {
   const name = ideDisplayName(ide);
-  const args = [`--remote-debugging-port=${port}`, "--remote-allow-origins=*"];
-  const exe = findExe(ide);
+  const args = [`--remote-debugging-port=${port}`, "--remote-debugging-address=127.0.0.1"];
+  if (ide === "codex" && /[\\/]WindowsApps[\\/]/i.test(previousExe)) return startCodexStoreApp(port);
+  const exe = previousExe || findExe(ide);
   if (exe) {
     try {
       await spawnDetached(exe, args);
@@ -134,7 +161,7 @@ async function startIde(ide: IdeTarget, port: string): Promise<{ ok: true } | { 
     }
   }
   if (ide === "codex") {
-    return startCodexStoreApp();
+    return startCodexStoreApp(port);
   }
   return {
     ok: false,
@@ -153,8 +180,7 @@ function findExe(ide: IdeTarget): string | null {
           path.join(localAppData, "Programs", "Cursor", "Cursor.exe")
         ]
       : [
-          path.join(localAppData, "Programs", "Codex", "Codex.exe"),
-          path.join(localAppData, "Programs", "ChatGPT", "ChatGPT.exe")
+          path.join(localAppData, "Programs", "Codex", "Codex.exe")
         ];
   return candidates.find((candidate) => candidate && existsSync(candidate)) ?? null;
 }
@@ -167,13 +193,13 @@ function configuredCursorExe(): string {
   return configured;
 }
 
-async function startCodexStoreApp(): Promise<{ ok: true } | { ok: false; message: string }> {
+async function startCodexStoreApp(port: string): Promise<{ ok: true } | { ok: false; message: string }> {
   const scriptPath = path.resolve(__dirname, "..", "..", "scripts", "windows", "launch-codex-debug.ps1");
   if (!existsSync(scriptPath)) {
     return { ok: false, message: "没找到 Codex 启动脚本。" };
   }
   const quoted = scriptPath.replace(/'/g, "''");
-  const result = await runPowerShell(`& '${quoted}' -Quiet`, 30000);
+  const result = await runPowerShell(`& '${quoted}' -Quiet -Port ${port}`, 30000);
   if (result.code === 0) {
     return { ok: true };
   }

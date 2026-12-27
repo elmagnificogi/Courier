@@ -114,6 +114,9 @@ export class WeChatService {
   }
 
   private extractText(xml: string, msgType: string): string {
+    if (msgType === "event" && xmlTag(xml, "Event").toLowerCase() === "click" && xmlTag(xml, "EventKey") === "courier_menu") {
+      return "菜单";
+    }
     if (msgType === "text") {
       return xmlTag(xml, "Content").trim();
     }
@@ -139,7 +142,7 @@ export class WeChatService {
       return;
     }
     try {
-      const reply = await this.router.handle(`wechat:${fromUser}`, text);
+      const reply = await this.router.handleImText(`wechat:${fromUser}`, text);
       await this.sendText(fromUser, reply);
     } catch (error) {
       logger.warn({ error, fromUser }, "WeChat command failed");

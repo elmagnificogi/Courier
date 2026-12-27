@@ -1,0 +1,146 @@
+import { TextSecurityGuard } from "../security/TextSecurityGuard";
+import type { View } from "./desktop";
+import { sha, type MobileStore } from "./store";
+
+export type QuestionItem = {
+  type: string;
+  id: string;
+  delivery?: string | null;
+  questions?: Array<{ title: string; options: string[] | null; isSecret?: boolean }> | null;
+  content?: Array<{ type: string; text?: string }>;
+};
+
+export interface AsyncQuestion {
+  id: string;
+  group: string;
+  title: string;
+  choices: string[];
+}
+
+export interface Answer {
+  questionItemId: string;
+  question: string;
+  answer: string;
+}
+
+const open = "<send_user_message_question_reply>";
+const close = "</send_user_message_question_reply>";
+
+export function readAnswers(text: string): Answer[] {
+  const value = text.trim();
+  if (!value.startsWith(open) || !value.endsWith(close)) return [];
+  try {
+    const rows = JSON.parse(value.slice(open.length, -close.length));
+    if (!Array.isArray(rows) || !rows.length || !rows.every(row => typeof row?.questionItemId === "string" &&
+        typeof row.question === "string" && typeof row.answer === "string")) return [];
+    return rows;
+  } catch { return []; }
+}
+
+export function encodeAnswers(rows: Answer[]) {
+  // Preserve Codex's item IDs and quote all text as JSON, including literal closing tags in user input.
+  return open + "\n" + JSON.stringify(rows).replace(/</g, "\\u003c").replace(/>/g, "\\u003e") + "\n" + close;
+}
+
+export function itemPrompt(item: QuestionItem) {
+  return item.content?.filter(c => c.type === "text").map(c => c.text).join("\n") ?? "";
+}
+
+export function displayPrompt(raw: string) {
+  const rows = readAnswers(raw);
+  return rows.length ? rows.map(r => "回答「" + r.question + "」\n" + r.answer).join("\n\n") : raw;
+}
+
+// Only structured, non-secret questions. Never infer a native request from assistant prose.
+export function openQuestions(items: QuestionItem[]): AsyncQuestion[] {
+  const pending = new Map<string, AsyncQuestion>();
+  for (const item of items) {
+    if (item.type === "userMessage") {
+      const replies = readAnswers(itemPrompt(item));
+      if (!replies.length) pending.clear();
+      for (const row of replies) {
+        if (pending.get(row.questionItemId)?.title === row.question) pending.delete(row.questionItemId);
+      }
+    }
+    if (item.type !== "agentMessage" || item.delivery !== "async" || !item.id || !Array.isArray(item.questions)) continue;
+    item.questions.forEach((q, index) => {
+      if (!q || q.isSecret || typeof q.title !== "string" || !q.title.trim() ||
+          (q.options != null && (!Array.isArray(q.options) || q.options.some(v => typeof v !== "string")))) return;
+      const choices = q.options ?? [];
+      if ([q.title, ...choices].some(v => TextSecurityGuard.sanitizeOutbound(v) !== v)) return;
+      const id = JSON.stringify(["request_user_input_async", item.id, index]);
+      pending.set(id, { id, group: item.id, title: q.title, choices });
+    });
+  }
+  return Array.from(pending.values());
+}
+
+export function questionKey(session: string, turn: string, q: AsyncQuestion) {
+  return sha(JSON.stringify([session, turn, q.id, q.title, q.choices]));
+}
+
+// Keep partially filled forms in memory. Receipt storage contains only hashed references and delivery state.
+export class CodexQuestions {
+  private readonly drafts = new Map<string, Answer>();
+  private readonly receipts = new Map<string, string>();
+  private sending = false;
+  constructor(private readonly store?: Pick<MobileStore, "receipt" | "markQuestion">) {}
+
+  get busy() { return this.sending; }
+
+  private form(session: string, turn: string, rows: AsyncQuestion[]) {
+    const entries = rows.map(q => {
+      const key = questionKey(session, turn, q);
+      return { q, key, answer: this.drafts.get(key), state: this.receipts.get(key) ?? this.store?.receipt(key) };
+    });
+    const current = entries.find(e => !e.state && !e.answer);
+    const group = entries.filter(e => !e.state && e.q.group === current?.q.group);
+    return { current, group, hidden: entries.filter(e => e.state === "dismissed"), queued: entries.some(e => e.state === "queued") };
+  }
+
+  decorate(view: View, turn: string, rows: AsyncQuestion[]): View {
+    if (!rows.length || view.question) return view;
+    const { current, group, hidden, queued } = this.form(view.session, turn, rows);
+    if (!current && hidden.length) return { ...view, questionHidden: true, questionHint: "已收起未回答的提问。" };
+    if (!current) return queued ? { ...view, questionHint: "答案已加入桌面队列，当前轮结束后可能才会收到。" } : view;
+    const count = group.length > 1 ? "第 " + (group.indexOf(current) + 1) + " / " + group.length + " 题 · " : "";
+    return { ...view, revision: current.key, question: current.q.title, choices: current.q.choices,
+      asyncQuestion: true, questionHint: count + "选择一项或输入回答，最后一题答完后提交。" };
+  }
+
+  async answer(view: View, turn: string, rows: AsyncQuestion[], index: number, reply: string | undefined,
+    deliver: (message: string) => Promise<"queued" | "sent">) {
+    const { current, group, hidden } = this.form(view.session, turn, rows);
+    if (!this.sending && index === -5 && view.questionHidden && hidden.length) {
+      for (const entry of hidden) {
+        this.receipts.delete(entry.key);
+        this.store?.markQuestion(entry.key, "");
+      }
+      return "已展开问题。";
+    }
+    if (this.sending || !current || current.key !== view.revision) throw new Error("问题已变化或正在提交，请勿重复操作。");
+    const finish = (state: string) => {
+      for (const entry of group) {
+        this.receipts.set(entry.key, state);
+        this.drafts.delete(entry.key);
+        this.store?.markQuestion(entry.key, state);
+      }
+    };
+    if (index === -4) { finish("dismissed"); return "已收起这组问题，没有发送答案。"; }
+    const answer = index === -3 ? reply?.trim() : current.q.choices[index];
+    if (!answer || !TextSecurityGuard.evaluatePrompt(answer).allowed) throw new Error("回答无效或已被安全策略拦截。");
+    const row = { questionItemId: current.q.id, question: current.q.title, answer };
+    if (group.some(e => e !== current && !e.answer)) {
+      this.drafts.set(current.key, row);
+      return "已记录，请继续回答下一题。";
+    }
+    const payload = encodeAnswers(group.map(e => e === current ? row : e.answer!));
+    if (payload.length > 16000) throw new Error("回答过长，请缩短后重试。");
+    this.sending = true;
+    try {
+      const result = await deliver(payload);
+      finish(result);
+      return result === "queued" ? "答案已加入桌面 Codex 队列。" : "答案已提交给当前任务。";
+    } finally { this.sending = false; }
+  }
+}

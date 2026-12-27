@@ -1,13 +1,16 @@
-import { config, ideDisplayName } from "../config";
+import { config } from "../config";
+import { assistantText, DesktopTurn, turnExpression, watchDesktopTurn } from "../cdp/desktopTurn";
 import { ClientDomains, CdpTargetSummary, wait } from "../cdp/BaseCdpClient";
 import { logger } from "../logger";
 import { BridgeMode, BridgeResponse, SendPromptOptions } from "../types";
 import { CodexCdpClient } from "./CodexCdpClient";
+import { DesktopSessions } from "../cdp/desktopSessions";
 
 const IDE = "Codex";
 
 export class CodexAutomationClient {
   private readonly cdp = new CodexCdpClient();
+  readonly sessions = new DesktopSessions("codex", this.cdp);
 
   async listChatTargets(): Promise<CdpTargetSummary[]> {
     try {
@@ -27,12 +30,12 @@ export class CodexAutomationClient {
     }
   }
 
-  async selectTarget(selection: "auto" | number): Promise<BridgeResponse> {
+  async selectTarget(selection: "auto" | number, expectedId?: string): Promise<BridgeResponse> {
     if (selection === "auto") {
       this.cdp.clearManualTarget();
       return { text: "目标选择已改回自动。", metadata: { target_mode: "auto" } };
     }
-    const target = await this.cdp.setManualTargetByPageIndex(selection - 1);
+    const target = await this.cdp.setManualTargetByPageIndex(selection - 1, expectedId);
     if (!target) {
       const pages = await this.cdp.listPageTargets();
       return {
@@ -136,15 +139,16 @@ export class CodexAutomationClient {
     logger.info({ length: prompt.length }, "Codex prompt relay requested");
     const maxMs = options?.onProgress ? config.codexRelayMaxMs : config.codexActionTimeoutMs;
     try {
-      const relay = await this.cdp.withClient(async (client) => {
+      const relay = await this.sessions.relay(async (client) => {
         const focused = await this.focusComposer(client);
         if (!focused) {
           return { status: "failed-focus" as const, text: null as string | null };
         }
-        const baseline = await this.readAssistant(client);
+        const baseline = await this.readTurn(client);
+        await options?.beforeSubmit?.(client);
         await this.cdp.sendText(client, prompt);
         await this.pressEnter(client);
-        const text = await this.pollAssistant(client, baseline, maxMs, options);
+        const text = await watchDesktopTurn(() => this.readTurn(client), baseline, prompt, maxMs, options);
         return { status: "submitted" as const, text };
       });
       if (relay.status === "failed-focus") {
@@ -168,7 +172,7 @@ export class CodexAutomationClient {
 
   async latestAssistantSnippet(): Promise<string | null> {
     try {
-      return await this.cdp.withClient(async (client) => this.readAssistant(client));
+      return await this.cdp.withClient(async (client) => assistantText(await this.readTurn(client)) || null);
     } catch (error) {
       logger.warn({ error }, "Failed reading latest Codex assistant snippet");
       return null;
@@ -257,7 +261,7 @@ export class CodexAutomationClient {
     const expression = `(() => {
       const configured = ${JSON.stringify(selector)};
       const visible = (el) => {
-        if (!el) return false;
+        if (!el || el.closest('[data-app-shell-active-page="false"],[inert],[aria-hidden="true"]')) return false;
         const rect = el.getBoundingClientRect();
         const style = window.getComputedStyle(el);
         return rect.width > 8 && rect.height > 8 && style.visibility !== 'hidden' && style.display !== 'none';
@@ -303,78 +307,8 @@ export class CodexAutomationClient {
     });
   }
 
-  private async readAssistant(client: ClientDomains): Promise<string | null> {
-    const snapshot = await this.readTurn(client);
-    return snapshot.text;
-  }
-
-  private async pollAssistant(
-    client: ClientDomains,
-    baseline: string | null,
-    maxMs: number,
-    options?: SendPromptOptions
-  ): Promise<string | null> {
-    const started = Date.now();
-    let latest = baseline;
-    let lastChange = started;
-    let sawGeneration = false;
-    while (Date.now() - started < maxMs) {
-      if (options?.signal?.aborted) {
-        break;
-      }
-      await wait(1200);
-      const snapshot = await this.readTurn(client);
-      if (snapshot.generating) {
-        sawGeneration = true;
-      }
-      if (snapshot.text && snapshot.text !== latest) {
-        latest = snapshot.text;
-        lastChange = Date.now();
-        if (options?.onProgress && latest !== baseline) {
-          await options.onProgress({
-            phase: snapshot.generating ? "working" : "waiting",
-            text: `${ideDisplayName("codex")} 正在回复…`,
-            content: latest
-          });
-        }
-      }
-      const changed = Boolean(latest && latest !== baseline);
-      const quietFor = Date.now() - lastChange;
-      if (changed && snapshot.finalized && !snapshot.generating && quietFor > 2000 && (sawGeneration || quietFor > 2000)) {
-        break;
-      }
-    }
-    return latest && latest !== baseline ? latest : null;
-  }
-
-  private async readTurn(client: ClientDomains): Promise<{ text: string | null; generating: boolean; finalized: boolean }> {
-    const snapshot = await this.cdp.evaluateJson<{ text: string | null; generating: boolean; finalized: boolean }>(
-      client,
-      `(() => {
-        const assistants = Array.from(document.querySelectorAll('[data-markdown-text-style="assistant-message"]'));
-        const last = assistants.length > 0 ? assistants[assistants.length - 1] : null;
-        const turn = last ? last.closest('[data-content-search-turn-key]') : null;
-        const nodes = turn
-          ? Array.from(turn.querySelectorAll('[data-markdown-text-style="assistant-message"]'))
-          : (last ? [last] : []);
-        const parts = nodes
-          .map((node) => String(node.innerText || '').trim())
-          .filter((value) => value.length > 0);
-        const text = parts.length > 0 ? parts.join('\\n\\n') : null;
-        const finalized = Boolean(last && last.closest('[data-local-conversation-final-assistant="true"]'));
-        const stop = Array.from(document.querySelectorAll('button,[role="button"]')).some((el) => {
-          const rect = el.getBoundingClientRect();
-          const label = String(el.getAttribute('aria-label') || el.innerText || '');
-          return rect.width > 4 && rect.height > 4 && /stop|停止/i.test(label);
-        });
-        return { text, generating: stop || Boolean(text && !finalized), finalized };
-      })()`
-    );
-    return {
-      text: snapshot?.text?.trim() ? snapshot.text.trim() : null,
-      generating: snapshot?.generating === true,
-      finalized: snapshot?.finalized === true
-    };
+  private readTurn(client: ClientDomains): Promise<DesktopTurn | null> {
+    return this.cdp.evaluateJson(client, turnExpression("codex", config.codexResponseSelector));
   }
 
   private async clickLabel(client: ClientDomains, label: string): Promise<boolean> {

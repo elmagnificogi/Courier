@@ -1,4 +1,5 @@
 import CDP from "chrome-remote-interface";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { logger } from "../logger";
@@ -81,6 +82,8 @@ function sleep(ms: number): Promise<void> {
 }
 
 export class BaseCdpClient {
+  // Mobile requests must never change the IM adapters' shared manual selection.
+  static readonly fixedTarget = new AsyncLocalStorage<string>();
   private static sharedSelectionByEndpoint = new Map<
     string,
     { manualTargetId: string | null; lastTargetTitle: string | null; lastTargetUrl: string | null }
@@ -115,14 +118,14 @@ export class BaseCdpClient {
     return targets.filter((target) => target.type === "page");
   }
 
-  async setManualTargetByPageIndex(pageIndex: number): Promise<CdpTargetSummary | null> {
+  async setManualTargetByPageIndex(pageIndex: number, expectedId?: string): Promise<CdpTargetSummary | null> {
     await this.ensureSelectionStateLoaded();
     const pages = await this.listPageTargets();
     if (pageIndex < 0 || pageIndex >= pages.length) {
       return null;
     }
     const selected = pages.at(pageIndex) ?? null;
-    if (!selected) {
+    if (!selected || (expectedId && selected.id !== expectedId)) {
       return null;
     }
     this.manualTargetId = selected.id;
@@ -284,6 +287,12 @@ export class BaseCdpClient {
   }
 
   protected async selectTarget(): Promise<CdpTargetSummary> {
+    const id = BaseCdpClient.fixedTarget.getStore();
+    if (id) {
+      const target = (await this.listPageTargets()).find(page => page.id === id);
+      if (!target) throw new Error("目标窗口已关闭，请刷新。");
+      return target;
+    }
     await this.ensureSelectionStateLoaded();
     const pages = await this.listPageTargets();
     if (pages.length === 0) {

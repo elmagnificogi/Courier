@@ -5,6 +5,7 @@
 **AI IDE 被锁在桌面上。Courier 把它接到你的聊天软件里。**
 
 通过 Telegram、企业微信智能机器人、微信公众号、QQ、Discord、邮件或 HTTP 客户端，远程控制本机的 Cursor、Codex、Windsurf、VS Code。
+也可使用 [Courier 安卓端](docs/mobile.md) 通过 ZeroTier 连接多台电脑，查看进度、回答提问和下发新任务。
 开源的本地 IDE 桥接服务，带自愈诊断。
 
 ![Node.js](https://img.shields.io/badge/Node.js-%3E%3D20-339933?logo=node.js&logoColor=white)
@@ -17,6 +18,12 @@
 ---
 
 
+
+## 安卓手机连接多台电脑
+
+手机和每台电脑加入同一个 ZeroTier 网络。电脑端使用 Node.js 22.13 或更新版本，启动 Courier 后另开终端运行 `npm run mobile:pair`。在 APP 点「配对」扫码，在电脑输入手机显示的六位确认码。每台电脑配对一次，之后自动重连。
+
+在「我的电脑」选择 Codex 本机会话、Cursor 本机窗口或可用的调试窗口。Windows x64 上普通启动的 Cursor 可以通过系统辅助功能连接安卓端，支持原生题卡、文字回答、下发任务和查看结果。「会话」切换已有标签或查看只读记录，加号新建对话。「任务记录」汇总各台电脑上的手机任务。详见 [安装、构建、权限和使用限制](docs/mobile.md)。
 
 ## 为什么用 Courier？
 
@@ -65,7 +72,7 @@
 
 Courier 通过 **Chrome DevTools Protocol**（就是 Chrome DevTools 用的那套协议）连接 IDE。Cursor（9222）、Windsurf（9223）、VS Code（9224）、Codex（9225）用 `--remote-debugging-port` 启动后，Courier 会按 best-effort 去操作聊天面板。
 
-Cursor 的回复**不是**走官方 Agent SDK，也不是读内部 SQLite。默认路径是 CDP 抓 Composer 会话 DOM：`assistant-markdown` 是正文，`activity-group` / `tool-placeholder` 是过程，`tail-status:current` 表示还在生成，`turn-actions` 出现后视为本轮结束。结论文本和过程中的第一句话用同一套 class，必须等整轮完成再定稿。
+Courier 通过 CDP 读取当前对话中渲染的文本。Cursor 识别 Composer 的正文行、活动组、生成状态和 `turn-actions`，Codex 按 `data-content-search-turn-key` 区分对话轮次，读取助手正文、公开步骤标题和 `data-local-conversation-final-assistant` 结束标记。折叠的工具详情和内部推理不展开。IDE 更新界面结构或切换到其他对话时可能漏掉部分步骤。
 
 ---
 
@@ -75,12 +82,12 @@ Cursor 的回复**不是**走官方 Agent SDK，也不是读内部 SQLite。默�
 
 > **预览版（**`v0.x`**）**
 >
-> - Telegram 的界面最完整（行内按钮、图片/文件附件）。企业微信智能机器人、微信公众号、QQ 走同一套文本命令（`/help`、`/mode`、`/choose`、直接发任务）。智能机器人和 QQ 还可以直接发图片、文件。共享命令回复为中文。
+> - QQ 和企业微信发送 **菜单** 即可点选常用操作。微信公众号、飞书和 Discord 也能使用中文快捷词。Telegram 保留行内按钮，企业微信智能机器人和 QQ 支持直接发图片、文件。
 > - IDE 必须带 `--remote-debugging-port` 启动，桥接才能连上。
 > - 远程桌面仍应作为兜底：IDE 状态、提问、计划不一定总能被检测到。
 > - Cursor 选择器已对准 `.tiptap.ProseMirror` 输入框和助手 Markdown 回复；只有本地构建不一致时才改 `.env`。
-> - 发给 Cursor 的长任务会等到本轮 `turn-actions` 出现（默认最长 `CURSOR_RELAY_MAX_MS=1h`），再把这一轮全部 `assistant-markdown` 拼起来回 IM，而不是只截第一句。
-> - QQ 私聊会把这段正文刷进**同一条官方流式消息**（Markdown 子集）；群聊没有流式接口，终稿单独发 Markdown。
+> - QQ 和企业微信的长任务会持续等待正文和结论。`CURSOR_RELAY_MAX_MS` 和 `CODEX_RELAY_MAX_MS` 默认均为 3600000 毫秒。
+> - QQ 私聊与企业微信智能机器人同步公开步骤和正文。QQ 群聊、企业微信自建应用分次发进度，再发终稿。
 > - Cursor 与 Windsurf 的 `/start` 快捷操作：新对话 | 上一条 · Ask 模式 | Code 模式 · Plan 模式 | Context % · 重启 · 帮助。
 > - VS Code 的 `/model`、`/models` 会从当前可见的模型控件做 best-effort 探测/列表；结果取决于本机聊天 UI 状态。
 > - `/restart` 会重启 Courier 进程本身（Windows 走 `start-courier.ps1`），不关闭 IDE；起来后会通知「Courier 已重启并上线。」
@@ -104,7 +111,7 @@ Cursor 的回复**不是**走官方 Agent SDK，也不是读内部 SQLite。默�
 | API 后端（不需要 CDP） | official（仅 Cursor）              | unavailable                         | unavailable                                   |
 
 
-Codex 桌面端走同一套 CDP 桥接（`BRIDGE_IDE_TARGET=codex`，默认端口 `9225`）。提示词、图片和文件注入是 best-effort：输入框在窗口下半部分，回复从 Markdown 容器里抓。模式和模型切换只在当前界面能点到对应按钮时生效。
+Codex 桌面端走同一套 CDP 桥接（默认端口 `9225`，多款 IDE 同时在线时可用 `BRIDGE_IDE_TARGET=codex` 优先选它）。提示词、图片和文件注入是 best-effort：输入框在窗口下半部分，回复从 Markdown 容器里抓。模式和模型切换只在当前界面能点到对应按钮时生效。
 
 ### 平台适配器
 
@@ -113,7 +120,7 @@ Codex 桌面端走同一套 CDP 桥接（`BRIDGE_IDE_TARGET=codex`，默认端�
 | ----------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | **Telegram（主界面）** | 完整命令、行内按钮/快捷操作、图片/文件附件、重启通知、自动提问提醒（不一定可靠）                                                                                                                       |
 | **企业微信智能机器人**     | 官方 WebSocket 长连接，本机主动连出，**不需要公网域名**。流式刷新 Cursor 正文；同一用户多任务按顺序排队、分别回复。文本、语音转写、图片、文件、图文混排都会进当前 IDE。`/whoami` 取 userid。和「设置接收消息 URL」互斥。 |
-| **企业微信自建应用**      | 官方回调 + 应用消息接口，需要公网 URL。等 Cursor 整轮结束后回 Markdown 终稿；同一用户多任务按顺序排队。文本命令。图片请用 `/attach` 本地路径。个人微信可通过「微信插件」给该应用发消息。 |
+| **企业微信自建应用**      | 官方回调 + 应用消息接口，需要公网 URL。支持交互卡片和中文快捷词。同一用户多任务按顺序排队，等 Cursor 整轮结束后回 Markdown 终稿。个人微信可通过「微信插件」给该应用发消息。 |
 | **微信公众号**         | 官方回调 + 客服消息。文本命令。用户需先给公众号发过消息（48 小时窗口）。                                                                                                                         |
 | **QQ 机器人**        | 默认官方 WebSocket（本机出站，不需要公网）。也可改 Webhook。单聊流式刷新正文（Markdown 子集）；群聊发 Markdown 终稿。私聊/群聊的图片和文件都会下载后注入当前 IDE（先发附件再发文字，或和文字一起发）。`/whoami` 取 openid。`/choose`、`/target`。 |
 | **Discord**       | 仅文本回复（无按钮、无重启通知、附件有限）                                                                                                                                           |
@@ -175,7 +182,7 @@ Windsurf / VS Code 分别用 `.env.windsurf.example`、`.env.vscode.example`。
 
 ```env
 TELEGRAM_BOT_TOKEN=your-bot-token
-BRIDGE_IDE_TARGET=cursor          # "cursor"、"windsurf" 或 "vscode"
+BRIDGE_IDE_TARGET=cursor          # 同时在线时优先选择，可填 cursor、codex、windsurf 或 vscode
 TELEGRAM_ALLOWED_USER_IDS=12345   # 你的 Telegram 用户 ID
 ```
 
@@ -238,6 +245,49 @@ Cursor 仍需用 `--remote-debugging-port=9222` 打开（例如桌面上的「Cu
 ## 国内 IM 接入（企业微信 / 微信 / QQ）
 
 这些适配器只走**官方 API**。企业微信自建应用和微信公众号的回调需要一条指向本机的公网 URL（cpolar / ngrok / frp / 反向代理）。**企业微信智能机器人和 QQ 默认走长连接，不需要公网。**
+
+### 快捷菜单
+
+私聊发 **菜单**，群聊先 @ 机器人再发 **菜单**。也可用 `/menu` 或 `/start`。直接发任务仍会转给 IDE，`/help` 保留完整命令说明。
+
+- **本窗新对话** 在当前 IDE 窗口新建聊天，仍使用当前窗口。
+- **切换会话** 打开当前 Cursor 或 Codex 窗口里的已有对话。列表标注当前会话，有项目名时一并显示。点相应的编号按钮或发送 `会话2` 等文字，等收到「已切换到」再发消息。切换本身不会发任务。
+- **切换已有窗口** 只改变后续任务的接收窗口。每页最多三个窗口，点「窗口1」等按钮即可切换。点击旧按钮会核对窗口身份。
+- **启动或重开** 操作桌面应用。点「启动 Cursor」或「启动 Codex」时，已开启调试的应用会继续使用，未启动的应用会以调试模式启动。不会另外创建一个空白窗口。
+- **更多操作 → 切换模式** 可选问答、编程、规划。Cursor 还可选调试。
+- **查看进度** 无需等待当前任务结束。
+- **更多操作** 可查看上条回复、取消等待、查看模型与用量，或进入「回答选项」点选 A 至 D。取消等待只让 Courier 放行队列，IDE 中的任务可能仍在执行。
+
+看不到按钮时，直接发送按钮上的文字即可。旧版的「新对话」「切换窗口」「打开 Cursor」等快捷词仍然可用。仅整条消息匹配时生效，单独的 `2`、`B` 和「帮我做个菜单」仍按普通任务处理。微信公众号、飞书和 Discord 使用文字菜单。
+
+**在手机上切换会话**
+
+QQ 私聊和群聊使用[最多 5 行、每行 5 个按钮的键盘](https://github.com/tencent-connect/bot-docs/blob/main/docs/develop/api-v2/server-inter/message/trans/msg-btn.md)。24 个以内的会话可一次列完，剩下一个位置用于返回菜单。超过 24 个时，首页和末页各显示最多 23 个会话，中间页最多 22 个。编号跨页连续。其他渠道仍每页显示 3 个会话。
+
+如果目标在另一个应用或窗口，先用「切换已有窗口」选择它，再点「切换会话」。也可以直接发 `会话列表`、`会话第2页`、`会话4`。Telegram 支持 `/sessions` 和 `/session 4`。会话列表有效期为 10 分钟，刷新列表会让旧按钮失效。单发数字仍作为普通消息处理。
+
+Courier 读取桌面已加载的会话标题。Codex 按侧栏会话标识去重。Cursor 读取 Agent 标签、编辑器中的聊天标签和历史菜单，必要时会短暂打开历史菜单。缺少唯一标识且标题重复的条目会被跳过。找不到目标时，请在电脑上展开相应项目或历史列表后刷新。
+
+切换会改变电脑当前显示的会话，使用同一窗口的其他人也会看到变化。正在回传任务时不能切走该窗口。群聊中会话标题对群成员可见，建议用私聊。切换成功后会清除上一会话的最近回复缓存，保留 Courier 的历史记录。
+
+**普通模式改为调试模式（Windows）**
+
+1. 在「启动或重开」菜单中选择「重开 Cursor」或「重开 Codex」，也可直接发送对应文字。
+2. 应用处于普通模式时，请先保存工作，再于 60 秒内点击「确认重开」。没有按钮时可发送 `确认重开 六位确认码`。确认码仅限本次使用。
+
+**白名单内的 QQ 和企业微信私聊只需确认一次，退出受阻时会自动强退。** Courier 先请求正常退出。如果应用被弹窗阻挡或约 6 秒后仍未退出，就会强制关闭同一实例的所有窗口并以调试模式启动，不再发确认卡。即使是保存提示也可能触发强退，正在运行的任务、终端可能中断，未保存的内容可能丢失。
+
+等待正常退出时发送「取消重开」可阻止尚未发出的强退请求，已关闭的窗口不会恢复。群聊和未加入白名单的用户只能请求正常退出。私聊白名单对应 `QQ_ALLOWED_OPEN_IDS`、`WECOM_ALLOWED_USER_IDS` 或 `WECOM_AIBOT_ALLOWED_USER_IDS`。
+
+Courier 会核对 Windows 会话、应用路径、进程号和启动时间。遇到端口冲突、实例变化或多个无法区分的独立实例时不会强退。重开后最多等待约 40 秒验证调试接口，并检查端口归属。成功后通过「切换已有窗口」选定目标。`/restart` 只重启 Courier 服务。
+
+**各平台入口**
+
+- **QQ** 默认尝试发送[消息按钮](https://github.com/tencent-connect/bot-docs/blob/main/docs/develop/api-v2/server-inter/message/trans/msg-btn.md)。自定义按钮受平台权限限制。Markdown 被拒后会尝试带按钮的普通文本，按钮也被拒时改发文字菜单。按钮和流式正文分开发送。
+- **QQ 私聊常驻入口（可选）** 在 QQ 开放平台为机器人配置单聊快捷菜单。如果菜单支持发送文字，把内容设为 `菜单`。如果使用事件回调，把对应的 `feature_id` 填入 `QQ_MENU_FEATURE_ID`，重启 Courier。WebSocket 会订阅互动事件。Webhook 需在平台订阅 `INTERACTION_CREATE`。Courier 只用此入口打开主页。
+- **QQ 按钮模板（可选）** 如果已有审核通过的按钮模板，可把模板 ID 填入 `QQ_KEYBOARD_TEMPLATE_ID`。主页模板的指令按钮设为发送「本窗新对话」「切换会话」「切换已有窗口」「查看进度」「启动或重开」「更多操作」。子菜单仍尝试动态按钮。
+- **企业微信智能机器人** 收到单聊进入会话事件时，会向有权限的用户展示[交互卡片](https://github.com/WecomTeam/aibot-node-sdk#模板卡片交互)。点击菜单会更新原卡片。通过卡片发起的任务在原会话单独回传结果，直接发文字仍使用流式回复。
+- **企业微信自建应用** 通过已配置的回调接收模板卡片事件。自建应用和微信公众号均可把自定义菜单的 `CLICK` 事件键设为 `courier_menu`。企业微信卡片仅限发起人操作，30 分钟后或服务重启后请重新发送「菜单」。
 
 ### 企业微信智能机器人（推荐，不需要公网）
 
@@ -309,6 +359,8 @@ QQ_APP_ID=...
 QQ_APP_SECRET=...
 QQ_ALLOWED_OPEN_IDS=...           # 单聊用户 openid 白名单
 QQ_ALLOWED_GROUP_OPEN_IDS=...     # 可选，群 openid 白名单
+QQ_MENU_FEATURE_ID=               # 可选，单聊快捷菜单回调的 feature_id
+QQ_KEYBOARD_TEMPLATE_ID=          # 可选，已审核的主页按钮模板 ID
 ```
 
 只有在你已经有公网 HTTPS 时，才用 Webhook：`QQ_EVENT_MODE=webhook`，回调 `https://<公网域名>/platform/qq/events`（端口限 80/443/8080/8443）。
@@ -321,15 +373,19 @@ QQ_ALLOWED_GROUP_OPEN_IDS=...     # 可选，群 openid 白名单
 
 ### QQ 如何回传 IDE 输出
 
-1. 私聊发普通任务（不以 `/` 开头，或 `/resume`、`/choose`）后，Courier 注入当前固定的 Cursor 窗口。
-2. CDP 轮询 Composer 行：过程行（思考 / Exploring / 工具）只用来判断还在跑；正文取本轮所有 `assistant-markdown`。
-3. 看到 `tail-status:current` 或工具 `data-tool-status="loading"` 就继续等；`turn-actions`（Copy / Retry / Just now）出现后视为结束。
-4. **单聊**调用 `POST /v2/users/{openid}/stream_messages`，用 `replace` 把不断变长的正文写进同一条消息，结束时 `input_state=10`。优先 Markdown，失败则退回纯文本，再失败则拆成普通消息。
-5. **群聊**官方不支持流式参数，过程仍是短文本，终稿发 `msg_type=2` Markdown。
+1. 发送任务后，Courier 以发送前的会话为基准，约每 450 毫秒查看一次 Cursor 或 Codex 的当前轮次。
+2. 有新内容时，按界面顺序合并正文、思考状态和工具步骤标题，通常每 1.3 秒最多更新一次。等待 IM 回执不会阻塞采集。没有新内容时不重复刷屏。
+3. **私聊**使用 `stream_messages` 更新同一条消息。停顿 12 秒、单条接近 4000 字或内容被改写时，先结束旧消息，随后只发送新增或改写部分。流式接口拒绝请求时，改发有限次数的文字进度并补发完整结果。
+4. **群聊**最多发送两条过程预览，间隔至少 10 秒，终稿单独发 Markdown。企业微信自建应用也会按间隔推送进展。
+5. 工具仍在运行时持续等待。检测到结束标记并等待正文稳定后自动收尾。历史记录只保存助手正文。
 
 QQ Markdown 是子集（标题、加粗、列表、代码块、链接），对不上 Cursor 工作台的语法高亮、diff、工具卡片、思考折叠。单条流式消息大约 4000 字，超出部分会另发一条。
 
-一个 Courier 进程可以同时把不同对话发给不同 IDE。`/targets` 把 Cursor、Codex、Windsurf、VS Code 里已经打开调试端口的窗口列在一起，例如 `1. Cursor  …`、`2. Codex  …`。`/target 2` 把当前对话改发到这一项，文字、图片和文件都跟着走。`/target auto` 改回 `BRIDGE_IDE_TARGET` 的自动选择。
+Courier 启动时会检测已开启远程调试的 IDE。只有 Codex 可用时，启动通知、手机菜单和消息转发都会选中 Codex。多个 IDE 同时可用时优先选择 `BRIDGE_IDE_TARGET`。如果都没打开，菜单显示「未连接」。打开 IDE 后再次发送「菜单」或直接发消息即可，无需重启服务。
+
+自动选择会保持当前连接，稍后打开其他 IDE 不会抢走对话。原 IDE 断开时，Courier 会在下次交互时重新检测。手动选择的 IDE 不会自动切换。
+
+一个 Courier 进程可以同时把不同对话发给不同 IDE。`/targets` 把 Cursor、Codex、Windsurf、VS Code 里已经打开调试端口的窗口列在一起，例如 `1. Cursor  …`、`2. Codex  …`。`/target 2` 把当前对话改发到这一项，文字、图片和文件都跟着走。`/target auto` 或「自动选择」恢复使用当前可连接的 IDE。
 
 同一个 IDE 里开了多个窗口时，它们通常是同一个进程的多个页面，会在这份列表里各占一行。
 
@@ -368,7 +424,9 @@ QQ Markdown 是子集（标题、加粗、列表、代码块、链接），对�
 | `/usage`                       | 用量/账单状态                                   |
 | `/progress`                    | 当前请求状态 + 已用时间                             |
 | `/targets` 或 `/chats`          | 列出各 IDE 已打开调试端口的窗口（带 IDE 名，不含 URL） |
-| `/target <n>` 或 `/target auto` | 把当前对话发到第 n 项，或改回默认 IDE 的自动选择 |
+| `/sessions` 或 `/sessions 2`    | 刷新当前窗口的会话列表，或打开已列出会话的第 2 页 |
+| `/session 2`                    | 切换到列表中编号为 2 的会话 |
+| `/target <n>` 或 `/target auto` | 把当前对话发到第 n 项，或恢复自动选择可连接的 IDE |
 | `/whoami`                      | QQ 场景下查看 `user_openid` / 群 `group_openid` |
 | `/history [n|clear]`           | 最近回复，或清空历史                                |
 | `/cancel [all]`                | 停止后续轮询                                    |
@@ -550,7 +608,7 @@ $env:DOTENV_CONFIG_PATH=".env.windsurf"; npx tsx src/index.ts
 | `NODE_ENV`                    | `development` | 运行环境                                   |
 | `LOG_LEVEL`                   | `info`        | Pino 日志级别                              |
 | `PORT`                        | `8787`        | HTTP 服务端口                              |
-| `BRIDGE_IDE_TARGET`           | `cursor`      | 新对话的默认 IDE：`cursor`、`codex`、`windsurf` 或 `vscode`。对话里用 `/targets` 改发到另一个已打开调试端口的窗口 |
+| `BRIDGE_IDE_TARGET`           | `cursor`      | 启动时有多个 IDE 可连接时的首选项，可填 `cursor`、`codex`、`windsurf` 或 `vscode`。对话里用 `/targets` 选择窗口 |
 | `BRIDGE_BACKEND_MODE`         | `cdp`         | `cdp` 或 `api`                          |
 | `BRIDGE_API_AUTH_TOKEN`       | —             | HTTP API 可选 Bearer token               |
 | `TELEGRAM_ALLOWED_USER_IDS`   | —             | 逗号分隔白名单                                |
@@ -779,7 +837,7 @@ Codex 桌面端是 Electron。用 `--remote-debugging-port=9225` 启动后，Cou
 | `npm run lint`                            | ESLint 检查                         |
 | `npm run typecheck`                       | TypeScript 类型检查（不产出文件）            |
 | `npm run verify`                          | lint + typecheck + build          |
-| `npm run test:smoke`                      | 快速冒烟：护栏 + 本地会话状态持久化               |
+| `npm run test:smoke`                      | 护栏、会话持久化、快捷菜单、按钮回调与权限检查 |
 | `npm run scan:secrets`                    | 扫描已跟踪文件中的高风险密钥/PII 模式             |
 | `npm run verify:release`                  | 发布门禁：verify + smoke + secret scan |
 | `scripts/windows/install-autostart.ps1`   | 注册 Windows 登录后自动启动 Courier        |

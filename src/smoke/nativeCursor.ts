@@ -1,0 +1,131 @@
+import { strict as assert } from "node:assert";
+import { NativeCursor } from "../mobile/nativeCursor";
+import { CursorHistory, readTranscript } from "../mobile/cursorHistory";
+import type { CursorCall, CursorFrame } from "../mobile/cursorUIA";
+import { sha, type Task } from "../mobile/store";
+
+export async function testNativeCursor() {
+  const content = (role:string,text:string) => JSON.stringify({role,message:{content:[{type:"text",text}]}});
+  const log = [
+    content("user","<user_query>earlier</user_query>"),content("assistant","unrelated"),
+    content("user","<timestamp>time</timestamp>\n<user_query>test</user_query>"),
+    JSON.stringify({role:"assistant",message:{content:[{type:"tool_use",name:"Read",input:{path:"must not appear"}},
+      {type:"thinking",text:"not public"},{type:"tool_use",name:"AskQuestion",input:{questions:[{prompt:"Question"}]}}]}}),
+    content("assistant","complete"),JSON.stringify({type:"turn_ended",status:"success"}),"{"
+  ].join("\n");
+  const transcript=readTranscript(log,4);
+  assert.deepEqual(transcript,{prompt:"test",text:"› 读取文件\n\ncomplete",at:4,ended:true,failed:false});
+  const cancelled=JSON.stringify({type:"turn_ended",status:"error"});
+  assert.deepEqual(readTranscript(log+"\n"+cancelled,4),transcript);
+  assert.ok(readTranscript(log+"\n"+content("user","<user_query>next</user_query>")+"\n"+cancelled,5).failed);
+  const history=new CursorHistory("demo - Cursor");
+  history.list=async()=>[{title:"archive",id:"old",file:"",time:4}];
+  history.read=async()=>transcript;
+  let f:CursorFrame={stamp:sha("card"),tab:"active",tabs:[{key:"liveTab",selected:true,title:"active"}],
+    prompt:"first",text:"prior\n\nQuestion",question:"Question",choices:["RED","BLUE"],selected:[],
+    submit:true,freeform:true,hint:"",available:true,minimized:false,busy:true,stop:false};
+  const actions:string[]=[];
+  const call:CursorCall=async(op,expected,index,text)=>{
+    if(op==="read")return f;
+    assert.equal(expected,f.stamp);
+    actions.push(op);
+    f={...f,stamp:sha(f.stamp+"v")};
+    if(op==="choose")f.selected=[index!];
+    if(op==="reply")assert.equal(text,"Green");
+    if(op==="submit")f={...f,busy:false,question:"",choices:[],selected:[],freeform:false,submit:false};
+    if(op==="restore")f={...f,minimized:false};
+    if(op==="send")f={...f,prompt:text!,text:"",busy:true,stop:true};
+    if(op==="stop")f={...f,busy:false,stop:false};
+    return f;
+  };
+  const agent=new NativeCursor({target:"cursor:uia-test",title:"demo - Cursor",ide:"cursor"},call,history);
+  const card=await agent.view();
+  assert.equal(card.text,"prior");
+  assert.deepEqual(card.choices,["RED","BLUE"]);
+  await assert.rejects(agent.control(card.revision,9));
+  await assert.rejects(agent.control(card.revision,-2));
+  await assert.rejects(agent.send(card.revision,"prompt",{}));
+  const pending=agent.control(card.revision,0);
+  await assert.rejects(agent.control(card.revision,0));
+  await pending;
+  const chosen=await agent.view();
+  assert.deepEqual(chosen.selected,[0]);
+  await assert.rejects(agent.control(card.revision,0));
+  await agent.control(chosen.revision,-2);
+  await assert.rejects(agent.control(chosen.revision,-2));
+  assert.deepEqual(actions,["choose","submit"]);
+  f={...f,stamp:sha("second"),busy:true,question:"Second",choices:["other"],freeform:true,submit:true};
+  await agent.control((await agent.view()).revision,-3,"Green");
+  await agent.control((await agent.view()).revision,-2);
+  assert.deepEqual(actions,["choose","submit","reply","submit"]);
+  f={...f,minimized:true,stamp:sha("minimized")};
+  const hidden=await agent.view();
+  assert.ok(hidden.readOnly && hidden.minimized);
+  await assert.rejects(agent.send(hidden.revision,"no",{}));
+  await agent.control(hidden.revision,-5);
+  const list=await agent.sessions();
+  assert.ok(list.some(t=>t.key==="history:old"));
+  await agent.switch((await agent.view()).revision,"history:old");
+  const record=await agent.view();
+  assert.ok(record.readOnly);
+  assert.equal(record.text,transcript.text);
+  await assert.rejects(agent.control(record.revision,0));
+  await assert.rejects(agent.send(record.revision,"no",{}));
+  await agent.switch(record.revision,"live");
+  const current=await agent.view();
+  assert.equal(current.title,"active");
+  const running=agent.send(current.revision,"message",{});
+  await new Promise(resolve=>setImmediate(resolve));
+  await agent.control((await agent.view()).revision,-1);
+  assert.match((await running).text,/已停止/);
+  assert.deepEqual(actions.slice(4),["restore","send","stop"]);
+  assert.equal((await agent.view()).busy,false);
+  agent.close();
+
+  // Hold a poll open while the native stop action restores the preceding turn.
+  let reads=0;
+  let release!:()=>void, notify!:()=>void;
+  const held=new Promise<void>(resolve=>{release=resolve;});
+  const reading=new Promise<void>(resolve=>{notify=resolve;});
+  const returned:Array<string|undefined>=[];
+  const delayed:CursorCall=async (...args)=>{
+    if (args[0]==="send") returned.push(args[4]);
+    if (args[0]==="read" && f.busy && ++reads===3) {
+      notify();
+      await held;
+    }
+    if (args[0]==="stop") f={...f,prompt:"earlier",text:"old result"};
+    return call(...args);
+  };
+  const last:Task={target:agent.info.target,session:"other",title:"active",status:"stopped",
+    prompt:"foreign draft",text:"",at:Date.now(),id:"original"};
+  const next=new NativeCursor(agent.info,delayed,history,()=>last);
+  const active=next.send((await next.view()).revision,"cancel me",{});
+  await new Promise(resolve=>setImmediate(resolve));
+  const revision=(await next.view()).revision;
+  await reading;
+  await next.control(revision,-1);
+  release();
+  const stopped=await active;
+  assert.equal(stopped.metadata?.status,"delivered");
+  assert.equal(stopped.metadata?.stopped,true);
+  assert.equal(stopped.text.trim(),"任务已停止。");
+  last.session="liveTab";
+  last.prompt="cancel me";
+  const resend=next.send((await next.view()).revision,"after stop",{});
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.deepEqual(returned,[undefined,"cancel me"]);
+  f={...f,tab:"archive",prompt:"",text:"live reply"};
+  assert.equal((await next.view()).text,"live reply");
+  await next.control((await next.view()).revision,-1);
+  assert.match((await resend).text,/已停止/);
+  last.at=Date.now()-600001;
+  f={...f,tab:"active"};
+  const expired=next.send((await next.view()).revision,"fresh task",{});
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.deepEqual(returned,[undefined,"cancel me",undefined]);
+  await next.control((await next.view()).revision,-1);
+  await expired;
+  next.close();
+  console.log("mobile: Cursor native card, delayed controls, freeform, stop, restore and history passed");
+}

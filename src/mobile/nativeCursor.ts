@@ -1,0 +1,233 @@
+import { setTimeout as delay } from "node:timers/promises";
+import type { BridgeResponse, SendPromptOptions } from "../types";
+import { TextSecurityGuard } from "../security/TextSecurityGuard";
+import type { View, WindowInfo } from "./desktop";
+import { sha, type Task } from "./store";
+import type { CursorCall, CursorFrame } from "./cursorUIA";
+import { CursorHistory, type Transcript } from "./cursorHistory";
+
+const stale = "Cursor 窗口、会话或提问已变化，请核对后再操作。";
+const clean = (s:string) => TextSecurityGuard.sanitizeOutbound(s);
+const same = (a:string,b:string) => a.replace(/\s/g,"") === b.replace(/\s/g,"");
+
+export class NativeCursor {
+  private readonly history: CursorHistory;
+  private archive = "";
+  private pending = false;
+  private tracking: AbortController | undefined;
+  private closed = false;
+  private selection: { stamp:string; index:number } | undefined;
+  private ongoing: Promise<CursorFrame> | undefined;
+  constructor(readonly info:WindowInfo, private readonly call:CursorCall, history?:CursorHistory,
+    private readonly lastTask?:()=>Task | undefined) {
+    this.history=history ?? new CursorHistory(info.title);
+  }
+
+  close() { this.closed=true; }
+
+  private async inspect() {
+    if (this.closed) throw new Error(stale);
+    this.ongoing ??= this.call("read").finally(()=>{this.ongoing=undefined;});
+    return this.ongoing;
+  }
+
+  private async match(f:CursorFrame) {
+    if (!f.tab) return;
+    const rows=(await this.history.list().catch(()=>[])).filter(r=>r.title===clean(f.tab));
+    if (rows.length!==1) return;
+    const record=rows[0]!;
+    const turn=await this.history.read(record).catch(()=>undefined);
+    // A long reply can scroll the prompt out of the UIA tree before Cursor
+    // writes the new turn. Don't display an older, completed reply in its place.
+    if (!f.prompt && f.busy && turn?.ended) return;
+    if (turn?.prompt && (!f.prompt || same(clean(f.prompt),turn.prompt))) return {record,turn};
+  }
+
+  private async snapshot(f:CursorFrame):Promise<{view:View; turn?:Transcript}> {
+    const target=this.info.target;
+    const base:View={target,session:"",title:clean(f.tab||this.info.title),revision:f.stamp,prompt:"",text:"",
+      question:"",choices:[],stop:false,busy:false,submit:false};
+    if (this.archive) {
+      const row=(await this.history.list()).find(r=>r.id===this.archive);
+      if (row) {
+        const turn=await this.history.read(row);
+        return {view:{...base,session:row.id,title:row.title,readOnly:true,prompt:turn.prompt,text:turn.text,
+          revision:sha(row.id+f.stamp+turn.at),questionHint:"历史记录仅供查看。点「会话」可返回当前窗口。"}};
+      }
+      this.archive="";
+    }
+    if (f.minimized || !f.available) return {view:{ ...base,readOnly:true,minimized:f.minimized,
+      questionHint:f.minimized?"Cursor 已最小化，还原窗口后即可继续同步。":f.hint }};
+    const match=await this.match(f);
+    const turn=match?.turn;
+    const tab=f.tabs.find(t=>t.selected);
+    const session=match?.record.id ?? tab?.key ?? sha(target+f.tab);
+    const prompt=clean(f.prompt||turn?.prompt||"").slice(0,16000);
+    let text=turn?.text||clean(f.text);
+    const live=clean(f.text);
+    if (live && text && !text.endsWith(live) && live.startsWith(text)) text=live;
+    const question=clean(f.question);
+    const choices=f.choices.map(clean);
+    // Don't publish the same structured prompt a second time in the transcript.
+    if (question) {
+      for (const mirror of [[question,...choices].join("\n"),question]) {
+        if(text.endsWith(mirror))text=text.slice(0,-mirror.length).trimEnd();
+      }
+    }
+    if(this.selection?.stamp!==f.stamp)this.selection=undefined;
+    const selected=f.selected;
+    // Native selection and custom input are already part of the frame stamp.
+    const revision=sha(JSON.stringify([target,f.stamp]));
+    const view:View={...base,session,revision,prompt,text:text.slice(-120000),question,choices,selected,
+      busy:f.busy,stop:f.stop,submit:f.submit,freeform:f.freeform,questionHint:f.hint};
+    if (question && (question!==f.question || choices.some((c,i)=>c!==f.choices[i]))) {
+      Object.assign(view,{question:"",choices:[],submit:false,freeform:false,questionHint:"提问含有敏感信息，请在电脑上操作。"});
+    }
+    return turn?{view,turn}:{view};
+  }
+
+  async view() {return (await this.snapshot(await this.inspect())).view;}
+
+  async sessions() {
+    const f=await this.inspect();
+    const project=this.history.project;
+    const tabs=f.tabs.map(t=>({...t,selected:!this.archive&&t.selected,title:clean(t.title),project:"已打开 · "+project}));
+    if (!tabs.some(t=>t.selected)) tabs.unshift({key:"live",title:"返回当前 Cursor 窗口",project,selected:!this.archive});
+    const history=await this.history.list(true).catch(()=>[]);
+    return tabs.concat(history.map(r=>({key:"history:"+r.id,title:r.title,project:"历史记录 · "+project,selected:this.archive===r.id})));
+  }
+
+  private async exclusive<T>(revision:string, action:(frame:CursorFrame,v:View)=>Promise<T>) {
+    if(this.pending)throw new Error("正在操作 Cursor，请勿重复点击。");
+    this.pending=true;
+    try {
+      const frame=await this.call("read");
+      const {view}=await this.snapshot(frame);
+      if (revision!==view.revision) throw new Error(stale);
+      return await action(frame,view);
+    } finally { this.pending=false; }
+  }
+
+  async switch(revision:string,key?:string) {
+    return this.exclusive(revision,async (f)=>{
+      if (key?.startsWith("history:")) {
+        const record=(await this.history.list()).find(r=>"history:"+r.id===key);
+        if (!record)throw new Error(stale);
+        this.archive=record.id;
+        return "已打开只读记录。";
+      }
+      if(key==="live"){this.archive="";return "已返回当前窗口。";}
+      if(f.busy||f.minimized)throw new Error("请先完成当前任务。");
+      if(!key){
+        const after=await this.call("new",f.stamp);
+        if(after.stamp===f.stamp)throw new Error("未确认新对话已打开，请检查 Cursor。");
+      }else{
+        const index=f.tabs.findIndex(t=>t.key===key);
+        if(index<0)throw new Error(stale);
+        if(!f.tabs[index]!.selected) {
+          const after=await this.call("switch",f.stamp,index,key);
+          if(!after.tabs.some(t=>t.selected&&t.key===key))throw new Error("无法确认标签已切换，请查看桌面。");
+        }
+      }
+      this.archive="";
+      return key?"已切换 Cursor 标签。":"已请求 Cursor 新建对话。";
+    });
+  }
+
+  async control(revision:string,index:number,reply?:string) {
+    return this.exclusive(revision,async (f,v)=>{
+      if(v.minimized && index===-5) {await this.call("restore",f.stamp);return "已请求还原 Cursor。";}
+      if(v.readOnly)throw new Error(stale);
+      if(index===-1 && v.stop) {
+        const after=await this.call("stop",f.stamp);
+        if(after.stop || !after.available || after.minimized) throw new Error("未确认任务已停止，请核对 Cursor。");
+        this.tracking?.abort();
+        return "已停止任务。";
+      }
+      if(!v.question)throw new Error(stale);
+      if(index===-2 && v.submit) {
+        if(this.selection?.index!==-3&&!f.selected.length)throw new Error("请先选择一项或填写其他答案。");
+        const after=await this.call("submit",f.stamp);
+        this.selection=undefined;
+        if(after.stamp===f.stamp)throw new Error("尚未确认 Cursor 已继续，请检查电脑上的提问。");
+        return "选择已提交给 Cursor。";
+      }
+      const custom=index===-3&&v.freeform&&reply?.trim();
+      if (!custom && !(index>=0 && index<v.choices.length))throw new Error(stale);
+      const after=await this.call(custom?"reply":"choose",f.stamp,index,reply);
+      this.selection=after.question===f.question && after.tab===f.tab ? {stamp:after.stamp,index}:undefined;
+      if (this.selection && index>=0 && after.submit && !after.selected.includes(index) && !f.selected.includes(index))
+        throw new Error("Cursor 未确认选中该项，请查看电脑。");
+      return this.selection && after.submit?"请核对后点「提交选择」。":"已操作 Cursor 选项。";
+    });
+  }
+
+  async send(revision:string,prompt:string,options:SendPromptOptions,onSelected?:(id:string,title:string)=>void):Promise<BridgeResponse> {
+    const tracking=new AbortController();
+    const start=Date.now();
+    const before=await this.exclusive(revision,async (f,v)=>{
+      if(this.tracking||v.busy||v.question||v.readOnly)throw new Error(stale);
+      // Early cancellation can put our own task back into the editor. The UIA
+      // tab key may have been replaced by a transcript ID after the stop.
+      const last=this.lastTask?.();
+      const tab=f.tabs.find(t=>t.selected);
+      const stopped=last?.status==="stopped" && last.target===v.target && last.title===v.title &&
+        tab && (last.session===tab.key || last.session===v.session) &&
+        start>=last.at && start-last.at<600000 ? last.prompt : undefined;
+      await this.call("send",f.stamp,undefined,prompt,stopped);
+      this.tracking=tracking;
+      return v;
+    });
+    try {
+      return await this.follow(tracking.signal,start,before,clean(prompt),options,onSelected);
+    } finally {
+      this.tracking=undefined;
+    }
+  }
+
+  private async follow(signal:AbortSignal,start:number,before:View,prompt:string,options:SendPromptOptions,
+    onSelected?: (id:string,title:string)=>void):Promise<BridgeResponse> {
+    let seen=false, previous="",stable=0, session=before.session,tabKey="",misses=0;
+    while(!this.closed && Date.now()-start<3600000) {
+      try {
+        await delay(1000,undefined,{signal});
+      } catch (error) {
+        if (!signal.aborted) throw error;
+      }
+      if (signal.aborted || this.closed) break;
+      if (this.pending) continue;
+      const frame=await this.inspect();
+      const {view,turn}=await this.snapshot(frame);
+      // Stop can restore the previous prompt while a read is still in flight.
+      // Let the control finish before deciding that the user switched chats.
+      if (signal.aborted || this.closed) break;
+      if (this.pending) continue;
+      if (view.minimized) continue;
+      const matches=!view.readOnly && same(view.prompt,prompt);
+      const tab=frame.tabs.find(t=>t.selected)?.key;
+      if(!seen && matches && (view.busy||view.text!==before.text||view.prompt!==before.prompt||!!(turn&&turn.at>=start))) seen=true;
+      if(!seen) {
+        if(Date.now()-start>14000)throw new Error("尚未确认 Cursor 已接收，请先在电脑检查，避免重复发送。");
+        continue;
+      }
+      if(!matches) {
+        stable=0;
+        if (view.busy && !view.prompt && tab && tab===tabKey) continue;
+        if (++misses>=4) break;
+        continue;
+      }
+      misses=0;
+      tabKey=tab??"";
+      if(view.session!==session) {session=view.session;onSelected?.(session,view.title);}
+      if(view.text!==previous) {
+        previous=view.text;stable=0;
+        await options.onProgress?.({phase:"working",text:"Cursor 正在处理",display:previous});
+      }
+      if (view.busy || view.question) {stable=0;continue;}
+      if(turn?.failed)return {text:previous||"Cursor 执行失败。",metadata:{status:"failed"}};
+      if((turn?.ended && turn.at>=start)|| (previous&&++stable>=5))return {text:previous||"Cursor 本轮没有返回正文。",metadata:{status:"delivered"}};
+    }
+    if (signal.aborted) return {text:previous+"\n任务已停止。",metadata:{status:"delivered",stopped:true}};
+    return {text:previous+"\n会话已切换或跟踪中断，请查看桌面任务。",metadata:{status:"interrupted"}};
+  }
+}

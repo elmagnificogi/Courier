@@ -45,7 +45,7 @@ export class DiscordService {
         return;
       }
       try {
-        const reply = await this.router.handle(`discord:${message.channelId}`, text);
+        const reply = await this.router.handleImText(`discord:${message.channelId}`, text);
         await message.reply(reply);
       } catch (error) {
         logger.warn({ error }, "Discord message handling failed");

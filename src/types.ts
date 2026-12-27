@@ -18,9 +18,12 @@ export interface AgentProgressEvent {
   phase: "thinking" | "waiting" | "working";
   text: string;
   content?: string;
+  /** Ordered, visible activity headers and assistant text for live IM previews. */
+  display?: string;
 }
 
 export interface SendPromptOptions {
+  beforeSubmit?: (client: import("./cdp/BaseCdpClient").ClientDomains) => Promise<void>;
   preferAttachmentComposer?: boolean;
   attachmentKind?: "photo" | "document";
   attachmentFileName?: string;

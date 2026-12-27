@@ -1,7 +1,7 @@
 import { BaseCdpClient, CdpTargetSummary } from "../cdp/BaseCdpClient";
 import { config } from "../config";
 
-function isCodexChatPage(target: CdpTargetSummary): boolean {
+export function isCodexChatPage(target: Pick<CdpTargetSummary, "type" | "url">): boolean {
   const url = String(target.url || "").toLowerCase();
   if (target.type !== "page" || !url.startsWith("app://")) {
     return false;

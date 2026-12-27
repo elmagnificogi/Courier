@@ -1,5 +1,6 @@
 param(
-  [switch]$Quiet
+  [switch]$Quiet,
+  [ValidateRange(1, 65535)][int]$Port = 9225
 )
 
 $ErrorActionPreference = "Stop"
@@ -52,7 +53,7 @@ if (-not $package) {
 
 $family = $package.PackageFamilyName
 $aumid = "$family!App"
-$arguments = "--remote-debugging-port=9225 --remote-allow-origins=*"
+$arguments = "--remote-debugging-port=$Port --remote-debugging-address=127.0.0.1"
 $processId = [uint32]0
 $manager = New-Object CourierCodexLaunch.ApplicationActivationManager
 try {

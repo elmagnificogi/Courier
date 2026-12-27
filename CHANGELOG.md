@@ -8,6 +8,16 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 ## [Unreleased]
 
 ### Added
+- Windows 安卓桥接支持普通启动的 Cursor。本机窗口通过 Windows UI Automation 读取原生提问、选择或填写答案并提交，支持新建对话、切换标签、读取项目记录和还原最小化窗口。
+- 安卓端支持 Codex 原生问题卡片、选项和文字回答。支持多题依次作答、提交回执和过期校验。桌面异步提问按题目编号排队回传，Courier 发起的阻塞式提问可直接应答。
+- 新增 Courier 安卓客户端，可通过 ZeroTier 分别配对多台 PC，自动重连、同步任务进度与最近记录，支持回复普通提问、停止和下发新任务。
+- 手机端可通过 Codex 本地接口查看已有会话，也可连接支持 CDP 的 Cursor 和 Codex 调试窗口。详见[手机接入说明](docs/mobile.md)。
+- Courier 启动时自动选择有可用调试窗口的 IDE。启动通知、手机菜单和实际转发目标保持一致。未连接时可在打开 IDE 后直接发消息，手动指定的 IDE 仍然优先。
+- 手机菜单新增「切换会话」，可分页查看并切换 Codex 和 Cursor 窗口中的已有会话。QQ 私聊和群聊使用五列编号按钮，单页最多显示 24 个会话。已移除「继续任务」按钮，旧按钮只会打开会话列表。
+- Windows 识别 Microsoft Store 版 Codex 的 ChatGPT.exe 主进程。QQ 和企业微信白名单用户在私聊中选择应用并确认重开后，若正常退出受阻，Courier 会自动强退同一实例并重开，无需再次确认。
+- Windows 支持在 IM 中确认重开普通模式的 Cursor 或 Codex。菜单分别说明新建对话、选择窗口和启动应用的作用。
+- QQ、企业微信同步 Cursor 和 Codex 界面上的步骤与正文，自动回传终稿。QQ 在空闲收尾后只续发新增部分。
+- QQ 和企业微信支持发送「菜单」打开快捷按钮，可点选窗口、模式和常用任务操作。微信公众号、飞书和 Discord 支持文字菜单和相同的中文快捷词。
 - One Courier process lists every open IDE window in `/targets`. `/target <n>` sends that chat to the chosen Cursor, Codex, Windsurf, or VS Code window. Codex auxiliary pages (avatar overlay and detached window) stay off that list.
 - WeCom intelligent robot over WebSocket (`wss://openws.work.weixin.qq.com`). No public callback URL. Text, voice transcript, image, file, and mixed messages are decrypted and injected into the active IDE.
 - Codex desktop as `BRIDGE_IDE_TARGET=codex`, driven through CDP on port 9225.
@@ -30,6 +40,9 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - Removed landing-page and enterprise marketing references from repository docs/metadata.
 
 ### Fixed
+- 修复安卓端 Codex 本机会话先显示纯文字问题、稍后才出现选项的问题。题目和选项在同一张卡片中更新，迟到的任务进度不会覆盖卡片。
+- 安卓端重进对话、切换会话或从后台返回时自动显示最新内容。上滑查看历史时暂停跟随，点击「回到最新」即可恢复。
+- 修复 Android 向桌面已打开的 Codex 会话发送任务失败的问题。遇到独占写入时通过 Codex 原生队列投递，分别显示排队、执行和结果。失败任务可在对话页恢复输入。
 - Outbound redaction no longer treats ordinary window titles and workbench paths as tokens (JWT / `sk-` / assignment / bearer only).
 - Multi-window Cursor on one CDP port is pinned by title/`/target n` instead of the shared `workbench.html` URL.
 

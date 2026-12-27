@@ -16,3 +16,11 @@ artifacts/
 coverage/
 .DS_Store
 Thumbs.db
+android/.gradle/
+android/.kotlin/
+android/.idea/
+android/local.properties
+android/**/build/
+android/build/
+*.jks
+*.keystore

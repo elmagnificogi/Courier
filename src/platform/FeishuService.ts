@@ -78,7 +78,7 @@ export class FeishuService {
     }
 
     try {
-      const reply = await this.router.handle(`feishu:${openId}`, text);
+      const reply = await this.router.handleImText(`feishu:${openId}`, text);
       await this.sendText(openId, reply);
       return { status: 200, body: { ok: true } };
     } catch (error) {

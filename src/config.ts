@@ -106,6 +106,8 @@ const schema = z.object({
   QQ_ALLOWED_GROUP_OPEN_IDS: z.string().default(""),
   QQ_API_BASE: z.string().default("https://api.bot.qq.com"),
   QQ_EVENT_MODE: z.enum(["websocket", "webhook", "both"]).default("websocket"),
+  QQ_MENU_FEATURE_ID: z.string().default(""),
+  QQ_KEYBOARD_TEMPLATE_ID: z.string().default(""),
   LOG_LEVEL: z.enum(["debug", "info", "warn", "error"]).default("info"),
   PORT: z.coerce.number().default(8787)
 });
@@ -270,7 +272,9 @@ export const config = {
       .map((v) => v.trim())
       .filter((v) => v.length > 0),
     apiBase: env.QQ_API_BASE.replace(/\/$/, ""),
-    eventMode: env.QQ_EVENT_MODE
+    eventMode: env.QQ_EVENT_MODE,
+    menuFeatureId: env.QQ_MENU_FEATURE_ID.trim(),
+    keyboardTemplateId: env.QQ_KEYBOARD_TEMPLATE_ID.trim()
   },
   logLevel: env.LOG_LEVEL,
   port: env.PORT

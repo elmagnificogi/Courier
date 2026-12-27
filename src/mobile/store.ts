@@ -1,0 +1,132 @@
+import { DatabaseSync } from "node:sqlite";
+import { createHash, randomBytes, randomInt, X509Certificate } from "node:crypto";
+import { hostname, networkInterfaces } from "node:os";
+import { mkdirSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { generate } from "selfsigned";
+
+export const mobileDir = resolve("artifacts", "mobile");
+export const name = (process.env.COURIER_MOBILE_NAME || hostname()).slice(0, 50);
+export const port = Number(process.env.COURIER_MOBILE_PORT || 8790);
+export const sha = (v: string | Buffer) => createHash("sha256").update(v).digest("hex");
+
+export function mobileAddress(nics = networkInterfaces()): string | undefined {
+  const found = Object.entries(nics).flatMap(([nic, addrs]) =>
+    /zerotier|^zt[a-z0-9]+$/i.test(nic) ? (addrs ?? []).filter(a =>
+      a.family === "IPv4" && !a.internal && !a.address.startsWith("169.254.")
+    ).map(a => a.address) : []);
+  const configured = process.env.COURIER_MOBILE_IP;
+  return configured ? found.find(ip => ip === configured) : found.length === 1 ? found[0] : undefined;
+}
+
+export interface Task {
+  id: string;
+  target: string;
+  session: string;
+  title: string;
+  prompt: string;
+  text: string;
+  status: "running" | "queued" | "tracking" | "done" | "interrupted" | "failed" | "question" | "stopped";
+  queue?: { since: number; after: string; digest: string; turn?: string };
+  at: number;
+}
+
+export class MobileStore {
+  readonly db: DatabaseSync;
+
+  constructor(dir = mobileDir) {
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    this.db = new DatabaseSync(join(dir, "mobile.sqlite"));
+    this.db.exec("PRAGMA busy_timeout=3000; PRAGMA journal_mode=WAL;" +
+      "CREATE TABLE IF NOT EXISTS identity(id INTEGER PRIMARY KEY, cert TEXT, key TEXT);" +
+      "CREATE TABLE IF NOT EXISTS devices(pin TEXT PRIMARY KEY, label TEXT, created INTEGER);" +
+      "CREATE TABLE IF NOT EXISTS question_receipts(id TEXT PRIMARY KEY, state TEXT, created INTEGER);" +
+      "CREATE TABLE IF NOT EXISTS tickets(hash TEXT PRIMARY KEY, expires INTEGER, pin TEXT, label TEXT, code TEXT);" +
+      "CREATE TABLE IF NOT EXISTS tasks(seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE, data TEXT);");
+  }
+
+  async identity() {
+    const read = () => this.db.prepare("SELECT cert,key FROM identity WHERE id=1").get() as
+      { cert: string; key: string } | undefined;
+    if (!read()) {
+      const pems = await generate([{ name: "commonName", value: "courier.local" }], {
+        algorithm: "sha256", keySize: 2048, notAfterDate: new Date(Date.now() + 3650 * 86400000),
+        extensions: [{ name: "basicConstraints", cA: false }, { name: "extKeyUsage", serverAuth: true }]
+      });
+      this.db.prepare("INSERT OR IGNORE INTO identity VALUES(1,?,?)").run(pems.cert, pems.private);
+    }
+    const tls = read()!;
+    return { ...tls, pin: sha(new X509Certificate(tls.cert).raw) };
+  }
+
+  issue() {
+    this.db.exec("DELETE FROM tickets");
+    const token = randomBytes(32).toString("hex");
+    this.db.prepare("INSERT INTO tickets(hash,expires) VALUES (?,?)").run(sha(token), Date.now() + 180000);
+    return token;
+  }
+
+  claim(token: string, pin: string, label: string) {
+    const code = String(randomInt(100000, 1000000));
+    const update = this.db.prepare("UPDATE tickets SET pin=?,label=?,code=? WHERE hash=? AND expires>? AND pin IS NULL");
+    update.run(pin, label.replace(/[\p{C}]/gu, ""), code, sha(token), Date.now());
+    return this.pending(token, pin)?.code;
+  }
+
+  pending(token: string, pin?: string) {
+    const row = this.db.prepare("SELECT pin,label,code FROM tickets WHERE hash=? AND expires>? AND pin IS NOT NULL")
+      .get(sha(token), Date.now()) as { pin: string; label: string; code: string } | undefined;
+    return !pin || row?.pin === pin ? row : undefined;
+  }
+
+  approve(token: string, code: string) {
+    const row = this.db.prepare("DELETE FROM tickets WHERE hash=? AND code=? AND expires>? RETURNING pin,label")
+      .get(sha(token), code, Date.now());
+    if (!row) return false;
+    this.db.prepare("INSERT OR REPLACE INTO devices VALUES (?,?,?)").run(row.pin!, row.label!, Date.now());
+    return true;
+  }
+
+  authorized(pin: string) {
+    return !!this.db.prepare("SELECT 1 FROM devices WHERE pin=?").get(pin);
+  }
+
+  receipt(id: string) {
+    return this.db.prepare("SELECT state FROM question_receipts WHERE id=?").get(id)?.state as string | undefined;
+  }
+
+  markQuestion(id: string, state: string) {
+    if (!state) { this.db.prepare("DELETE FROM question_receipts WHERE id=?").run(id); return; }
+    this.db.prepare("INSERT OR REPLACE INTO question_receipts VALUES(?,?,?)").run(id, state, Date.now());
+  }
+
+  revoke(pin: string) {
+    return this.db.prepare("DELETE FROM devices WHERE pin=?").run(pin).changes === 1;
+  }
+
+  save(task: Task) {
+    this.db.prepare("INSERT OR REPLACE INTO tasks(id,data) VALUES(?,?)").run(task.id, JSON.stringify(task));
+    this.db.exec("DELETE FROM tasks WHERE seq <= (SELECT seq FROM tasks ORDER BY seq DESC LIMIT 1 OFFSET 200) AND json_extract(data,'$.status') NOT IN ('running','queued','tracking')");
+  }
+
+  task(id: string): Task | undefined {
+    const row = this.db.prepare("SELECT data FROM tasks WHERE id=?").get(id);
+    return row && JSON.parse(String(row.data));
+  }
+
+  lastCompleted(target: string): Task | undefined {
+    const row = this.db.prepare(`SELECT data FROM tasks WHERE json_extract(data,'$.target')=?
+      AND json_extract(data,'$.status') NOT IN ('running','failed') ORDER BY seq DESC LIMIT 1`).get(target);
+    return row && JSON.parse(String(row.data));
+  }
+
+  history() {
+    return this.db.prepare("SELECT data FROM tasks ORDER BY seq").all().map(r => JSON.parse(String(r.data)) as Task);
+  }
+
+  interrupt() {
+    for (const task of this.history()) {
+      if (task.status === "running") this.save({ ...task, status: "interrupted" });
+    }
+  }
+}

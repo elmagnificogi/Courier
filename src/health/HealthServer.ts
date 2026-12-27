@@ -1,5 +1,6 @@
 import { createServer, IncomingMessage, ServerResponse } from "node:http";
 import { config, enabledAdapterNames } from "../config";
+import { autoIde } from "../cdp/AutoIde";
 import { logger } from "../logger";
 import { CommandRouter } from "../platform/CommandRouter";
 import { FeishuService } from "../platform/FeishuService";
@@ -75,6 +76,7 @@ export function startHealthServer(): void {
           ok: true,
           service: "courier",
           backend: config.bridgeBackendMode,
+          ide: autoIde.current,
           adapters: enabledAdapterNames()
         })
       );

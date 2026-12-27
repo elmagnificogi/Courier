@@ -1,4 +1,5 @@
 import WebSocket from "ws";
+import { randomUUID } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
 import { extname, join } from "node:path";
@@ -6,8 +7,11 @@ import { config } from "../config";
 import { logger } from "../logger";
 import { AgentProgressEvent } from "../types";
 import { CommandRouter } from "./CommandRouter";
+import { noIdeMessage, menuText, QuickMenu } from "./quickMenu";
+import { WeComMenuCards } from "./wecomMenuCards";
+import { finalDisplay, previewText, TextProgress } from "./liveReply";
 import { notificationHub } from "./NotificationHub";
-import { MessageDeduper } from "./weixinCrypto";
+import { MessageDeduper, splitMessage } from "./weixinCrypto";
 import { decryptAibotMedia, filenameFromContentDisposition, sanitizeFileName } from "./wecomAibotCrypto";
 import { collectWecomAibotInbound, stripWecomMention, WecomAibotBody } from "./wecomAibotMessages";
 
@@ -25,17 +29,13 @@ interface AibotFrame {
     chatid?: string;
     chattype?: string;
     from?: { userid?: string };
-    event?: { eventtype?: string };
+    event?: { eventtype?: string; event_key?: string; task_id?: string };
   };
-}
-
-interface PendingAck {
-  reqId: string;
-  done: (ok: boolean) => void;
 }
 
 export class WeComAibotService {
   private readonly router = new CommandRouter();
+  private readonly menus = new WeComMenuCards();
   private readonly deduper = new MessageDeduper();
   private ws: WebSocket | null = null;
   private heartbeatTimer: NodeJS.Timeout | null = null;
@@ -46,9 +46,9 @@ export class WeComAibotService {
   private authenticated = false;
   private registered = false;
   private missedPong = 0;
-  private replyChain: Promise<void> = Promise.resolve();
-  private pendingAck: PendingAck | null = null;
-  private readonly lastStreamAt = new Map<string, number>();
+  // Serialize updates to one stream without blocking time-sensitive card callbacks on other requests.
+  private readonly replies = new Map<string, Promise<boolean>>();
+  private readonly pendingAcks = new Map<string, (ok: boolean) => void>();
   /** Serialize Cursor jobs per userid so overlapping WeCom prompts do not race one Composer. */
   private readonly userQueue = new Map<string, Promise<void>>();
   private readonly userQueueDepth = new Map<string, number>();
@@ -160,15 +160,16 @@ export class WeComAibotService {
       return;
     }
     const reqId = frame.headers?.req_id ?? "";
-    if (frame.cmd === "aibot_msg_callback") {
+    const event = frame.body?.event?.eventtype;
+    if (frame.cmd === "aibot_msg_callback" ||
+        (frame.cmd === "aibot_event_callback" && (event === "template_card_event" || event === "enter_chat"))) {
       void this.handleMessage(frame).catch((error) => {
         logger.warn({ error }, "WeCom intelligent robot message handling failed");
       });
       return;
     }
     if (frame.cmd === "aibot_event_callback") {
-      const eventType = frame.body?.event?.eventtype ?? "";
-      if (eventType === "disconnected_event") {
+      if (event === "disconnected_event") {
         logger.warn("WeCom intelligent robot disconnected because another connection took over");
       }
       return;
@@ -189,11 +190,7 @@ export class WeComAibotService {
       this.missedPong = 0;
       return;
     }
-    if (this.pendingAck && this.pendingAck.reqId === reqId) {
-      const done = this.pendingAck.done;
-      this.pendingAck = null;
-      done(frame.errcode === 0);
-    }
+    this.pendingAcks.get(reqId)?.(frame.errcode === 0);
   }
 
   private async handleMessage(frame: AibotFrame): Promise<void> {
@@ -204,20 +201,33 @@ export class WeComAibotService {
     }
     const userId = body.from?.userid ?? "";
     const msgId = body.msgid ?? "";
-    if (this.deduper.seenBefore(`wecom-aibot:${msgId || reqId}`)) {
+    if (this.deduper.seenBefore(`wecom-aibot:${frame.cmd}:${msgId || reqId}`)) {
       return;
     }
     const chatType = body.chattype === "group" ? "group" : "single";
     const channelId =
       chatType === "group" ? `wecom-aibot-group:${body.chatid ?? ""}:${userId}` : `wecom-aibot:${userId}`;
     const inbound = collectWecomAibotInbound(body);
-    const text = stripWecomMention(inbound.text);
+    const rawText = stripWecomMention(inbound.text);
     logger.info(
       { userId, chatType, msgType: body.msgtype, media: inbound.media.length },
       "WeCom intelligent robot message received"
     );
 
-    if (this.isIdentityCommand(text)) {
+    if (frame.cmd === "aibot_event_callback") {
+      if (!userId || (config.wecomAibot.allowedUserIds.length && !config.wecomAibot.allowedUserIds.includes(userId))) return;
+      if (body.event?.eventtype === "enter_chat" && chatType === "single") {
+        await this.replyMenu(channelId, reqId, await this.router.mainMenu(channelId), true);
+      } else if (body.event?.eventtype === "template_card_event") {
+        const chatId = chatType === "group" ? body.chatid : userId;
+        const { task_id: taskId, event_key: key } = body.event;
+        if (!chatId || !taskId || !key) return;
+        const action = this.menus.take(channelId, taskId, key);
+        if (action) await this.handleCardAction(channelId, reqId, userId, chatId, taskId, action.input);
+      }
+      return;
+    }
+    if (this.isIdentityCommand(rawText)) {
       await this.replyText(reqId, this.identityText(userId, chatType, body.chatid ?? ""));
       return;
     }
@@ -235,8 +245,13 @@ export class WeComAibotService {
       await this.enqueueUserJob(
         userId,
         reqId,
-        () => this.handleMedia(channelId, reqId, text, inbound.media)
+        () => this.handleMedia(channelId, reqId, rawText, inbound.media)
       );
+      return;
+    }
+    const text = await this.router.prepareImInput(channelId, rawText);
+    if (typeof text !== "string") {
+      await this.replyMenu(channelId, reqId, text);
       return;
     }
     if (!text) {
@@ -250,40 +265,84 @@ export class WeComAibotService {
     await this.enqueueUserJob(userId, reqId, () => this.relayText(channelId, reqId, text));
   }
 
-  private async enqueueUserJob(userId: string, reqId: string, job: () => Promise<void>): Promise<void> {
+  private async replyMenu(channelId: string, reqId: string, menu: QuickMenu, welcome = false): Promise<void> {
+    const cmd = welcome ? "aibot_respond_welcome_msg" : "aibot_respond_msg";
+    const ok = await this.sendCmd(reqId, cmd, {
+      msgtype: "template_card", template_card: this.menus.create(channelId, menu)
+    });
+    if (!ok && !welcome) await this.replyText(reqId, menuText(menu));
+  }
+
+  private async handleCardAction(
+    channelId: string, reqId: string, userId: string, chatId: string, taskId: string, input: string
+  ): Promise<void> {
+    const text = await this.router.prepareImInput(channelId, input);
+    // A target change must finish before the replacement card reads its IDE title.
+    const targetReply = typeof text === "string" && text.startsWith("/target ")
+      ? await this.router.handle(channelId, text).catch(error => {
+        logger.warn({ error }, "WeCom window selection failed");
+        return "切换窗口失败，请重新打开「切换已有窗口」。";
+      })
+      : undefined;
+    // Event req_id is only valid for a card update. Send command results to the originating chat.
+    const next = typeof text === "string" ? await this.router.mainMenu(channelId) : text;
+    const updated = this.sendCmd(reqId, "aibot_respond_update_msg", {
+      response_type: "update_template_card", userids: [userId],
+      template_card: this.menus.create(channelId, next, taskId)
+    });
+    if (typeof text !== "string") {
+      if (!await updated) await this.sendCardResult(chatId, menuText(text));
+      return;
+    }
+    const run = async () => {
+      let reply: string;
+      try {
+        const updates = new TextProgress((content) => this.sendCardResult(chatId, content));
+        reply = targetReply ?? await this.router.handle(channelId, text, { onProgress: (event) => updates.update(event) });
+      } catch (error) {
+        logger.warn({ error }, "WeCom card action failed");
+        reply = "请求失败，请查看 Courier 日志。";
+      }
+      await this.sendCardResult(chatId, reply);
+    };
+    if (this.isRelayText(text)) {
+      await this.enqueueUserJob(userId, reqId, run, chatId);
+    } else {
+      await run();
+    }
+    await updated;
+  }
+
+  private async sendCardResult(chatId: string, text: string): Promise<void> {
+    for (const content of splitMessage(text || "（空回复）", 1300)) {
+      const ok = await this.sendCmd(`aibot_send_msg-${randomUUID()}`, "aibot_send_msg", {
+        chatid: chatId, msgtype: "markdown", markdown: { content }
+      });
+      if (!ok) logger.warn("WeCom card result delivery failed");
+    }
+  }
+
+  private async enqueueUserJob(userId: string, reqId: string, job: () => Promise<void>, eventChatId?: string): Promise<void> {
     const depth = (this.userQueueDepth.get(userId) ?? 0) + 1;
     this.userQueueDepth.set(userId, depth);
-    const streamId = `stream-${reqId}`;
-    if (depth > 1) {
-      await this.pushStream(
-        reqId,
-        streamId,
-        `已收到，前面还有 ${depth - 1} 个任务在跑，会按顺序单独回复，不会混在一起。`,
-        false
-      );
-    }
+    const notifyQueued = async () => {
+      if (depth <= 1) return;
+      const notice = `已收到，前面还有 ${depth - 1} 个任务在跑，会按顺序单独回复，不会混在一起。`;
+      if (eventChatId) await this.sendCardResult(eventChatId, notice);
+      else await this.pushStream(reqId, `stream-${reqId}`, notice, false);
+    };
+    // Reserve the queue slot before awaiting the notice, even if a later card gets a faster ACK.
     const previous = this.userQueue.get(userId) ?? Promise.resolve();
-    const run = previous.catch(() => undefined).then(async () => {
-      try {
-        await job();
-      } finally {
-        const left = Math.max(0, (this.userQueueDepth.get(userId) ?? 1) - 1);
-        if (left === 0) {
-          this.userQueueDepth.delete(userId);
-        } else {
-          this.userQueueDepth.set(userId, left);
-        }
-      }
-    });
-    this.userQueue.set(
-      userId,
-      run.finally(() => {
-        if (this.userQueue.get(userId) === run) {
-          this.userQueue.delete(userId);
-        }
-      })
-    );
-    await run;
+    const run = Promise.all([previous.catch(() => undefined), notifyQueued()]).then(job);
+    this.userQueue.set(userId, run);
+    try {
+      await run;
+    } finally {
+      if (this.userQueue.get(userId) === run) this.userQueue.delete(userId);
+      const left = (this.userQueueDepth.get(userId) ?? 1) - 1;
+      if (left > 0) this.userQueueDepth.set(userId, left);
+      else this.userQueueDepth.delete(userId);
+    }
   }
 
   private async handleMedia(
@@ -294,7 +353,10 @@ export class WeComAibotService {
   ): Promise<void> {
     const streamId = `stream-${reqId}`;
     try {
+      if (!await this.router.refreshIde(channelId)) return this.replyText(reqId, noIdeMessage);
       let lastReply = "";
+      let latest: AgentProgressEvent | undefined;
+      const preview = this.livePreview(channelId, reqId, streamId);
       for (let index = 0; index < media.length; index += 1) {
         const item = media[index];
         if (!item) {
@@ -315,10 +377,8 @@ export class WeComAibotService {
         if (prompt && this.isRelayText(prompt)) {
           options.prompt = prompt;
           options.onProgress = async (event) => {
-            const snapshot = event.content?.trim();
-            if (snapshot) {
-              await this.pushStream(reqId, streamId, snapshot, false);
-            }
+            latest = event;
+            await preview(event);
           };
           await this.pushStream(reqId, streamId, `已收到${item.kind === "image" ? "图片" : "文件"}，正在转发给 ${this.router.ideLabel(channelId)}…`, false);
           lastReply = await this.router.attachMedia(
@@ -331,7 +391,7 @@ export class WeComAibotService {
           lastReply = await this.router.attachMedia(channelId, downloaded.path, item.kind === "image" ? "photo" : "document", options);
         }
       }
-      await this.pushStream(reqId, streamId, lastReply || "附件已处理。", true);
+      await this.finishLiveReply(channelId, reqId, streamId, latest, lastReply || "附件已处理。");
     } catch (error) {
       logger.warn({ error, channelId }, "WeCom intelligent robot media failed");
       await this.replyText(reqId, "图片或文件下载失败。请再发一次，或把文件存到电脑后用 /attach 绝对路径。");
@@ -340,22 +400,22 @@ export class WeComAibotService {
 
   private async relayText(channelId: string, reqId: string, text: string): Promise<void> {
     if (!this.isRelayText(text)) {
-      const reply = await this.router.handle(channelId, text);
-      await this.replyText(reqId, reply);
+      await this.replyText(reqId, await this.router.handle(channelId, text));
       return;
     }
     const streamId = `stream-${reqId}`;
+    if (!await this.router.refreshIde(channelId)) return this.replyText(reqId, noIdeMessage);
     await this.pushStream(reqId, streamId, `已转发给 ${this.router.ideLabel(channelId)}，正在同步回复…`, false);
     try {
+      let latest: AgentProgressEvent | undefined;
+      const preview = this.livePreview(channelId, reqId, streamId);
       const reply = await this.router.handle(channelId, text, {
         onProgress: async (event) => {
-          const snapshot = event.content?.trim();
-          if (snapshot) {
-            await this.pushStream(reqId, streamId, snapshot, false);
-          }
+          latest = event;
+          await preview(event);
         }
       });
-      await this.pushStream(reqId, streamId, reply, true);
+      await this.finishLiveReply(channelId, reqId, streamId, latest, reply);
     } catch (error) {
       logger.warn({ error, channelId }, "WeCom intelligent robot relay failed");
       await this.pushStream(reqId, streamId, "请求失败，请查看 Courier 日志。", true);
@@ -367,24 +427,37 @@ export class WeComAibotService {
     await this.pushStream(reqId, streamId, text, true);
   }
 
-  private async pushStream(reqId: string, streamId: string, content: string, finish: boolean): Promise<void> {
-    const now = Date.now();
-    const last = this.lastStreamAt.get(reqId) ?? 0;
-    if (!finish && now - last < 1200) {
-      return;
+  private livePreview(channelId: string, reqId: string, streamId: string) {
+    const chatId = channelId.split(":")[1];
+    const fallback = new TextProgress((text) => this.sendCardResult(chatId!, text));
+    let streaming = true;
+    return async (event: AgentProgressEvent) => {
+      if (streaming) streaming = await this.pushStream(reqId, streamId, previewText(event), false);
+      if (!streaming && chatId) await fallback.update(event);
+    };
+  }
+
+  private async finishLiveReply(
+    channelId: string, reqId: string, streamId: string, latest: AgentProgressEvent | undefined, reply: string
+  ): Promise<void> {
+    const display = finalDisplay(latest, reply);
+    const full = display.length <= STREAM_MAX_CHARS ? display : reply;
+    const accepted = await this.pushStream(reqId, streamId, full, true);
+    const chatId = channelId.split(":")[1];
+    if (chatId && (!accepted || full.length > STREAM_MAX_CHARS)) {
+      await this.sendCardResult(chatId, accepted ? full.slice(STREAM_MAX_CHARS) : reply);
     }
-    this.lastStreamAt.set(reqId, now);
-    await this.sendCmd(reqId, "aibot_respond_msg", {
+  }
+
+  private async pushStream(reqId: string, streamId: string, content: string, finish: boolean): Promise<boolean> {
+    return this.sendCmd(reqId, "aibot_respond_msg", {
       msgtype: "stream",
       stream: {
         id: streamId,
         finish,
-        content: clipStream(content)
+        content: finish ? content.slice(0, STREAM_MAX_CHARS) || "（空回复）" : clipStream(content)
       }
     });
-    if (finish) {
-      this.lastStreamAt.delete(reqId);
-    }
   }
 
   private async downloadMedia(item: { kind: "image" | "file"; url: string; aeskey: string }): Promise<{
@@ -416,31 +489,36 @@ export class WeComAibotService {
     return downloaded;
   }
 
-  private sendCmd(reqId: string, cmd: string, body: Record<string, unknown>): Promise<void> {
-    const run = this.replyChain.then(() => this.sendCmdNow(reqId, cmd, body));
-    this.replyChain = run.catch(() => undefined);
-    return run;
+  private async sendCmd(reqId: string, cmd: string, body: Record<string, unknown>): Promise<boolean> {
+    const prior = this.replies.get(reqId) ?? Promise.resolve(true);
+    const run = prior.then(() => this.sendCmdNow(reqId, cmd, body)).catch((error) => {
+      this.pendingAcks.get(reqId)?.(false);
+      logger.warn({ error, cmd }, "WeCom intelligent robot send failed");
+      return false;
+    });
+    this.replies.set(reqId, run);
+    try {
+      return await run;
+    } finally {
+      if (this.replies.get(reqId) === run) this.replies.delete(reqId);
+    }
   }
 
-  private sendCmdNow(reqId: string, cmd: string, body: Record<string, unknown>): Promise<void> {
+  private sendCmdNow(reqId: string, cmd: string, body: Record<string, unknown>): Promise<boolean> {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
-      return Promise.resolve();
+      return Promise.resolve(false);
     }
     return new Promise((resolve) => {
       const timer = setTimeout(() => {
-        if (this.pendingAck?.reqId === reqId) {
-          this.pendingAck = null;
-        }
+        this.pendingAcks.delete(reqId);
         logger.warn({ cmd }, "WeCom intelligent robot reply ack timeout");
-        resolve();
+        resolve(false);
       }, 8000);
-      this.pendingAck = {
-        reqId,
-        done: () => {
-          clearTimeout(timer);
-          resolve();
-        }
-      };
+      this.pendingAcks.set(reqId, (ok) => {
+        this.pendingAcks.delete(reqId);
+        clearTimeout(timer);
+        resolve(ok);
+      });
       this.sendRaw({ cmd, headers: { req_id: reqId }, body });
     });
   }
@@ -488,12 +566,7 @@ export class WeComAibotService {
   }
 
   private failPendingAck(): void {
-    if (!this.pendingAck) {
-      return;
-    }
-    const done = this.pendingAck.done;
-    this.pendingAck = null;
-    done(false);
+    for (const done of this.pendingAcks.values()) done(false);
   }
 
   private clearSocket(): void {

@@ -144,6 +144,15 @@ export class ChatStateStore {
     this.persist();
   }
 
+  clearLastExchange(chatId: number): void {
+    this.ensureLoaded();
+    const state = this.chats.get(chatId);
+    if (!state || (!state.lastPrompt && !state.lastDelivered)) return;
+    delete state.lastPrompt;
+    delete state.lastDelivered;
+    this.persist();
+  }
+
   getFlag(key: string): boolean | null {
     this.ensureLoaded();
     return this.flags.has(key) ? Boolean(this.flags.get(key)) : null;

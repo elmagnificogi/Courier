@@ -1,9 +1,15 @@
+import { autoIde } from "../cdp/AutoIde";
 import { BridgeService } from "../bridge/BridgeService";
 import { BridgeMode, SendPromptOptions } from "../types";
 import { ChatStateStore } from "../telegram/ChatStateStore";
 import { TextSecurityGuard } from "../security/TextSecurityGuard";
 import { config, IdeTarget, ideDisplayName, ideSupportsDebugMode } from "../config";
 import { buildMultiChoiceRelayPrompt, buildSingleChoiceRelayPrompt, chooseUsageText } from "./choosePrompt";
+import { canRunWithoutIde, mainMenu, menuText, noIdeMessage, prepareImInput, QuickMenu } from "./quickMenu";
+import { randomInt } from "node:crypto";
+import { inspectIde, launchIde, resolveLaunchIde } from "./IdeLauncher";
+import { ProgressPump } from "./liveReply";
+import { SessionMenu, sessionCommand } from "./sessionMenu";
 
 interface ProgressState {
   requestId: number;
@@ -12,8 +18,21 @@ interface ProgressState {
   updatedAt: number;
 }
 
+function canForceClose(channelId: string): boolean {
+  const [adapter, userId, extra] = channelId.split(":");
+  if (!userId || extra !== undefined) return false;
+  switch (adapter) {
+    case "qq": return config.qq.allowedOpenIds.includes(userId);
+    case "wecom": return config.wecom.allowedUserIds.includes(userId);
+    case "wecom-aibot": return config.wecomAibot.allowedUserIds.includes(userId);
+    default: return false;
+  }
+}
+
 export class CommandRouter {
   private readonly bridge = new BridgeService();
+  private readonly sessions = new SessionMenu(this.bridge);
+  private readonly switching = new Set<string>();
   private readonly stateStore = new ChatStateStore();
   private readonly lastPromptByChannel = new Map<string, { prompt: string; at: number }>();
   private readonly activeRequestByChannel = new Map<string, number>();
@@ -21,9 +40,13 @@ export class CommandRouter {
   private readonly progressByChannel = new Map<string, ProgressState>();
   private readonly pendingAttachmentByChannel = new Map<
     string,
-    { kind: "photo" | "document"; createdAt: number; fileName?: string }
+    { ide: IdeTarget; kind: "photo" | "document"; createdAt: number; fileName?: string }
   >();
   private readonly ideByChannel = new Map<string, IdeTarget>();
+  private readonly desktop = { inspectIde, launchIde };
+  private readonly reopen = new Map<string, {
+    ide: IdeTarget; identity: string; code: string; expires: number; allowForce: boolean; running?: boolean;
+  }>();
   private nextRequestId = 1;
 
   async attachPhoto(
@@ -40,6 +63,8 @@ export class CommandRouter {
     kind: "photo" | "document",
     options?: { prompt?: string; fileName?: string; mimeType?: string } & SendPromptOptions
   ): Promise<string> {
+    const ide = await this.refreshIde(channelId);
+    if (!ide) return noIdeMessage;
     const prompt = String(options?.prompt ?? "").trim();
     const injectOptions: { autoSubmit: false; fileName?: string; mimeType?: string } = { autoSubmit: false };
     if (options?.fileName) {
@@ -48,7 +73,6 @@ export class CommandRouter {
     if (options?.mimeType) {
       injectOptions.mimeType = options.mimeType;
     }
-    const ide = this.ideFor(channelId);
     const status =
       kind === "photo"
         ? await this.bridge.injectPhoto(filePath, injectOptions, ide)
@@ -56,8 +80,8 @@ export class CommandRouter {
     if (/failed|无法注入|失败/i.test(status)) {
       return status;
     }
-    const pending: { kind: "photo" | "document"; createdAt: number; fileName?: string } = {
-      kind,
+    const pending: { ide: IdeTarget; kind: "photo" | "document"; createdAt: number; fileName?: string } = {
+      ide, kind,
       createdAt: Date.now()
     };
     if (options?.fileName) {
@@ -70,7 +94,50 @@ export class CommandRouter {
         ? `图已放进 ${ideName} 输入框。下一条文字会连这张图一起发出去。`
         : `文件已放进 ${ideName} 输入框。下一条文字会连这个文件一起发出去。`;
     }
-    return await this.relayPrompt(channelId, prompt, options);
+    return await this.relayPrompt(channelId, prompt, ide, options);
+  }
+
+  async refreshIde(channelId: string): Promise<IdeTarget | null> {
+    if (!this.ideByChannel.has(channelId)) await autoIde.refresh();
+    return this.currentIde(channelId);
+  }
+
+  async mainMenu(channelId: string): Promise<QuickMenu> {
+    return mainMenu(await this.refreshIde(channelId));
+  }
+
+  async prepareImInput(channelId: string, text: string): Promise<string | QuickMenu> {
+    const current = await this.refreshIde(channelId);
+    const command = sessionCommand(text.trim());
+    if (command) {
+      if (!current) return mainMenu(null);
+      return command.startsWith("/sessions") ? this.sessions.page(channelId, current, command) : command;
+    }
+    const value = await prepareImInput(current, this.bridge, text);
+    if (!current && typeof value === "string" && !value.startsWith("/")) return mainMenu(null);
+    if (typeof value !== "string" || !/^\/(?:re)?launch(?:\s|$)/.test(value)) return value;
+    const resolved = resolveLaunchIde(value.replace(/^\/(?:re)?launch/, ""), current ?? config.bridgeIdeTarget);
+    if ("error" in resolved) return value;
+    this.reopen.delete(channelId);
+    const { ide } = resolved;
+    const session = await this.desktop.inspectIde(ide);
+    if (session.state !== "plain") return `/launch ${ide}`;
+    const allowForce = canForceClose(channelId);
+    const code = String(randomInt(100000, 1000000));
+    this.reopen.set(channelId, { ide, identity: session.identity, code, expires: Date.now() + 60_000, allowForce });
+    const confirm = `确认重开 ${code}`;
+    return {
+      title: `以调试模式重开 ${ideDisplayName(ide)}？`,
+      description: allowForce
+        ? "请先保存工作。确认后先正常退出，若被弹窗阻挡或约 6 秒后仍未退出，将自动强退该实例的所有窗口，可能中断任务并丢失未保存内容。60 秒内有效。"
+        : "请先保存工作。确认后将请求正常关闭该实例的所有窗口，可能中断任务。退出受阻时会停止重开。60 秒内有效。",
+      buttons: [{ label: confirm, input: confirm }, { label: "取消重开", input: "取消重开" }]
+    };
+  }
+
+  async handleImText(channelId: string, text: string): Promise<string> {
+    const input = await this.prepareImInput(channelId, text);
+    return typeof input === "string" ? this.handle(channelId, input) : menuText(input);
   }
 
   async handle(channelId: string, text: string, options?: SendPromptOptions): Promise<string> {
@@ -79,15 +146,37 @@ export class CommandRouter {
       return "消息为空。";
     }
 
+    const target = await this.refreshIde(channelId);
+    if (!target && !canRunWithoutIde(value)) return noIdeMessage;
+    const ide = target ?? config.bridgeIdeTarget;
+    if (this.switching.has(channelId)) return "正在切换会话，请等切换结果返回后再发送。";
+    if (/^\/sessions(?:\s|$)/.test(value)) {
+      return menuText(await this.sessions.page(channelId, ide, value));
+    }
+    if (/^\/session(?:\s|$)/.test(value)) {
+      if (this.activeRequestByChannel.has(channelId)) return "正在接收回复，请等任务结束或取消等待后再切换会话。";
+      const pending = this.pendingAttachmentByChannel.get(channelId);
+      if (pending && Date.now() - pending.createdAt <= 300_000) return "有待发送的附件，请先发送或用 /clearqueue 清理后再切换会话。";
+      this.switching.add(channelId);
+      try {
+        const result = await this.sessions.select(channelId, ide, value);
+        if (result.ok) {
+          this.lastPromptByChannel.delete(channelId);
+          this.stateStore.clearLastExchange(this.channelKeyToNumber(channelId));
+        }
+        return result.text;
+      } finally {
+        this.switching.delete(channelId);
+      }
+    }
     if (value === "/help" || value === "/start") {
       return this.helpText(channelId);
     }
     if (value === "/models") {
-      return TextSecurityGuard.sanitizeOutbound(await this.bridge.listModels(this.ideFor(channelId)));
+      return TextSecurityGuard.sanitizeOutbound(await this.bridge.listModels(ide));
     }
     if (value.startsWith("/model")) {
       const modelArg = value.replace("/model", "").trim();
-      const ide = this.ideFor(channelId);
       if (!modelArg) {
         return TextSecurityGuard.sanitizeOutbound(await this.bridge.getModel(ide));
       }
@@ -95,7 +184,6 @@ export class CommandRouter {
     }
     if (value.startsWith("/mode")) {
       const mode = value.replace("/mode", "").trim().toLowerCase() as BridgeMode;
-      const ide = this.ideFor(channelId);
       const validModes = ideSupportsDebugMode(ide) ? ["ask", "code", "plan", "debug"] : ["ask", "code", "plan"];
       if (!validModes.includes(mode)) {
         return `模式无效。请使用：/mode ${validModes.join("|")}`;
@@ -103,27 +191,56 @@ export class CommandRouter {
       return TextSecurityGuard.sanitizeOutbound(await this.bridge.switchMode(mode, ide));
     }
     if (value === "/newchat") {
+      this.sessions.clear(channelId);
       // Allow raw output so diagnostic fields (e.g., new chat candidates) are visible to the user
-      return await this.bridge.newChat(this.ideFor(channelId));
+      return await this.bridge.newChat(ide);
     }
     if (value === "/context") {
-      return TextSecurityGuard.sanitizeOutbound(await this.bridge.contextStatus(this.ideFor(channelId)));
+      return TextSecurityGuard.sanitizeOutbound(await this.bridge.contextStatus(ide));
     }
     if (value === "/usage") {
-      return TextSecurityGuard.sanitizeOutbound(await this.bridge.usageStatus(this.ideFor(channelId)));
+      return TextSecurityGuard.sanitizeOutbound(await this.bridge.usageStatus(ide));
     }
     if (value === "/restart") {
       return TextSecurityGuard.sanitizeOutbound(await this.bridge.restart());
     }
+    if (value === "/cancel-relaunch") {
+      const running = this.reopen.get(channelId)?.running;
+      this.reopen.delete(channelId);
+      return running ? "已取消尚未发出的强退请求。已发出的退出请求无法撤回。" : "已取消重开，不会继续关闭窗口。";
+    }
+    if (/^\/confirm-(?:force-)?relaunch(?:\s|$)/.test(value)) {
+      const pending = this.reopen.get(channelId);
+      // Reject legacy force buttons even if the old code happens to match.
+      if (!pending || pending.running || pending.expires <= Date.now() || value !== `/confirm-relaunch ${pending.code}`) {
+        return "重开确认已过期或无效，请重新选择「启动或重开」。";
+      }
+      pending.running = true;
+      try {
+        const { ide, identity, allowForce } = pending;
+        const result = await this.desktop.launchIde(ide, { identity, force: false });
+        if (typeof result === "string") return result;
+        // Only fall back when this exact confirmation disclosed the risk and is still current.
+        if (this.reopen.get(channelId) !== pending) return "本次重开已取消，未强退应用。";
+        if (!allowForce || !canForceClose(channelId)) {
+          return `${ideDisplayName(ide)} 尚未退出。请在电脑上处理任务、终端或保存提示。`;
+        }
+        const retry = await this.desktop.launchIde(ide, { identity, force: true });
+        return typeof retry === "string" ? retry : `${ideDisplayName(ide)} 仍未退出，请在电脑上检查。`;
+      } finally {
+        if (this.reopen.get(channelId) === pending) this.reopen.delete(channelId);
+      }
+    }
+    if (/^\/relaunch(?:\s|$)/.test(value)) return "请从「启动或重开」选择 Cursor 或 Codex。";
     if (value === "/launch" || value.startsWith("/launch ")) {
-      return await this.bridge.launchIdeCommand(this.ideFor(channelId), value);
+      return await this.bridge.launchIdeCommand(ide, value);
     }
     if (value === "/diag") {
       // Allow raw diagnostics output (no redaction) for troubleshooting
-      return await this.bridge.diagnostics(this.ideFor(channelId));
+      return await this.bridge.diagnostics(ide);
     }
     if (value === "/chats" || value === "/targets") {
-      return TextSecurityGuard.sanitizeOutbound(await this.bridge.listChats(this.ideFor(channelId)));
+      return TextSecurityGuard.sanitizeOutbound(await this.bridge.listChats(ide));
     }
     if (value.startsWith("/target")) {
       return await this.handleTarget(channelId, value);
@@ -151,7 +268,7 @@ export class CommandRouter {
       return this.cancel(channelId);
     }
     if (value === "/last") {
-      const latest = await this.bridge.latestResponse(this.ideFor(channelId));
+      const latest = target ? await this.bridge.latestResponse(target) : null;
       if (latest) {
         return TextSecurityGuard.sanitizeOutbound(latest);
       }
@@ -164,24 +281,24 @@ export class CommandRouter {
     if (value.startsWith("/resume")) {
       const arg = value.replace("/resume", "").trim();
       if (arg) {
-        return await this.relayPrompt(channelId, arg, options);
+        return await this.relayPrompt(channelId, arg, ide, options);
       }
       const previous = this.lastPromptByChannel.get(channelId)?.prompt
         ?? this.stateStore.getLastPrompt(this.channelKeyToNumber(channelId))?.prompt;
       if (!previous) {
         return "没有找到上一次任务。";
       }
-      return await this.relayPrompt(channelId, `继续上一次任务。\n原始请求：${previous}`, options);
+      return await this.relayPrompt(channelId, `继续上一次任务。\n原始请求：${previous}`, ide, options);
     }
     if (value.startsWith("/choose")) {
-      return await this.handleChoose(channelId, value, options);
+      return await this.handleChoose(channelId, value, ide, options);
     }
 
-    return TextSecurityGuard.sanitizeOutbound(await this.relayPrompt(channelId, value, options));
+    return TextSecurityGuard.sanitizeOutbound(await this.relayPrompt(channelId, value, ide, options));
   }
 
-  private async handleChoose(channelId: string, text: string, options?: SendPromptOptions): Promise<string> {
-    const latest = (await this.bridge.latestResponse(this.ideFor(channelId)))
+  private async handleChoose(channelId: string, text: string, ide: IdeTarget, options?: SendPromptOptions): Promise<string> {
+    const latest = (await this.bridge.latestResponse(ide))
       ?? this.stateStore.getLastDelivered(this.channelKeyToNumber(channelId))?.text;
     if (!latest) {
       return "当前没有待回答的助手问题。可先发送 /last 查看上一条回复。";
@@ -205,10 +322,14 @@ export class CommandRouter {
         "- `/choose multi B,D:同时加上日志`"
       ].join("\n");
     }
-    return await this.relayPrompt(channelId, relayPrompt, options);
+    return await this.relayPrompt(channelId, relayPrompt, ide, options);
   }
 
-  private async relayPrompt(channelId: string, prompt: string, options?: SendPromptOptions): Promise<string> {
+  private async relayPrompt(channelId: string, prompt: string, ide: IdeTarget, options?: SendPromptOptions): Promise<string> {
+    const attachment = this.pendingAttachmentByChannel.get(channelId);
+    if (attachment && attachment.ide !== ide && Date.now() - attachment.createdAt <= 15 * 60_000) {
+      return `附件已放进 ${ideDisplayName(attachment.ide)}。请切回原窗口，或用 /clearqueue 清理后再发送。`;
+    }
     const policy = TextSecurityGuard.evaluatePrompt(prompt);
     if (!policy.allowed) {
       return policy.reason ?? "已被安全策略拦截。";
@@ -229,31 +350,33 @@ export class CommandRouter {
         options.signal.addEventListener("abort", () => controller.abort(), { once: true });
       }
     }
+    const pump = options?.onProgress ? new ProgressPump(options.onProgress) : null;
     try {
       const relayOptions: SendPromptOptions = { signal: controller.signal };
-      if (options?.onProgress) {
-        relayOptions.onProgress = async (event) => {
+      if (pump) {
+        relayOptions.onProgress = (event) => {
+          if (controller.signal.aborted) return;
           this.progressByChannel.set(channelId, {
             requestId,
-            phase: event.phase,
+            phase: event.text || event.phase,
             startedAt,
             updatedAt: Date.now()
           });
-          await options.onProgress?.(event);
+          pump.offer(event);
         };
       }
       const pending = this.takePendingAttachment(channelId);
-      const ide = this.ideFor(channelId);
       const response = pending
         ? await this.bridge.relayPromptForPendingAttachment(prompt, pending.kind, pending.fileName, relayOptions, ide)
         : await this.bridge.relayPrompt(prompt, relayOptions, ide);
       this.stateStore.recordDelivered(this.channelKeyToNumber(channelId), response, requestId, Date.now());
       return TextSecurityGuard.sanitizeOutbound(response);
-    } catch (error) {
-      throw error;
     } finally {
-      this.progressByChannel.delete(channelId);
-      this.activeRequestByChannel.delete(channelId);
+      await pump?.drain();
+      if (this.activeRequestByChannel.get(channelId) === requestId) {
+        this.progressByChannel.delete(channelId);
+        this.activeRequestByChannel.delete(channelId);
+      }
       if (this.abortByChannel.get(channelId) === controller) {
         this.abortByChannel.delete(channelId);
       }
@@ -266,7 +389,7 @@ export class CommandRouter {
       return "当前没有进行中的请求。";
     }
     const elapsed = Math.max(0, Math.round((Date.now() - progress.startedAt) / 1000));
-    return `请求 #${progress.requestId} 正在${progress.phase === "running" ? "执行" : progress.phase}。已用时：${elapsed}秒。`;
+    return `请求 #${progress.requestId} · ${progress.phase === "running" ? "执行中" : progress.phase}。已用时 ${elapsed} 秒。`;
   }
 
   private cancel(channelId: string): string {
@@ -316,11 +439,16 @@ export class CommandRouter {
   }
 
   ideLabel(channelId: string): string {
-    return ideDisplayName(this.ideFor(channelId));
+    const current = this.currentIde(channelId);
+    return current ? ideDisplayName(current) : "未连接";
+  }
+
+  private currentIde(channelId: string): IdeTarget | null {
+    return this.ideByChannel.get(channelId) ?? autoIde.current;
   }
 
   private ideFor(channelId: string): IdeTarget {
-    return this.ideByChannel.get(channelId) ?? config.bridgeIdeTarget;
+    return this.currentIde(channelId) ?? config.bridgeIdeTarget;
   }
 
   private async handleTarget(channelId: string, value: string): Promise<string> {
@@ -331,15 +459,18 @@ export class CommandRouter {
     }
     if (arg === "auto") {
       const result = await this.bridge.selectRoutedTarget("auto", current);
+      this.sessions.clear(channelId);
       this.ideByChannel.delete(channelId);
       return TextSecurityGuard.sanitizeOutbound(result.text);
     }
-    const index = Number(arg);
+    const button = /^(\d+) #([a-f0-9]{12})$/.exec(arg);
+    const index = Number(button?.[1] ?? arg);
     if (!Number.isInteger(index) || index <= 0) {
       return "目标无效。请使用 /target <序号> 或 /target auto。";
     }
-    const result = await this.bridge.selectRoutedTarget(index, current);
+    const result = await this.bridge.selectRoutedTarget(index, current, button?.[2]);
     if (result.ide) {
+      this.sessions.clear(channelId);
       this.ideByChannel.set(channelId, result.ide);
     }
     return TextSecurityGuard.sanitizeOutbound(result.text);
@@ -356,14 +487,16 @@ export class CommandRouter {
   private helpText(channelId: string): string {
     const ide = this.ideFor(channelId);
     return [
-      `Courier 命令（当前 ${ideDisplayName(ide)}）：`,
+      `Courier 命令（当前${this.ideLabel(channelId)}）：`,
+      ...(/^(?:qq|wecom|wechat|feishu|discord)[:-]/.test(channelId) ? ["发送「菜单」打开快捷操作。「重开 Cursor」和「重开 Codex」可将普通窗口改为调试启动。"] : []),
       ideSupportsDebugMode(ide) ? "/mode ask|code|plan|debug  切换模式" : "/mode ask|code|plan  切换模式",
       "/model [模型名]  查看或切换模型",
-      "/newchat  新开 IDE 对话",
+      "/newchat  在当前窗口新建对话，不另开窗口",
       "/context  Context 用量",
       "/usage  用量状态",
       "/progress  当前请求进度",
-      "/resume [补充说明]  继续上次任务",
+      "切换会话 或 /sessions  列出当前窗口的会话",
+      "会话2 或 /session 2  选择列表里的会话，不发送任务",
       "/cancel [all]  取消当前等待并放行队列",
       "/restart  重启 Courier 服务（不关 IDE）",
       "/last  上一条助手回复",
@@ -382,7 +515,7 @@ export class CommandRouter {
 
   private takePendingAttachment(
     channelId: string
-  ): { kind: "photo" | "document"; createdAt: number; fileName?: string } | undefined {
+  ): { ide: IdeTarget; kind: "photo" | "document"; createdAt: number; fileName?: string } | undefined {
     const pending = this.pendingAttachmentByChannel.get(channelId);
     if (!pending) {
       return undefined;

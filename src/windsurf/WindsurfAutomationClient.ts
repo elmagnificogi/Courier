@@ -48,7 +48,7 @@ export class WindsurfAutomationClient {
     }
   }
 
-  async selectTarget(selection: "auto" | number): Promise<BridgeResponse> {
+  async selectTarget(selection: "auto" | number, expectedId?: string): Promise<BridgeResponse> {
     if (selection === "auto") {
       this.cdp.clearManualTarget();
       return {
@@ -57,7 +57,7 @@ export class WindsurfAutomationClient {
       };
     }
 
-    const target = await this.cdp.setManualTargetByPageIndex(selection - 1);
+    const target = await this.cdp.setManualTargetByPageIndex(selection - 1, expectedId);
     if (!target) {
       const pages = await this.cdp.listPageTargets();
       return {

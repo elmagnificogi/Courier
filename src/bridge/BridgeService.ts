@@ -1,7 +1,9 @@
+import { autoIde } from "../cdp/AutoIde";
 import { CursorAutomationClient } from "../cursor/CursorAutomationClient";
 import { CursorContextExtractor } from "../cursor/CursorContextExtractor";
 import { CursorSqliteDiagnostics } from "../cursor/CursorSqliteDiagnostics";
 import { spawn } from "child_process";
+import { createHash } from "node:crypto";
 import fs from "fs";
 import path from "path";
 import { WindsurfAutomationClient } from "../windsurf/WindsurfAutomationClient";
@@ -39,7 +41,7 @@ export class BridgeService {
   }
 
   private resolve(ide?: IdeTarget): IdeTarget {
-    return ide ?? config.bridgeIdeTarget;
+    return ide ?? autoIde.current ?? config.bridgeIdeTarget;
   }
 
   private client(ide?: IdeTarget): IdeClient {
@@ -248,25 +250,33 @@ export class BridgeService {
     return lines.join("\n");
   }
 
-  private async routedTargets(): Promise<Array<{ ide: IdeTarget; localIndex: number; id: string; title: string; pinned: boolean }>> {
+  async routedTargets() {
+    if (config.bridgeBackendMode === "api") return [];
     const groups = await Promise.all(
       IDE_TARGETS.map(async (ide) => {
         const client = this.clients[ide];
-        const targets = await client.listChatTargets();
+        const pages = (await client.listChatTargets()).filter(target => target.type === "page");
+        if (!pages.length) return [];
         const selection = await client.targetSelectionStatus();
-        return targets
-          .filter((target) => target.type === "page")
+        return pages
           .slice(0, 10)
           .map((target, index) => ({
             ide,
             localIndex: index + 1,
             id: target.id,
+            ref: createHash("sha256").update(ide + ":" + target.id).digest("hex").slice(0, 12),
             title: target.title || "（无标题）",
-            pinned: selection.mode === "manual" && selection.manualTargetId === target.id
+            pinned: selection.mode === "manual" && selection.manualTargetId === target.id,
+            onlyWindow: pages.length === 1
           }));
       })
     );
     return groups.flat();
+  }
+
+  desktopSessions(ide: IdeTarget) {
+    const client = this.client(ide);
+    return config.bridgeBackendMode !== "api" && "sessions" in client ? client.sessions : null;
   }
 
   async listChats(current?: IdeTarget): Promise<string> {
@@ -279,16 +289,17 @@ export class BridgeService {
     }
     const active = this.resolve(current);
     const lines = pages.map((page, index) => {
-      const currentWindow = page.ide === active && page.pinned;
+      const currentWindow = page.ide === active && (page.pinned || page.onlyWindow);
       const mark = currentWindow ? " [当前]" : "";
       return `${index + 1}. ${ideDisplayName(page.ide)}  ${page.title}${mark}`;
     });
-    return ["可用目标：", ...lines, "用 /target <序号> 把当前对话发到这一项，/target auto 改回默认 IDE 的自动选择。"].join("\n");
+    return ["可用目标：", ...lines, "用 /target <序号> 把当前对话发到这一项，/target auto 恢复自动选择可连接的 IDE。"].join("\n");
   }
 
   async selectRoutedTarget(
     selection: "auto" | number,
-    current?: IdeTarget
+    current?: IdeTarget,
+    expectedRef?: string
   ): Promise<{ text: string; ide: IdeTarget | null }> {
     if (config.bridgeBackendMode === "api") {
       return { text: "API 后端模式下无法选择目标。", ide: null };
@@ -296,14 +307,20 @@ export class BridgeService {
     if (selection === "auto") {
       const ide = this.resolve(current);
       await this.client(ide).selectTarget("auto");
-      return { text: `已改回自动选择，之后发到 ${ideDisplayName()}。`, ide: null };
+      await autoIde.refresh();
+      const next = autoIde.current;
+      return { text: next ? `已改回自动选择，之后发到 ${ideDisplayName(next)}。` : "已改回自动选择，暂无可连接的 IDE。", ide: null };
     }
     const pages = await this.routedTargets();
-    const chosen = pages[selection - 1];
+    // A menu may outlive a window, and CDP can reorder its targets between calls.
+    const chosen = expectedRef ? pages.find((page) => page.ref === expectedRef) : pages[selection - 1];
+    const stale = { text: "窗口已关闭或列表已变化，请重新打开「切换窗口」。", ide: null };
     if (!chosen) {
+      if (expectedRef) return stale;
       return { text: `目标序号 ${selection} 无效。请用 /targets 查看（1-${pages.length}）。`, ide: null };
     }
-    await this.client(chosen.ide).selectTarget(chosen.localIndex);
+    const result = await this.client(chosen.ide).selectTarget(chosen.localIndex, chosen.id);
+    if (result.metadata?.target_id !== chosen.id) return stale;
     return { text: `当前对话改发到 ${ideDisplayName(chosen.ide)}：${chosen.title}`, ide: chosen.ide };
   }
 

@@ -1,7 +1,9 @@
 import { config } from "../config";
 import { logger } from "../logger";
-import { AgentProgressEvent } from "../types";
+import { TextProgress } from "./liveReply";
 import { CommandRouter } from "./CommandRouter";
+import { noIdeMessage, menuText } from "./quickMenu";
+import { WeComMenuCards } from "./wecomMenuCards";
 import { notificationHub } from "./NotificationHub";
 import { HttpResult } from "./HttpResult";
 import {
@@ -19,6 +21,7 @@ interface TokenCache {
 
 export class WeComService {
   private readonly router = new CommandRouter();
+  private readonly menus = new WeComMenuCards();
   private readonly deduper = new MessageDeduper();
   /** Serialize per-user Cursor jobs so overlapping WeCom prompts do not race one Composer. */
   private readonly userQueue = new Map<string, Promise<void>>();
@@ -97,7 +100,21 @@ export class WeComService {
 
     const fromUser = xmlTag(xml, "FromUserName");
     const msgType = xmlTag(xml, "MsgType").toLowerCase();
-    const text = this.extractText(xml, msgType);
+    let text = this.extractText(xml, msgType);
+    if (msgType === "event") {
+      const event = xmlTag(xml, "Event").toLowerCase();
+      const key = xmlTag(xml, "EventKey");
+      if (xmlTag(xml, "AgentID") !== String(config.wecom.agentId)) return { status: 200, body: "success" };
+      if (event === "click" && key === "courier_menu") {
+        text = "菜单";
+      } else if (event === "template_card_event") {
+        const action = this.menus.take(`wecom:${fromUser}`, xmlTag(xml, "TaskId"), key);
+        if (!action) return { status: 200, body: "success" };
+        text = action.input;
+      } else {
+        return { status: 200, body: "success" };
+      }
+    }
     void this.processMessage(fromUser, text).catch((error) => {
       logger.warn({ error, fromUser }, "WeCom message handling failed");
     });
@@ -165,7 +182,7 @@ export class WeComService {
     await run;
   }
 
-  private async processMessage(fromUser: string, text: string): Promise<void> {
+  private async processMessage(fromUser: string, rawText: string): Promise<void> {
     if (!fromUser) {
       return;
     }
@@ -173,17 +190,27 @@ export class WeComService {
       await this.sendText(fromUser, "未授权用户。");
       return;
     }
-    if (!text) {
+    if (!rawText) {
       await this.sendText(
         fromUser,
-        "暂不支持这种消息类型。请发送文本命令，或在 Telegram 使用 /attach <绝对路径>。"
+        "暂不支持这种消息类型。发送「菜单」查看快捷操作。"
       );
       return;
     }
     try {
+      const channelId = `wecom:${fromUser}`;
+      const text = await this.router.prepareImInput(channelId, rawText);
+      if (typeof text !== "string") {
+        try {
+          await this.sendPayload(fromUser, { msgtype: "template_card", template_card: this.menus.create(channelId, text) });
+        } catch (error) {
+          logger.warn({ error }, "WeCom card rejected, using text menu");
+          await this.sendText(fromUser, menuText(text));
+        }
+        return;
+      }
       if (!this.isRelayText(text)) {
-        const reply = await this.router.handle(`wecom:${fromUser}`, text);
-        await this.sendText(fromUser, reply);
+        await this.sendText(fromUser, await this.router.handle(channelId, text));
         return;
       }
       await this.enqueueUserJob(
@@ -201,30 +228,11 @@ export class WeComService {
 
   private async relayPrompt(fromUser: string, text: string): Promise<void> {
     const channelId = `wecom:${fromUser}`;
+    if (!await this.router.refreshIde(channelId)) return this.sendText(fromUser, noIdeMessage);
     await this.sendText(fromUser, `已转发给 ${this.router.ideLabel(channelId)}，正在同步完整回复…`);
-    let lastProgress = "";
-    let lastProgressAt = 0;
-    const reply = await this.router.handle(channelId, text, {
-      onProgress: async (event: AgentProgressEvent) => {
-        const snapshot = event.content?.trim();
-        if (snapshot) {
-          // Classic WeCom has no in-place stream edit; only ping phase changes to avoid flooding.
-          return;
-        }
-        const formatted = event.text?.trim();
-        if (!formatted) {
-          return;
-        }
-        const now = Date.now();
-        if (formatted === lastProgress || now - lastProgressAt < 8000) {
-          return;
-        }
-        lastProgress = formatted;
-        lastProgressAt = now;
-        await this.sendText(fromUser, formatted);
-      }
-    });
-    if (reply && reply !== lastProgress) {
+    const updates = new TextProgress((content) => this.sendText(fromUser, content));
+    const reply = await this.router.handle(channelId, text, { onProgress: (event) => updates.update(event) });
+    if (reply) {
       await this.sendMarkdownOrText(fromUser, reply);
     } else if (!reply) {
       await this.sendText(fromUser, "提示词已送达，但还没有捕获到完整回复。");
@@ -292,38 +300,28 @@ export class WeComService {
   }
 
   private async sendChunks(toUser: string, text: string, kind: "text" | "markdown"): Promise<void> {
-    const token = await this.getAccessToken();
     const chunks = splitMessage(text, kind === "markdown" ? 2000 : 1800);
     for (const content of chunks) {
       if (!content.trim()) {
         continue;
       }
-      const body: Record<string, unknown> =
-        kind === "markdown"
-          ? {
-              touser: toUser,
-              msgtype: "markdown",
-              agentid: config.wecom.agentId,
-              markdown: { content }
-            }
-          : {
-              touser: toUser,
-              msgtype: "text",
-              agentid: config.wecom.agentId,
-              text: { content }
-            };
-      const response = await fetch(
-        `${config.wecom.apiBase}/cgi-bin/message/send?access_token=${encodeURIComponent(token)}`,
-        {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify(body)
-        }
-      );
-      const data = (await response.json()) as { errcode?: number; errmsg?: string };
-      if (!response.ok || (data.errcode && data.errcode !== 0)) {
-        throw new Error(`WeCom send failed: ${data.errmsg ?? response.status}`);
+      await this.sendPayload(toUser, { msgtype: kind, [kind]: { content } });
+    }
+  }
+
+  private async sendPayload(toUser: string, message: Record<string, unknown>): Promise<void> {
+    const token = await this.getAccessToken();
+    const response = await fetch(
+      `${config.wecom.apiBase}/cgi-bin/message/send?access_token=${encodeURIComponent(token)}`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ touser: toUser, agentid: config.wecom.agentId, ...message })
       }
+    );
+    const data = (await response.json()) as { errcode?: number; errmsg?: string };
+    if (!response.ok || (data.errcode && data.errcode !== 0)) {
+      throw new Error(`WeCom send failed: ${data.errmsg ?? response.status}`);
     }
   }
 }

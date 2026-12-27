@@ -1,9 +1,11 @@
 import { exec } from "node:child_process";
 import { promisify } from "node:util";
-import { AgentProgressEvent, BridgeMode, BridgeResponse, SendPromptOptions } from "../types";
+import { BridgeMode, BridgeResponse, SendPromptOptions } from "../types";
+import { assistantText, DesktopTurn, turnExpression, watchDesktopTurn } from "../cdp/desktopTurn";
 import { logger } from "../logger";
 import { config } from "../config";
 import { ClientDomains, CursorCdpClient, CursorTargetSummary, wait } from "./CursorCdpClient";
+import { DesktopSessions } from "../cdp/desktopSessions";
 
 const execAsync = promisify(exec);
 type DetectedMode = "Agent" | "Code" | "Ask" | "Debug" | "Plan";
@@ -15,6 +17,7 @@ type DetectedMode = "Agent" | "Code" | "Ask" | "Debug" | "Plan";
  */
 export class CursorAutomationClient {
   private readonly cdp = new CursorCdpClient();
+  readonly sessions = new DesktopSessions("cursor", this.cdp);
   private readonly modeLabelAliases: Record<BridgeMode, string[]> = {
     ask: ["Ask"],
     code: ["Agent", "Code"],
@@ -94,7 +97,7 @@ export class CursorAutomationClient {
     }
   }
 
-  async selectTarget(selection: "auto" | number): Promise<BridgeResponse> {
+  async selectTarget(selection: "auto" | number, expectedId?: string): Promise<BridgeResponse> {
     if (selection === "auto") {
       this.cdp.clearManualTarget();
       return {
@@ -103,7 +106,7 @@ export class CursorAutomationClient {
       };
     }
 
-    const target = await this.cdp.setManualTargetByPageIndex(selection - 1);
+    const target = await this.cdp.setManualTargetByPageIndex(selection - 1, expectedId);
     if (!target) {
       const pages = await this.cdp.listPageTargets();
       return {
@@ -220,7 +223,7 @@ export class CursorAutomationClient {
     logger.info({ length: prompt.length }, "Prompt relay requested");
 
     try {
-      const relayResult = await this.cdp.withClient(async (client) => {
+      const relayResult = await this.sessions.relay(async (client) => {
         const focusOptions: {
           preferAttachmentComposer?: boolean;
           attachmentKind?: "photo" | "document";
@@ -239,7 +242,8 @@ export class CursorAutomationClient {
           return { delivered: false, responseSnippet: null as string | null, cancelled: false };
         }
 
-        const baselineSnippet = await this.readLatestAssistantSnippet(client);
+        const baseline = await this.readTurnSnapshot(client);
+        await options?.beforeSubmit?.(client);
         const injected = await this.injectPromptText(client, prompt);
         if (!injected) {
           return { delivered: false, responseSnippet: null as string | null, cancelled: false };
@@ -247,25 +251,8 @@ export class CursorAutomationClient {
 
         await this.cdp.sendShortcut(client, "Enter", "Enter", 13, 0);
         const maxWaitMs = options?.onProgress ? config.cursorRelayMaxMs : config.cursorActionTimeoutMs;
-        const watchOptions: {
-          maxWaitMs: number;
-          baselineSnippet: string | null;
-          prompt: string;
-          onProgress?: (event: AgentProgressEvent) => void | Promise<void>;
-          signal?: AbortSignal;
-        } = {
-          maxWaitMs,
-          baselineSnippet,
-          prompt
-        };
-        if (options?.onProgress) {
-          watchOptions.onProgress = options.onProgress;
-        }
-        if (options?.signal) {
-          watchOptions.signal = options.signal;
-        }
-        const responseSnippet = await this.waitForCurrentTurn(client, watchOptions);
-        return { delivered: true, responseSnippet, cancelled: responseSnippet === "__cancelled__" };
+        const responseSnippet = await watchDesktopTurn(() => this.readTurnSnapshot(client), baseline, prompt, maxWaitMs, options);
+        return { delivered: true, responseSnippet, cancelled: options?.signal?.aborted === true };
       });
 
       if (relayResult.cancelled) {
@@ -279,7 +266,7 @@ export class CursorAutomationClient {
         };
       }
 
-      if (relayResult.responseSnippet && relayResult.responseSnippet !== "__cancelled__") {
+      if (relayResult.responseSnippet) {
         return {
           text: relayResult.responseSnippet,
           metadata: { status: "delivered" }
@@ -304,7 +291,7 @@ export class CursorAutomationClient {
   async latestAssistantSnippet(): Promise<string | null> {
     try {
       return await this.cdp.withClient(async (client) => {
-        return await this.readLatestAssistantSnippet(client);
+        return assistantText(await this.readTurnSnapshot(client)) || null;
       });
     } catch (error) {
       logger.warn({ error }, "Failed reading latest assistant snippet");
@@ -370,7 +357,7 @@ export class CursorAutomationClient {
 
       if (result.cleared) {
         return {
-          text: "已通过 CDP 发送新对话快捷键，并清空输入框。",
+          text: "已在当前 Cursor 窗口请求新建对话，并清空输入框。",
           metadata: { status: "dispatched-cdp-cleared", focused: result.focused }
         };
       }
@@ -384,8 +371,8 @@ export class CursorAutomationClient {
       const cleared = await this.cdp.withClient(async (client) => this.clearChatInput(client));
       return {
         text: cleared
-          ? "New chat shortcut dispatched (CDP + OS) and composer cleared."
-          : "New chat shortcut dispatched (CDP + OS). Composer focus/clear not verified.",
+          ? "已发送新对话快捷键并清空输入框。"
+          : "已发送新对话快捷键，未确认输入框是否清空。",
         metadata: { status: cleared ? "dispatched-os-cleared" : "dispatched-os", focused }
       };
     } catch (error) {
@@ -1236,411 +1223,7 @@ export class CursorAutomationClient {
     return injected === true;
   }
 
-  private async waitForCurrentTurn(
-    client: ClientDomains,
-    options: {
-      maxWaitMs: number;
-      baselineSnippet: string | null;
-      prompt?: string;
-      onProgress?: (event: AgentProgressEvent) => void | Promise<void>;
-      signal?: AbortSignal;
-    }
-  ): Promise<string | null> {
-    const deadline = Date.now() + Math.max(5_000, options.maxWaitMs);
-    let lastStatus = "";
-    let lastMarkdown = "";
-    let stableAt = 0;
-    let sawStopButton = false;
-    let stopReleasedAt = 0;
-    // Virtualized Composer drops off-screen rows; keep every bubble we have seen in this turn.
-    const bubbleTexts = new Map<string, string>();
-    const bubbleOrder: string[] = [];
-
-    while (Date.now() < deadline) {
-      if (options.signal?.aborted) {
-        return "__cancelled__";
-      }
-      const snapshot = await this.readTurnSnapshot(client);
-      if (snapshot.stopVisible) {
-        sawStopButton = true;
-        stopReleasedAt = 0;
-      } else if (sawStopButton && !snapshot.toolLoading) {
-        if (stopReleasedAt === 0) {
-          stopReleasedAt = Date.now();
-        }
-      } else {
-        stopReleasedAt = 0;
-      }
-      const statusKind = this.progressKind(snapshot.statusText);
-      if (statusKind && statusKind !== lastStatus) {
-        lastStatus = statusKind;
-        if (options.onProgress) {
-          await options.onProgress({
-            phase: statusKind === "thinking" ? "thinking" : statusKind === "waiting" ? "waiting" : "working",
-            text: statusKind === "thinking" ? "思考中" : statusKind === "waiting" ? "等待中" : "执行中"
-          });
-        }
-      }
-
-      for (const part of snapshot.parts) {
-        const text = part.text.trim();
-        if (!text || this.isActivitySnippet(text) || this.isPromptEcho(text, options.prompt ?? "")) {
-          continue;
-        }
-        if (!bubbleTexts.has(part.id)) {
-          bubbleOrder.push(part.id);
-        }
-        if (!bubbleTexts.has(part.id) || text.length >= (bubbleTexts.get(part.id)?.length ?? 0)) {
-          bubbleTexts.set(part.id, text);
-        }
-      }
-
-      const markdown = bubbleOrder
-        .map((id) => bubbleTexts.get(id) ?? "")
-        .filter(Boolean)
-        .join("\n\n")
-        .trim();
-      const isNew =
-        Boolean(markdown) &&
-        markdown !== options.baselineSnippet &&
-        !this.isPromptEcho(markdown, options.prompt ?? "") &&
-        !this.isActivitySnippet(markdown);
-
-      // Manual Stop in Cursor: Stop button was visible, then gone — end wait so QQ queue unlocks.
-      if (sawStopButton && stopReleasedAt > 0 && Date.now() - stopReleasedAt >= 800) {
-        if (isNew) {
-          logger.info(
-            { chars: markdown.length, bubbles: bubbleOrder.length },
-            "Cursor turn captured after Stop control released"
-          );
-          return markdown;
-        }
-        logger.info("Cursor generation stopped with no further assistant text");
-        return "__cancelled__";
-      }
-
-      if (isNew) {
-        if (markdown !== lastMarkdown) {
-          lastMarkdown = markdown;
-          stableAt = Date.now();
-          if (options.onProgress) {
-            await options.onProgress({
-              phase: "working",
-              text: markdown,
-              content: markdown
-            });
-          }
-        } else {
-          if (stableAt === 0) {
-            stableAt = Date.now();
-          }
-          const stableMs = Date.now() - stableAt;
-          if (!snapshot.generating && stableMs >= 2000) {
-            logger.info(
-              { chars: markdown.length, bubbles: bubbleOrder.length },
-              "Cursor turn captured after generation settled"
-            );
-            return markdown;
-          }
-          // Only force-capture while generating if the answer has been stable for a long
-          // time AND is already substantial — the previous 8s cutoff truncated short turns.
-          if (snapshot.generating && stableMs >= 45_000 && markdown.length >= 120) {
-            logger.info(
-              { chars: markdown.length, bubbles: bubbleOrder.length, stableMs },
-              "Cursor turn captured after long stable generation"
-            );
-            return markdown;
-          }
-        }
-      }
-      await wait(options.onProgress ? 500 : 800);
-    }
-
-    return lastMarkdown && lastMarkdown !== options.baselineSnippet ? lastMarkdown : null;
-  }
-
-  private progressKind(statusText: string): "thinking" | "waiting" | "working" | null {
-    const compact = statusText.replace(/\s+/g, " ").trim();
-    if (!compact) {
-      return null;
-    }
-    if (/thought|thinking/i.test(compact)) {
-      return "thinking";
-    }
-    if (/waited|waiting|worked for/i.test(compact)) {
-      return "waiting";
-    }
-    if (/explor|reading|searching|running|edited|called/i.test(compact)) {
-      return "working";
-    }
-    return null;
-  }
-
-  private async readTurnSnapshot(client: ClientDomains): Promise<{
-    generating: boolean;
-    stopVisible: boolean;
-    toolLoading: boolean;
-    statusText: string;
-    markdown: string;
-    parts: Array<{ id: string; text: string }>;
-  }> {
-    const expression = `
-      (() => {
-        function getNodeText(node) {
-          if (!node) return '';
-          const inner = typeof node.innerText === 'string' ? node.innerText : '';
-          const text = typeof node.textContent === 'string' ? node.textContent : '';
-          return inner && inner.trim().length > 0 ? inner : text;
-        }
-        function sanitize(text) {
-          return String(text || '').replace(/\\r\\n/g, '\\n').trim();
-        }
-        const rows = Array.from(document.querySelectorAll('.virtualized-composer-messages-row'));
-        const items = rows.map((el) => {
-          const inner = el.querySelector('[data-react-transcript-row-kind],[data-message-kind],[data-tool-status]');
-          return {
-            key: String(el.getAttribute('data-find-row-key') || el.getAttribute('data-react-transcript-row-key') || ''),
-            bubbleIds: String(el.getAttribute('data-find-bubble-ids') || ''),
-            kind: String((inner && inner.getAttribute('data-react-transcript-row-kind')) || ''),
-            messageKind: String((inner && inner.getAttribute('data-message-kind')) || ''),
-            toolStatus: String((inner && inner.getAttribute('data-tool-status')) || ''),
-            pairIndex: String(el.getAttribute('data-pair-index') || ''),
-            text: sanitize(getNodeText(el))
-          };
-        });
-        let lastHuman = -1;
-        for (let i = items.length - 1; i >= 0; i -= 1) {
-          if (/^human:/.test(items[i].key)) {
-            lastHuman = i;
-            break;
-          }
-        }
-        // Prefer rows after the latest human prompt so older turn-actions cannot mark this turn complete.
-        const afterHuman = lastHuman >= 0 ? items.slice(lastHuman + 1) : items.slice(-24);
-        const currentPair = lastHuman >= 0 ? items[lastHuman].pairIndex : '';
-        const turn = currentPair
-          ? afterHuman.filter((row) => !row.pairIndex || row.pairIndex === currentPair || /^(tail-status|synthetic):/.test(row.key))
-          : afterHuman;
-        const status = [];
-        const parts = [];
-        for (const row of turn) {
-          const key = row.key;
-          const firstLine = (row.text.split('\\n').find((line) => line.trim()) || '').trim();
-          if (row.kind === 'tailStatus' || /^tail-status:/.test(key)) {
-            if (firstLine) status.push(firstLine.slice(0, 240));
-            continue;
-          }
-          if (row.kind === 'activityGroup' || row.kind === 'activity' || row.kind === 'workGroup' || row.messageKind === 'thinking' || row.messageKind === 'tool' || /thinking|activity-group|work-group|tool-placeholder/.test(key)) {
-            if (firstLine) status.push(firstLine.slice(0, 240));
-            continue;
-          }
-          if ((row.kind === 'assistantMarkdown' || /assistant-markdown|assistantMarkdown/.test(key) || row.messageKind === 'assistant') && row.text) {
-            const id = row.bubbleIds || key || ('md-' + parts.length);
-            parts.push({ id, text: row.text });
-          }
-        }
-        const stop = Array.from(document.querySelectorAll('button,[role="button"]')).some((el) => {
-          const label = String((el.getAttribute('aria-label') || '') + ' ' + (el.textContent || ''));
-          const rect = el.getBoundingClientRect();
-          return rect.width > 4 && rect.height > 4 && /stop generating|停止生成/i.test(label);
-        });
-        const liveTail = turn.some((row) => row.kind === 'tailStatus' || /^tail-status:/.test(row.key));
-        const toolLoading = turn.some((row) => row.toolStatus === 'loading');
-        // Do not treat missing turn-actions as "still generating": after a manual Stop,
-        // turn-actions often never appear and would pin the QQ relay queue forever.
-        const markdown = parts.map((part) => part.text).join('\\n\\n');
-        return {
-          generating: stop || liveTail || toolLoading,
-          stopVisible: stop,
-          toolLoading,
-          statusText: status.length ? status[status.length - 1] : '',
-          markdown: markdown.slice(0, 24000),
-          parts: parts.map((part) => ({ id: part.id, text: part.text.slice(0, 12000) })).slice(0, 40)
-        };
-      })();
-    `;
-    const result = await this.cdp.evaluateJson<{
-      generating: boolean;
-      stopVisible: boolean;
-      toolLoading: boolean;
-      statusText: string;
-      markdown: string;
-      parts: Array<{ id: string; text: string }>;
-    }>(client, expression);
-    return {
-      generating: result?.generating === true,
-      stopVisible: result?.stopVisible === true,
-      toolLoading: result?.toolLoading === true,
-      statusText: result?.statusText ?? "",
-      markdown: result?.markdown ?? "",
-      parts: Array.isArray(result?.parts) ? result.parts : []
-    };
-  }
-
-  private async pollLatestAssistantSnippet(
-    client: ClientDomains,
-    timeoutMs: number,
-    baselineSnippet: string | null,
-    prompt?: string
-  ): Promise<string | null> {
-    const deadline = Date.now() + timeoutMs;
-    const promptNorm = (prompt ?? "").trim();
-    let lastValue: string | null = baselineSnippet;
-    let changedAtMs: number | null = null;
-    while (Date.now() < deadline) {
-      const snippet = await this.readLatestAssistantSnippet(client);
-      if (snippet && snippet !== baselineSnippet && !this.isPromptEcho(snippet, promptNorm) && !this.isActivitySnippet(snippet)) {
-        if (snippet !== lastValue) {
-          changedAtMs = Date.now();
-        }
-        lastValue = snippet;
-        // Return once response changed and appears stable briefly.
-        if (changedAtMs !== null && Date.now() - changedAtMs >= 1200) {
-          return lastValue;
-        }
-      }
-      await wait(300);
-    }
-    return lastValue && lastValue !== baselineSnippet && !this.isPromptEcho(lastValue, promptNorm) && !this.isActivitySnippet(lastValue)
-      ? lastValue
-      : null;
-  }
-
-  private isPromptEcho(snippet: string, prompt: string): boolean {
-    if (!prompt) {
-      return false;
-    }
-    const value = snippet.trim();
-    if (value === prompt) {
-      return true;
-    }
-    const firstLine = value.split("\n")[0]?.trim() ?? "";
-    return firstLine === prompt && value.length <= prompt.length + 24;
-  }
-
-  private isActivitySnippet(snippet: string): boolean {
-    const value = snippet.trim();
-    if (!value) {
-      return true;
-    }
-    const compact = value.replace(/\s+/g, " ");
-    if (compact.length <= 120 && /^(worked for|thought|thinking|just now|generating|cursor grok|exploring|explored|reading|searching|running|edited|called|listed|planning|using|looking|considering|reviewed|scanned|grepping)/i.test(compact)) {
-      return true;
-    }
-    if (/^\d+\s+files?$/i.test(compact) || /^exploring\s+\d+(\s+files?)?$/i.test(compact)) {
-      return true;
-    }
-    return compact.length <= 80 && /exploring|files?|tool call|running command/i.test(compact) && !/[。！？.!?]$/.test(compact);
-  }
-
-  private async readLatestAssistantSnippet(client: ClientDomains): Promise<string | null> {
-    const selectorLiteral = JSON.stringify(config.cursorResponseSelector);
-    const expression = `
-      (() => {
-        function getNodeText(node) {
-          if (!node) return '';
-          const inner = typeof node.innerText === 'string' ? node.innerText : '';
-          const text = typeof node.textContent === 'string' ? node.textContent : '';
-          return inner && inner.trim().length > 0 ? inner : text;
-        }
-
-        function sanitize(text) {
-          const raw = String(text || '').replace(/\\r\\n/g, '\\n');
-          const lines = raw.split('\\n').map((line) => line.replace(/\\s+$/g, ''));
-          const kept = [];
-          let blankRun = 0;
-          for (const line of lines) {
-            if (line.trim().length === 0) {
-              blankRun += 1;
-              if (blankRun > 2) continue;
-              kept.push('');
-              continue;
-            }
-            blankRun = 0;
-            kept.push(line);
-          }
-          return kept.join('\\n').trim();
-        }
-
-        function isHuman(el) {
-          if (!el || !el.closest) return false;
-          const host = el.closest('[data-message-role],[data-message-kind],.composer-human-message,.composer-human-message-container');
-          if (!host) return false;
-          const role = String(host.getAttribute('data-message-role') || '').toLowerCase();
-          const kind = String(host.getAttribute('data-message-kind') || '').toLowerCase();
-          if (role === 'human' || role === 'user') return true;
-          if (kind === 'human' || kind === 'user') return true;
-          const cls = String(host.className || '');
-          return /composer-human-message|human-message/.test(cls);
-        }
-
-        function isStatusChrome(text) {
-          const compact = String(text || '').replace(/\\s+/g, ' ').trim();
-          return /^(worked for|thought|thinking|just now|generating|cursor grok|exploring|reading|searching|running|edited|called|listed|planning|using|looking|considering|reviewed|scanned|grepping)/i.test(compact)
-            || /^\\d+\\s+files?$/i.test(compact)
-            || /^exploring\\s+\\d+/i.test(compact);
-        }
-
-        function isActivityRow(el) {
-          if (!el) return false;
-          const kind = String(el.getAttribute('data-react-transcript-row-kind') || '').toLowerCase();
-          if (kind && kind !== 'assistantmarkdown' && kind !== 'markdown') return true;
-          const key = String(el.getAttribute('data-find-row-key') || el.getAttribute('data-react-transcript-row-key') || '');
-          if (/work-group|activity-group|thinking|tool|turn-actions/i.test(key)) return true;
-          const cls = String(el.className || '');
-          return /activity|thinking|tool-call|work-group/.test(cls);
-        }
-
-        function pickText(el) {
-          const md = el.querySelector('.anysphere-markdown-container-root, .agent-transcript-row-markdown, [class*="ui-markdown"], [class*="markdown"]');
-          return sanitize(getNodeText(md || el));
-        }
-
-        const markdownRows = Array.from(document.querySelectorAll('[data-react-transcript-row-kind="assistantMarkdown"], .agent-transcript-row-markdown'));
-        for (let i = markdownRows.length - 1; i >= 0; i -= 1) {
-          const el = markdownRows[i];
-          if (isHuman(el) || isActivityRow(el)) continue;
-          const txt = pickText(el);
-          if (txt && !isStatusChrome(txt)) return txt.slice(0, 3200);
-        }
-
-        const assistantHosts = Array.from(document.querySelectorAll(
-          '[data-message-kind="assistant"], [data-message-role="ai"]'
-        ));
-        for (let i = assistantHosts.length - 1; i >= 0; i -= 1) {
-          const el = assistantHosts[i];
-          if (isHuman(el) || isActivityRow(el)) continue;
-          const txt = pickText(el);
-          if (txt && !isStatusChrome(txt)) return txt.slice(0, 3200);
-        }
-
-        const configured = ${selectorLiteral};
-        if (configured) {
-          const nodes = Array.from(document.querySelectorAll(configured));
-          for (let i = nodes.length - 1; i >= 0; i -= 1) {
-            if (isHuman(nodes[i]) || isActivityRow(nodes[i])) continue;
-            const txt = sanitize(getNodeText(nodes[i]));
-            if (txt && !isStatusChrome(txt)) return txt.slice(0, 3200);
-          }
-        }
-
-        const preferredSelectors = [
-          '.agent-transcript-row-markdown',
-          '.anysphere-markdown-container-root',
-          '[class*="assistant-message"]',
-          '[data-testid*="assistant"]'
-        ];
-        for (const sel of preferredSelectors) {
-          const nodes = Array.from(document.querySelectorAll(sel));
-          for (let i = nodes.length - 1; i >= 0; i -= 1) {
-            if (isHuman(nodes[i]) || isActivityRow(nodes[i])) continue;
-            const txt = sanitize(getNodeText(nodes[i]));
-            if (txt && !isStatusChrome(txt)) return txt.slice(0, 3200);
-          }
-        }
-        return null;
-      })();
-    `;
-    return await this.cdp.evaluateJson<string | null>(client, expression);
+  private readTurnSnapshot(client: ClientDomains): Promise<DesktopTurn | null> {
+    return this.cdp.evaluateJson(client, turnExpression("cursor", config.cursorResponseSelector));
   }
 }
