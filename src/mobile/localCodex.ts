@@ -1,19 +1,43 @@
 import { execFile, spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { promisify } from "node:util";
 import { existsSync, readdirSync, statSync } from "node:fs";
-import { basename, delimiter, join, resolve } from "node:path";
+import { stat } from "node:fs/promises";
+import { basename, delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { TextSecurityGuard } from "../security/TextSecurityGuard";
 import type { BridgeResponse, SendPromptOptions } from "../types";
 import type { View, WindowInfo } from "./desktop";
-import { CodexQuestions, displayPrompt, itemPrompt, openQuestions, type AsyncQuestion, type QuestionItem } from "./codexQuestions";
+import { CodexQuestions, type QuestionDelivery, displayPrompt, itemPrompt, openQuestions, type AsyncQuestion, type QuestionItem } from "./codexQuestions";
 import { sha, type MobileStore, type Task } from "./store";
+
+import { resultStatus } from "../tasks/TaskFlow";
+import { promptDigest } from "../tasks/localOwnership";
+export { promptDigest };
+import { ConversationPage, historyRow, timestamp } from "./conversationHistory";
 
 const target = "codex:local";
 const sanitize = (value: string) => TextSecurityGuard.sanitizeOutbound(value);
 type Thread = { id: string; name?: string; preview?: string; cwd: string; status?: {type: string} };
+type Project = { key: string; cwd: string; label: string };
+type Session = { key: string; project: string; title: string; selected: boolean; projectKey?: string; projectLabel?: string };
+
+// Only a recent, local directory returned for the current account can be a
+// launch target. Never treat a phone-supplied string as a filesystem path.
+function projectsOf(threads: Thread[]) {
+  const projects = new Map<string, Project>();
+  const names = new Set<string>();
+  for (const { cwd } of threads) {
+    if (!cwd || !isAbsolute(cwd) || /^[\\/]{2}/.test(cwd) || !basename(cwd) || projects.has(cwd)) continue;
+    const key = "project:" + sha(cwd);
+    const short = sanitize([basename(dirname(cwd)), basename(cwd)].filter(Boolean).join(" / "));
+    const label = names.has(short) ? short + " · " + key.slice(-6) : short;
+    names.add(short);
+    projects.set(cwd, { key, cwd, label });
+  }
+  return projects;
+}
 type Item = QuestionItem & { phase?: string; text?: string; completedAtMs?: number | null };
-type Turn = { id: string; status: string; items: Item[]; completedAt?: number | null };
+type Turn = { id: string; status: string; items: Item[]; startedAt?: number | null; completedAt?: number | null };
 type Question = { id: string; question: string; isSecret?: boolean; options?: Array<{ label: string }> };
 type RequestId = number | string;
 interface Event {
@@ -123,7 +147,26 @@ export class CodexRpc {
       throw new Error("无法确认桌面 Codex 是否收到任务。请核对电脑端队列后再决定是否重发。");
     }
   }
+  // A writer can hold Codex's exclusive lock even after turn/completed.
+  // Keep history/queue polling on the long-lived connection, and give each
+  // submitted turn its own stdio process. Never terminate the user's desktop.
+  openWriter() { return new CodexRpc(this.exe); }
+
   close() { this.child?.kill(); }
+
+  async finishWriter() {
+    const child = this.child;
+    if (!child) return;
+    await new Promise<void>(resolve => {
+      const timer = setTimeout(() => {
+        child.kill();
+        resolve();
+      }, 1500);
+      child.once("exit", () => { clearTimeout(timer); resolve(); });
+      // EOF lets app-server flush the last turn and release its store.
+      child.stdin.end();
+    });
+  }
 }
 
 function itemText(item: Item) {
@@ -147,38 +190,88 @@ function unfinished(turn: Turn) {
   return turn.status === "inProgress" || (turn.status === "interrupted" && turn.completedAt == null);
 }
 
-export function promptDigest(text: string) {
-  return sha(text.replace(/\r\n?/g, "\n").trim());
-}
-
 export class LocalCodex {
   readonly info: WindowInfo = { ide: "codex", target, title: "Codex 本机会话 · " + basename(process.cwd()) };
   private threads = new Map<string, Thread>();
+  private projects = new Map<string, Project>();
+  private newProject: Project | undefined;
   private selected: Thread | undefined;
   private active: View | undefined;
   private turnId = "";
   private asking: { id: RequestId; questions: Question[]; answers: Record<string, { answers: string[] }> } | undefined;
   private busy = false;
+  private writer: CodexRpc | undefined;
   private lastRead: { id: string; time: number; view: View; turn: string; questions: AsyncQuestion[] } | undefined;
   private readonly forms: CodexQuestions;
   private liveItems: QuestionItem[] = [];
   private readVersion = 0;
   onView?: (view: View) => void;
-  constructor(readonly rpc: CodexRpc, store?: MobileStore) { this.forms = new CodexQuestions(store); }
+  constructor(readonly rpc: CodexRpc, store?: MobileStore, delivery?: QuestionDelivery) {
+    this.forms = new CodexQuestions(store, delivery);
+  }
 
   get selectedSession() { return this.selected?.id; }
+
+  close() {
+    this.writer?.close();
+    this.rpc.close();
+  }
 
   private activeView() {
     return this.forms.decorate({ ...this.active! }, this.turnId, openQuestions(this.liveItems));
   }
 
-  async sessions() {
+  async sessions(): Promise<Session[]> {
     const { data } = await this.rpc.call<{data: Thread[]}>("thread/list", {
       currentAccountOnly: true, limit: 100, sortKey: "updated_at", archived: false
     });
     this.threads = new Map(data.map(t => [t.id, t]));
-    return data.map(t => ({ key: t.id, project: basename(t.cwd), title: sanitize((t.name || t.preview || "无标题").slice(0, 160)),
-      selected: t.id === this.selected?.id }));
+    this.projects = projectsOf(data);
+    return data.map(t => {
+      const project = this.projects.get(t.cwd);
+      return { key: t.id, project: sanitize(basename(t.cwd)), ...(project ? {projectKey: project.key, projectLabel: project.label} : {}),
+        title: sanitize((t.name || t.preview || "无标题").slice(0, 160)), selected: t.id === this.selected?.id };
+    });
+  }
+
+  private async checkedProject(key: string) {
+    const project = [...this.projects.values()].find(p => p.key === key);
+    if (!project || !await stat(project.cwd).then(s => s.isDirectory(), () => false)) {
+      throw new Error("项目已失效或目录不可用，请刷新后重新选择。");
+    }
+    return project;
+  }
+
+  async historyPage(session: string, cursor: string): Promise<ConversationPage> {
+    if (!session || this.selected?.id !== session) throw new Error("请先选中要查看的会话。");
+    const page = await this.readHistory(session, cursor);
+    if (this.selected?.id !== session) throw new Error("会话已切换。");
+    return page;
+  }
+
+  // A CDP window may show a different thread than the local mobile selection.
+  // Resolve only local, current-account IDs without switching either window.
+  async desktopHistory(key: string, cursor: string) {
+    let parsed: unknown;
+    try { parsed = JSON.parse(key); } catch { return; }
+    if (!Array.isArray(parsed) || parsed.length !== 2 || parsed[0] !== "local" || typeof parsed[1] !== "string") return;
+    const id = parsed[1];
+    if (!this.threads.has(id)) await this.sessions();
+    if (this.threads.has(id)) return this.readHistory(id, cursor);
+  }
+
+  private async readHistory(session: string, cursor: string): Promise<ConversationPage> {
+    const page = await this.rpc.call<{ data: Turn[]; nextCursor?: string }>("thread/turns/list", {
+      threadId: session, limit: 6, sortDirection: "desc", itemsView: "full", ...(cursor ? { cursor } : {})
+    });
+    const rows = page.data.map(turn => {
+      const visible = turn.items.filter(i => !i.questions?.some(q => q.isSecret) && itemText(i));
+      const last = visible.at(-1);
+      const final = last?.type === "agentMessage" && last.phase !== "commentary" ? visible.pop() : undefined;
+      return historyRow(turn.id, timestamp(turn.startedAt ?? turn.completedAt), displayPrompt(turnPrompt(turn)),
+        final ? itemText(final) : "", visible.map(itemText).join("\n\n"), timestamp(turn.completedAt));
+    });
+    return { source: "codex", rows, next: page.nextCursor ?? "" };
   }
 
   async view(force = false): Promise<View> {
@@ -207,52 +300,100 @@ export class LocalCodex {
       !(pending && i.type === "agentMessage" && i.delivery === "async" && i.completedAtMs === null))
       .map(itemText).filter(Boolean).join("\n\n") ?? "";
     const session = thread?.id ?? "";
-    const view = { target, title: thread ? sanitize((thread.name || thread.preview || "本机会话").slice(0, 160)) :
-      "新任务 · " + basename(process.cwd()), session, prompt: sanitize(displayPrompt(prompt)).slice(0, 16000), text: sanitize(text).slice(-120000),
+    const project = !thread ? this.newProject : undefined;
+    const view = { target, turnId: turn?.id ?? "", startedAt: timestamp(turn?.startedAt), finishedAt: timestamp(turn?.completedAt),
+      ...(project ? { projectKey: project.key } : {}),
+      title: thread ? sanitize((thread.name || thread.preview || "本机会话").slice(0, 160)) :
+      "新任务 · " + (project?.label ?? basename(process.cwd())), session, prompt: sanitize(displayPrompt(prompt)).slice(0, 16000), text: sanitize(text).slice(-120000),
       busy: pending, stop: false, question: "", choices: [], submit: false,
-      revision: sha(JSON.stringify([session, turn?.id, turn?.status, pending, prompt, text])) };
+      revision: sha(JSON.stringify([session, turn?.id, turn?.status, pending, prompt, text, project?.key])) };
     this.readVersion++;
     if (thread) this.lastRead = { id: thread.id, time: Date.now(), view, turn: turn?.id ?? "", questions };
     return this.forms.decorate(view, turn?.id ?? "", questions);
   }
 
-  // Read the owning desktop's persisted turns. A successful queue command is only a receipt.
-  async follow(task: Task): Promise<Task | undefined> {
-    const queue = task.queue;
-    if (!queue) return;
+  // Pages are newest first. The CLI returns a receipt, not a turn ID. Until
+  // pinned, use the first identical prompt *after* the pre-enqueue boundary.
+  // null means a previously known ID was missing from a complete search.
+  private async queuedTurn(session: string, queue: NonNullable<Task["queue"]>): Promise<Turn | null | undefined> {
     const version = this.readVersion;
-    const { data } = await this.rpc.call<{ data: Turn[] }>("thread/turns/list", {
-      threadId: task.session, limit: 6, sortDirection: "desc", itemsView: "full"
-    });
-    // Publish even when the text is unchanged: options may have been populated
-    // since the previous read. Never apply an old poll after switching sessions.
-    if (this.selected?.id === task.session && !this.active && version === this.readVersion && data[0]) {
-      this.onView?.(this.readTurn(this.selected, data[0]));
+    const visited = new Set<string>();
+    let candidate: Turn | undefined;
+    let cursor: string | undefined;
+    for (;;) {
+      const page: { data: Turn[]; nextCursor?: string | null } = await this.rpc.call("thread/turns/list", {
+        threadId: session, limit: 6, sortDirection: "desc", itemsView: "full", ...(cursor ? { cursor } : {})
+      });
+      // Historical pages are only for task recovery. Never roll the chat UI back.
+      if (!cursor && this.selected?.id === session && !this.active && version === this.readVersion && page.data[0]) {
+        this.onView?.(this.readTurn(this.selected, page.data[0]));
+      }
+      for (const turn of page.data) {
+        if (turn.id === queue.after) return queue.turn ? null : candidate;
+        if (queue.turn) {
+          if (turn.id === queue.turn) return turn;
+        } else if (promptDigest(turnPrompt(turn)) === queue.digest) candidate = turn;
+      }
+      if (!page.nextCursor) return queue.turn || queue.after ? null : candidate;
+      if (visited.has(page.nextCursor)) throw new Error("Codex 历史分页游标重复。");
+      cursor = page.nextCursor;
+      visited.add(cursor);
     }
-    const boundary = data.findIndex(t => t.id === queue.after);
-    const newer = boundary >= 0 ? data.slice(0, boundary) : data;
-    const turn = queue.turn ? data.find(t => t.id === queue.turn) :
-      (queue.after && boundary < 0 ? undefined : newer.reverse().find(t => promptDigest(turnPrompt(t)) === queue.digest));
-    if (!turn) return;
+  }
+
+  async follow(task: Task): Promise<Task | undefined> {
+    if (!task.queue) return;
+    // After a long outage, check persisted history once before expiring a task.
+    const expired = Date.now() - task.queue.since > 3600000;
+    const next = await this.pollTask(task, task.queue).catch(error => {
+      if (!expired) throw error;
+      return undefined;
+    });
+    if (!expired || (next && !next.queue)) return next;
+    const result = next ?? task;
+    const stopped: Task = { ...result, status: "interrupted",
+      text: result.text + "\n跟踪已超时，桌面队列可能仍在执行。请先查看电脑端。" };
+    delete stopped.queue;
+    return stopped;
+  }
+
+  private async pollTask(task: Task, queue: NonNullable<Task["queue"]>): Promise<Task | undefined> {
+    const turn = await this.queuedTurn(task.session, queue);
+    if (turn === null) {
+      // Allow temporary holes during desktop startup/compaction. Never fall
+      // back to a different turn or resubmit a possibly accepted command.
+      if (!queue.missingSince) return { ...task, queue: { ...queue, missingSince: Date.now() } };
+      if (Date.now() - queue.missingSince < 30000) return;
+      const lost: Task = { ...task, status: "interrupted",
+        text: task.text + "\n无法在桌面历史中定位原任务，已结束跟踪。请先在电脑核对执行结果。" };
+      delete lost.queue;
+      return lost;
+    }
+    const recovered = { ...queue };
+    delete recovered.missingSince;
+    if (!turn) return queue.missingSince ? { ...task, queue: recovered } : undefined;
     const text = sanitize(turn.items.map(itemText).filter(Boolean).join("\n\n")).slice(-160000);
     if (unfinished(turn)) {
       const display = text || "桌面 Codex 正在执行，等待回复…";
-      if (task.status === "tracking" && task.text === display) return;
-      return { ...task, status: "tracking", text: display, queue: { ...queue, turn: turn.id } };
+      if (!queue.missingSince && task.status === "tracking" && task.text === display && queue.turn === turn.id) return;
+      return { ...task, status: "tracking", text: display, queue: { ...recovered, turn: turn.id } };
     }
     const done: Task = { ...task, status: turn.status === "failed" ? "failed" : turn.status === "interrupted" ? "stopped" :
-      /[?？]\s*$/.test(text) ? "question" : "done", text: text || "本轮没有返回正文，请查看桌面 Codex。" };
+      resultStatus(text), text: text || "本轮没有返回正文，请查看桌面 Codex。" };
     delete done.queue;
     return done;
   }
 
   async switch(revision: string, key?: string) {
     if (this.busy || this.forms.busy || (await this.view()).revision !== revision) throw new Error("会话状态已变化。");
-    if (key && !this.threads.has(key)) throw new Error("会话列表已过期。");
-    this.selected = key ? this.threads.get(key) : undefined;
+    const project = key?.startsWith("project:") ? await this.checkedProject(key) : undefined;
+    if (key && !project && !this.threads.has(key)) throw new Error("会话列表已过期。");
+    this.selected = key && !project ? this.threads.get(key) : undefined;
+    this.newProject = project;
     this.readVersion++;
     this.lastRead = undefined;
-    return key ? "已切换手机查看的会话。" : "下一条消息将在当前 Courier 项目中新建 Codex 会话。";
+    if (project) return "下一条消息将在「" + project.label + "」新建 Codex 会话。";
+    return key ? "已切换本机会话。" : "下一条消息将在当前 Courier 项目中新建 Codex 会话。";
   }
 
   private showQuestion() {
@@ -269,7 +410,7 @@ export class LocalCodex {
     const view = await this.view(true);
     if (!this.selected || revision !== view.revision || this.selected.id !== view.session) throw new Error("该操作已过期。");
     if (index === -1 && this.active?.stop && this.turnId) {
-      await this.rpc.call("turn/interrupt", { threadId: this.selected.id, turnId: this.turnId });
+      await this.writer!.call("turn/interrupt", { threadId: this.selected.id, turnId: this.turnId });
       return;
     }
     if (view.asyncQuestion || (view.questionHidden && index === -5)) {
@@ -278,7 +419,7 @@ export class LocalCodex {
       if (!turn || !questions) throw new Error("原问题已失效。");
       return this.forms.answer(view, turn, questions, index, reply, async message => {
         if (this.active) {
-          await this.rpc.call("turn/steer", { threadId: view.session, expectedTurnId: turn,
+          await this.writer!.call("turn/steer", { threadId: view.session, expectedTurnId: turn,
             input: [{ type: "text", text: message, text_elements: [] }] });
           return "sent";
         }
@@ -290,11 +431,11 @@ export class LocalCodex {
     const ask = this.asking;
     const q = ask?.questions[0];
     const answer = index === -3 ? reply?.trim() : q?.options?.[index]?.label;
-    if (!ask || !q || !answer || q.isSecret) throw new Error("该提问无法通过手机回答。");
+    if (!ask || !q || !answer || q.isSecret) throw new Error("该提问无法远程回答。");
     ask.answers[q.id] = { answers: [answer] };
     ask.questions.shift();
     if (!ask.questions.length) {
-      this.rpc.write({ id: ask.id, result: { answers: ask.answers } });
+      this.writer!.write({ id: ask.id, result: { answers: ask.answers } });
       this.asking = undefined;
     }
     this.showQuestion();
@@ -307,25 +448,39 @@ export class LocalCodex {
     try {
       const before = await this.view(true);
       if (before.busy || before.question || before.revision !== revision) throw new Error("桌面会话已变化，请重新确认。");
+      options.signal?.throwIfAborted();
       const previous = this.selected;
+      let cwd = process.cwd();
+      if (!previous && this.newProject) {
+        // Refresh the account's allowlist on send, even after a long-lived draft.
+        await this.sessions();
+        cwd = (await this.checkedProject(this.newProject.key)).cwd;
+        options.signal?.throwIfAborted();
+      }
       let thread: Thread;
       const after = this.lastRead?.turn ?? "";
+      const writer = this.writer = this.rpc.openWriter();
       try {
         ({ thread } = previous
-          ? await this.rpc.call<{thread: Thread}>("thread/resume", { threadId: previous.id, excludeTurns: true })
-          : await this.rpc.call<{thread: Thread}>("thread/start", { cwd: process.cwd() }));
+          ? await writer.call<{thread: Thread}>("thread/resume", { threadId: previous.id, excludeTurns: true })
+          : await writer.call<{thread: Thread}>("thread/start", { cwd }));
       } catch (error) {
         if (!(error instanceof ActiveWriterError) || !previous) throw error;
         if ((await this.view(true)).revision !== revision) throw new Error("桌面会话已更新，请核对后再发送。");
+        options.signal?.throwIfAborted();
         await this.rpc.enqueue(previous.id, prompt);
         return { text: "已加入桌面 Codex 队列，等待原会话接收。请勿重复发送。", metadata: { status: "queued", after } };
       }
       if ((previous && previous.id !== thread.id) || thread.status?.type === "active") throw new Error("会话正在运行或已变化。");
+      if (!previous && this.newProject && resolve(thread.cwd) !== resolve(cwd)) throw new Error("Codex 返回的目录与所选项目不一致，未发送任务。");
       this.readVersion++;
       this.selected = thread;
+      this.newProject = undefined;
+      options.signal?.throwIfAborted();
       this.active = { ...before, session: thread.id, title: before.session ? before.title : sanitize(prompt.slice(0, 64)),
         revision: sha(JSON.stringify([thread.id, before.revision, prompt, Date.now()])),
-        prompt: sanitize(prompt), text: "", busy: true, stop: false };
+        prompt: sanitize(prompt), turnId: "", startedAt: Date.now(), finishedAt: 0, text: "", busy: true, stop: false };
+      delete this.active.projectKey;
       onSelected?.(thread.id, this.active.title);
       this.turnId = "";
       this.onView?.(this.activeView());
@@ -336,8 +491,8 @@ export class LocalCodex {
         const timer = setTimeout(() => fail(new Error("已到同步上限，请检查电脑上的会话。")), 3600000);
         const finish = (result: BridgeResponse) => { clearTimeout(timer); done(result); };
         const failed = (error: Error) => { clearTimeout(timer); fail(error); };
-        this.rpc.onExit = () => failed(new Error("Codex 本地连接已断开。"));
-        this.rpc.onEvent = ({ method, params: p, id }) => {
+        writer.onExit = () => failed(new Error("Codex 本地连接已断开。"));
+        writer.onEvent = ({ method, params: p, id }) => {
           if (id !== undefined) {
             if (method === "item/tool/requestUserInput" && p.threadId === thread.id && (!this.turnId || p.turnId === this.turnId) && p.questions?.length &&
                 !p.questions.some(q => q.isSecret) && !this.asking) {
@@ -345,7 +500,7 @@ export class LocalCodex {
               this.showQuestion();
             } else {
               // Never grant execution, filesystem or external tool approval from a generic chat action.
-              this.rpc.write({ id, error: { code: -32601, message: "Not supported by Courier" } });
+              writer.write({ id, error: { code: -32601, message: "Not supported by Courier" } });
             }
             return;
           }
@@ -385,15 +540,23 @@ export class LocalCodex {
           if (!asyncItem && Date.now() - lastUpdate < 250) return;
           lastUpdate = Date.now();
           this.onView?.(this.activeView());
-          if (asyncItem && p.item && cards.has(p.item.id)) return;
+          if (this.asking || (asyncItem && p.item && cards.has(p.item.id))) return;
           void options.onProgress?.({ phase: "working", text: "执行中", display: text });
         };
-        this.rpc.call<{turn: Turn}>("turn/start", { threadId: thread.id, input: [{ type: "text", text: prompt, text_elements: [] }] })
-          .then(({ turn }) => { this.turnId = turn.id; if (this.active) this.active.stop = true; }, failed);
+        writer.call<{turn: Turn}>("turn/start", { threadId: thread.id, input: [{ type: "text", text: prompt, text_elements: [] }] })
+          .then(({ turn }) => {
+            if (this.writer !== writer || !this.active) return;
+            this.turnId = turn.id;
+            this.active.stop = true;
+          }, failed);
       });
     } finally {
-      delete this.rpc.onEvent;
-      delete this.rpc.onExit;
+      if (this.writer) {
+        delete this.writer.onEvent;
+        delete this.writer.onExit;
+        await this.writer.finishWriter();
+        this.writer = undefined;
+      }
       this.active = undefined;
       this.lastRead = undefined;
       this.asking = undefined;

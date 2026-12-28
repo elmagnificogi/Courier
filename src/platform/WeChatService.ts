@@ -142,7 +142,9 @@ export class WeChatService {
       return;
     }
     try {
-      const reply = await this.router.handleImText(`wechat:${fromUser}`, text);
+      const reply = await this.router.handleImText(`wechat:${fromUser}`, text, {
+        onProgress: event => event.phase === "waiting" ? this.sendText(fromUser, event.text) : undefined
+      });
       await this.sendText(fromUser, reply);
     } catch (error) {
       logger.warn({ error, fromUser }, "WeChat command failed");

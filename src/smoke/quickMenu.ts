@@ -387,6 +387,75 @@ async function testWeComMenu(): Promise<void> {
   assert.deepEqual(attempts, ["cursor 123-456 normal"]);
 }
 
+async function testChannelResults() {
+  for (const channel of ["qq:one", "wecom:two", "wecom-aibot:three"]) {
+    const router = new CommandRouter();
+    const delivered: string[] = [];
+    const previews: string[] = [];
+    Object.assign(router["stateStore"], { recordPrompt: () => {},
+      recordDelivered: (_channel: number, reply: string) => delivered.push(reply) });
+    router["bridge"].relayPrompt = async (input, options) => {
+      const step = {phase:"working" as const, text:"检查", display:"› 检查\n\n正在处理", content:"正在处理"};
+      await options?.onProgress?.(step);
+      await options?.onProgress?.(step);
+      if (input === "error") throw new Error("ghp_abcdefghijkl");
+      options?.onResult?.({text: input, metadata:{status: input === "failed" ? "failed" : "delivered"}});
+      return input;
+    };
+    const send = (text:string) => router["relayPrompt"](channel, text, "codex", {
+      onProgress: event => { previews.push(event.display!); }
+    });
+    assert.equal(await send("结果 ghp_abcdefghijkl"),"结果 [REDACTED_TOKEN]");
+    assert.deepEqual(previews, ["› 检查\n\n正在处理"]);
+    assert.equal(await send("选哪个？"),"选哪个？");
+    assert.equal(await send("failed"),"failed");
+    await assert.rejects(send("error"), /\[REDACTED_TOKEN\]/);
+    assert.deepEqual(delivered, ["结果 [REDACTED_TOKEN]","选哪个？"]);
+    assert.equal(router["progressByChannel"].size,0);
+    assert.equal(router["activeRequestByChannel"].size,0);
+  }
+}
+
+async function testRelayQueues() {
+  for (const platform of ["QQ", "WeCom", "Aibot"]) {
+    const qq = new QQService(), wecom = new WeComService(), bot = new WeComAibotService();
+    const order: string[] = [];
+    let releaseA!: () => void, releaseB!: () => void;
+    const active = new Promise<void>(resolve => { releaseA = resolve; });
+    const delayed = new Promise<void>(resolve => { releaseB = resolve; });
+    const notice = async (id: string) => {
+      if (id === "B") await delayed;
+      if (id === "C") throw new Error("simulated notice failure");
+    };
+    Object.assign(qq, { sendPrivate: async (_user: string, _text: string, id: string) => notice(id) });
+    Object.assign(bot, { pushStream: notice });
+    const offer = (id: string, user = "u") => {
+      const job = async () => {
+        order.push(id);
+        if (id === "A") await active;
+        if (id === "B") throw new Error("simulated task failure");
+      };
+      if (platform === "QQ") return qq["enqueuePrivateJob"](user, id, job);
+      if (platform === "WeCom") return wecom["enqueueUserJob"](user, job, () => notice(id));
+      return bot["enqueueUserJob"](user, id, job);
+    };
+    const first = offer("A"), second = assert.rejects(offer("B"), /simulated task failure/), third = offer("C");
+    await setImmediate();
+    assert.deepEqual(order, ["A"], platform);
+    await offer("independent", "other");
+    releaseA();
+    await first;
+    await setImmediate();
+    assert.deepEqual(order, ["A", "independent"], platform);
+    releaseB();
+    await Promise.all([second, third]);
+    await offer("D");
+    assert.deepEqual(order, ["A", "independent", "B", "C", "D"], platform);
+    for (const map of [qq["privateRelayQueue"], qq["privateQueueDepth"], wecom["userQueue"],
+      wecom["userQueueDepth"], bot["userQueue"], bot["userQueueDepth"]]) assert.equal(map.size, 0, platform);
+  }
+}
+
 export async function testQuickMenus(): Promise<void> {
   const original = { qq: { ...config.qq }, wecom: { ...config.wecom }, wecomAibot: { ...config.wecomAibot },
     bridgeBackendMode: config.bridgeBackendMode };
@@ -398,6 +467,8 @@ export async function testQuickMenus(): Promise<void> {
     await testReopenInFlight();
     await testAibotMenu();
     await testWeComMenu();
+    await testRelayQueues();
+    await testChannelResults();
   } finally {
     globalThis.fetch = fetch;
     Object.assign(config, original);

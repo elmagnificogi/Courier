@@ -1,5 +1,6 @@
 import { config } from "../config";
 import { logger } from "../logger";
+import { enqueueUserTask } from "./userTaskQueue";
 import { TextProgress } from "./liveReply";
 import { CommandRouter } from "./CommandRouter";
 import { noIdeMessage, menuText } from "./quickMenu";
@@ -153,33 +154,7 @@ export class WeComService {
   }
 
   private async enqueueUserJob(userId: string, job: () => Promise<void>, onQueued?: (ahead: number) => Promise<void>): Promise<void> {
-    const depth = (this.userQueueDepth.get(userId) ?? 0) + 1;
-    this.userQueueDepth.set(userId, depth);
-    if (depth > 1 && onQueued) {
-      await onQueued(depth - 1);
-    }
-    const previous = this.userQueue.get(userId) ?? Promise.resolve();
-    const run = previous.catch(() => undefined).then(async () => {
-      try {
-        await job();
-      } finally {
-        const left = Math.max(0, (this.userQueueDepth.get(userId) ?? 1) - 1);
-        if (left === 0) {
-          this.userQueueDepth.delete(userId);
-        } else {
-          this.userQueueDepth.set(userId, left);
-        }
-      }
-    });
-    this.userQueue.set(
-      userId,
-      run.finally(() => {
-        if (this.userQueue.get(userId) === run) {
-          this.userQueue.delete(userId);
-        }
-      })
-    );
-    await run;
+    return enqueueUserTask(this.userQueue, this.userQueueDepth, userId, job, onQueued);
   }
 
   private async processMessage(fromUser: string, rawText: string): Promise<void> {

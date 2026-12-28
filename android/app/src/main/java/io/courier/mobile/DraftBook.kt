@@ -1,0 +1,100 @@
+package io.courier.mobile
+
+import android.content.Context
+import android.os.Handler
+import android.os.Looper
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import android.util.Base64
+import androidx.compose.runtime.mutableStateMapOf
+import org.json.JSONObject
+import java.security.KeyStore
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
+
+fun draftKey(pin: String, target: String, session: String) =
+    pin + "." + pinOf((target + "\u0000" + session).toByteArray())
+
+data class Draft(val text: String = "", val revision: String = "", val ticket: String = "", val retry: Boolean = false) {
+    fun encoded() = obj("text" to text, "revision" to revision, "ticket" to ticket, "retry" to retry).toString()
+    companion object {
+        fun decode(raw: String) = JSONObject(raw).run {
+            Draft(getString("text"), getString("revision"), optString("ticket"), optBoolean("retry"))
+        }
+    }
+}
+
+// Only user drafts and outstanding request IDs are stored, never received conversation bodies.
+class DraftBook(private val app: CourierApp) {
+    private val prefs = app.getSharedPreferences("drafts", Context.MODE_PRIVATE)
+    private val handler = Handler(Looper.getMainLooper())
+    private val dirty = mutableSetOf<String>()
+    private val flush = Runnable { save() }
+    private val values = mutableStateMapOf<String, Draft>()
+    private val key: SecretKey by lazy {
+        val alias = "courier-draft-v1"
+        val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+        (store.getKey(alias, null) as? SecretKey) ?: KeyGenerator.getInstance("AES", "AndroidKeyStore").run {
+            init(KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM).setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE).build())
+            generateKey()
+        }
+    }
+
+    init {
+        prefs.all.forEach { (id, encoded) ->
+            runCatching {
+                val raw = Base64.decode(encoded as String, Base64.NO_WRAP)
+                val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+                cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, raw.copyOf(12)))
+                cipher.updateAAD(id.toByteArray())
+                values[id] = Draft.decode(cipher.doFinal(raw, 12, raw.size - 12).decodeToString())
+            }.onFailure { app.note("有一份草稿无法解密，请在原会话核对。") }
+        }
+    }
+
+    operator fun get(id: String) = values[id] ?: Draft()
+    fun put(id: String, draft: Draft, immediate: Boolean = false): Boolean {
+        if (draft.text.isEmpty()) values.remove(id) else values[id] = draft
+        dirty.add(id)
+        handler.removeCallbacks(flush)
+        if (immediate) return save()
+        handler.postDelayed(flush, 300)
+        return true
+    }
+
+    fun save(): Boolean {
+        if (dirty.isEmpty()) return true
+        return runCatching {
+            val edit = prefs.edit()
+            for (id in dirty) {
+                val draft = values[id]
+                if (draft == null) edit.remove(id) else {
+                    val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+                    cipher.init(Cipher.ENCRYPT_MODE, key)
+                    cipher.updateAAD(id.toByteArray())
+                    edit.putString(id, Base64.encodeToString(cipher.iv + cipher.doFinal(draft.encoded().toByteArray()), Base64.NO_WRAP))
+                }
+            }
+            check(edit.commit())
+            dirty.clear()
+            true
+        }.getOrElse { app.note("本地草稿保存失败，请检查存储空间。"); false }
+    }
+
+    fun forget(pin: String) {
+        (prefs.all.keys + values.keys).filter { it.startsWith(pin + ".") }.forEach { put(it, Draft()) }
+        save()
+    }
+
+    fun outstanding(pin: String) = values.filterKeys { it.startsWith(pin + ".") }.values
+        .map { it.ticket }.filter(String::isNotEmpty)
+
+    fun receipt(pin: String, ticket: String, accepted: Boolean) {
+        if (ticket.isEmpty()) return
+        val entry = values.entries.firstOrNull { it.key.startsWith(pin + ".") && it.value.ticket == ticket } ?: return
+        put(entry.key, if (accepted) Draft() else entry.value.copy(retry = true), immediate = true)
+    }
+}

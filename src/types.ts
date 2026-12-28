@@ -23,6 +23,7 @@ export interface AgentProgressEvent {
 }
 
 export interface SendPromptOptions {
+  onResult?: (response: BridgeResponse) => void;
   beforeSubmit?: (client: import("./cdp/BaseCdpClient").ClientDomains) => Promise<void>;
   preferAttachmentComposer?: boolean;
   attachmentKind?: "photo" | "document";

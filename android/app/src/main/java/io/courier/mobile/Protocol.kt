@@ -9,16 +9,52 @@ private fun String.isFingerprint() = matches(Regex("[0-9a-f]{64}"))
 fun pinOf(bytes: ByteArray) = MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
 fun <T> JSONArray.mapRows(read: (JSONObject) -> T) = List(length()) { read(getJSONObject(it)) }
 
-data class Endpoint(val host: String, val port: Int, val pin: String, val name: String) {
-    fun saved() = obj("host" to host, "port" to port, "pin" to pin, "name" to name)
+private fun validHost(host: String): Boolean {
+    val parts = host.split(".")
+    return parts.size == 4 && parts.all { it.toIntOrNull() in 0..255 && it.toInt().toString() == it } &&
+        parts[0].toInt() in 1..223 && parts[0] != "127"
+}
+
+data class RelayRoute(val host: String, val port: Int, val route: String, val phoneKey: String) {
+    fun saved() = obj("host" to host, "port" to port, "route" to route, "phoneKey" to phoneKey)
+    override fun toString() = "RelayRoute(redacted)"
+    companion object {
+        fun parse(o: JSONObject) = RelayRoute(
+            o.getString("host").also { require(validHost(it)) },
+            o.getInt("port").also { require(it in 1..65535) },
+            o.getString("route").also { require(it.matches(Regex("[0-9a-f]{32}"))) },
+            o.getString("phoneKey").also { require(it.isFingerprint()) })
+    }
+}
+
+enum class RouteMode(val label: String) { AUTO("自动"), DIRECT("仅直连"), RELAY("仅中转") }
+
+data class Endpoint(val host: String, val port: Int, val pin: String, val name: String, val relay: RelayRoute? = null) {
+    fun paths(mode: RouteMode) = buildList {
+        if (mode != RouteMode.RELAY && host.isNotEmpty()) add(false)
+        if (mode != RouteMode.DIRECT && relay != null) add(true)
+    }
+    fun saved() = obj("host" to host, "port" to port, "pin" to pin, "name" to name).apply {
+        if (relay != null) put("relay",relay.saved())
+    }
+
+    // Only use hints carried inside an already pinned and authenticated connection.
+    fun withRoutes(routes: JSONObject): Endpoint {
+        val direct = routes.optString("host")
+        val path = routes.optJSONObject("relay")?.let { RelayRoute.parse(it) }
+        if (direct.isBlank() && path == null && host.isBlank()) return this
+        if (direct.isBlank()) return copy(relay = path)
+        val port = routes.getInt("port")
+        require(validHost(direct) && port in 1024..65535)
+        return copy(host = direct, port = port, relay = path)
+    }
     companion object {
         fun parse(o: JSONObject): Endpoint {
             val host = o.getString("host")
-            val parts = host.split(".")
-            require(parts.size == 4 && parts.all { it.toIntOrNull() in 0..255 && it.toInt().toString() == it })
-            require(parts[0].toInt() in 1..223 && parts[0] != "127")
+            val relay = o.optJSONObject("relay")?.let { RelayRoute.parse(it) }
+            require(validHost(host) || (host.isEmpty() && relay != null))
             return Endpoint(host, o.getInt("port").also { require(it in 1024..65535) },
-                o.getString("pin").also { require(it.isFingerprint()) }, o.getString("name").take(50))
+                o.getString("pin").also { require(it.isFingerprint()) }, o.getString("name").take(50), relay)
         }
         fun pairing(raw: String): Pair<Endpoint, String> {
             require(raw.length < 2048)
@@ -30,14 +66,19 @@ data class Endpoint(val host: String, val port: Int, val pin: String, val name: 
 }
 
 data class Window(val target: String, val ide: String, val title: String)
-data class Session(val key: String, val title: String, val project: String, val selected: Boolean)
+data class Session(val key: String, val title: String, val project: String, val selected: Boolean,
+    val projectKey: String = "", val projectLabel: String = "")
 data class Turn(val target: String, val title: String, val session: String, val revision: String, val prompt: String,
     val text: String, val busy: Boolean, val stop: Boolean, val question: String, val choices: List<String>, val submit: Boolean,
     val asyncQuestion: Boolean = false, val questionHint: String = "", val questionHidden: Boolean = false,
     val freeform: Boolean = false, val selected: List<Int> = emptyList(),
-    val readOnly: Boolean = false, val minimized: Boolean = false) {
+    val readOnly: Boolean = false, val minimized: Boolean = false,
+    val turnId: String = "", val startedAt: Long = 0, val finishedAt: Long = 0,
+    val projectKey: String = "") {
+    val draftScope get() = session.ifEmpty { projectKey }
     val cursorWindow get() = target.startsWith("cursor:uia-")
-    val canAnswer get() = !readOnly && question.isNotBlank() && (cursorWindow || target == "codex:local")
+    val canAnswer get() = !readOnly && question.isNotBlank() && (cursorWindow || target == "codex:local" || choices.isNotEmpty())
+    val canWriteAnswer get() = canAnswer && (target == "codex:local" || freeform)
     companion object {
         fun read(o: JSONObject): Turn {
             val choices = o.getJSONArray("choices")
@@ -46,12 +87,13 @@ data class Turn(val target: String, val title: String, val session: String, val 
                 o.getString("question"), List(choices.length()) { choices.getString(it) }, o.getBoolean("submit"),
                 o.optBoolean("asyncQuestion"), o.optString("questionHint"), o.optBoolean("questionHidden"),
                 o.optBoolean("freeform"), o.optJSONArray("selected")?.let { a -> List(a.length()) { a.getInt(it) } }.orEmpty(),
-                o.optBoolean("readOnly"), o.optBoolean("minimized"))
+                o.optBoolean("readOnly"), o.optBoolean("minimized"), o.optString("turnId"),
+                o.optLong("startedAt"), o.optLong("finishedAt"), o.optString("projectKey"))
         }
     }
 }
 data class Task(val id: String, val target: String, val session: String, val title: String, val prompt: String,
-    val text: String, val status: String, val at: Long) {
+    val text: String, val status: String, val at: Long, val startedAt: Long = at, val seq: Long = 0) {
     val desktopPending get() = status == "queued" || status == "tracking"
     val inFlight get() = desktopPending || status == "running"
     fun showsCurrentTurn(turn: Turn?): Boolean {
@@ -67,29 +109,40 @@ data class Task(val id: String, val target: String, val session: String, val tit
     }
     companion object {
         fun read(o: JSONObject) = Task(o.getString("id"), o.getString("target"), o.getString("session"),
-            o.getString("title"), o.getString("prompt"), o.getString("text"), o.getString("status"), o.getLong("at"))
+            o.getString("title"), o.getString("prompt"), o.getString("text"), o.getString("status"), o.getLong("at"), o.optLong("startedAt", o.getLong("at")))
     }
 }
 data class Pc(val endpoint: Endpoint, val status: String = "正在连接", val online: Boolean = false, val code: String = "",
     val controlId: String = "", val controlOk: Boolean = false,
     val windows: List<Window> = emptyList(), val turns: Map<String,Turn> = emptyMap(), val tasks: List<Task> = emptyList(),
     val sessions: Map<String,List<Session>> = emptyMap(),
-    val synced: Set<String> = emptySet(), val firstSnapshot: Boolean = false) {
+    val synced: Set<String> = emptySet(), val firstSnapshot: Boolean = false,
+    val features: Set<String> = emptySet(), val sequence: Long = 0, val replaying: Boolean = false,
+    val via: String = "", val rtt: Long = 0, val mode: RouteMode = RouteMode.AUTO,
+    val offlineSince: Long = System.currentTimeMillis(), val busySince: Map<String,Long> = emptyMap()) {
+    val connectionLabel get() = if (!online || via.isEmpty()) status
+        else via + "在线" + if (rtt > 0) " · " + rtt + " ms" else ""
     // Cached views are for reading only. A new connection must confirm each target.
     fun live(target: String) = online && target in synced && target in turns && windows.any { it.target == target }
 
     fun disconnected(reason: String, discard: Boolean = false): Pc =
-        if (discard) Pc(endpoint, status = reason)
-        else copy(online = false, status = reason, code = "", synced = emptySet(), firstSnapshot = false,
+        if (discard) Pc(endpoint, status = reason, mode = mode)
+        else copy(online = false, status = reason, via = "", rtt = 0, code = "", synced = emptySet(), firstSnapshot = false,
+            offlineSince = if (online) System.currentTimeMillis() else offlineSince,
             sessions = emptyMap(), controlId = "", controlOk = false)
 
     fun update(m: JSONObject): Pc = when (m.getString("type")) {
         "ready" -> {
             require(m.getInt("v") == 1 && m.getString("pin") == endpoint.pin)
-            copy(endpoint = endpoint.copy(name = m.getString("name")), status = "在线", online = true,
+            val features = m.optJSONArray("features")?.let { a -> List(a.length()) { a.getString(it) }.toSet() }.orEmpty()
+            val updated = m.optJSONObject("routes")?.let { endpoint.withRoutes(it) } ?: endpoint
+            copy(endpoint = updated.copy(name = m.getString("name")), status = "在线", online = true,
+                features = features, replaying = "delta" in features,
                 code = "", synced = emptySet(), firstSnapshot = true, sessions = emptyMap(),
                 controlId = "", controlOk = false)
         }
+        "routes" -> copy(endpoint = endpoint.withRoutes(m.getJSONObject("routes")))
+        "synced" -> copy(sequence = m.getLong("seq"), replaying = false)
         "pending" -> copy(code = m.getString("code"), status = "待电脑确认")
         "controlResult" -> copy(controlId = m.getString("id"), controlOk = m.getBoolean("ok"))
         "windows" -> {
@@ -99,23 +152,32 @@ data class Pc(val endpoint: Endpoint, val status: String = "正在连接", val o
             else {
                 val ids = list.map { it.target }.toSet()
                 copy(windows = list, turns = turns.filterKeys { it in ids }, synced = synced.intersect(ids),
-                    sessions = sessions.filterKeys { it in ids }, firstSnapshot = false)
+                    sessions = sessions.filterKeys { it in ids }, busySince = busySince.filterKeys { it in ids }, firstSnapshot = false)
             }
         }
         "view" -> Turn.read(m.getJSONObject("view")).let { turn ->
-            copy(turns = turns + (turn.target to turn), synced = synced + turn.target)
+            val previous = turns[turn.target]
+            val start = if (turn.busy && previous?.session == turn.session && previous.turnId == turn.turnId)
+                busySince[turn.target] else null
+            copy(turns = turns + (turn.target to turn), synced = synced + turn.target,
+                busySince = if (turn.busy) busySince + (turn.target to (start ?: System.currentTimeMillis())) else busySince - turn.target)
         }
         "unavailable" -> m.getString("target").let { target ->
             copy(synced = synced - target, sessions = sessions - target)
         }
         "sessions" -> copy(sessions = sessions + (m.getString("target") to m.getJSONArray("rows").mapRows {
-            Session(it.getString("key"), it.getString("title"), it.getString("project"), it.getBoolean("selected"))
+            Session(it.getString("key"), it.getString("title"), it.getString("project"), it.getBoolean("selected"),
+                it.optString("projectKey"), it.optString("projectLabel"))
         }))
         "task" -> {
-            val task = Task.read(m.getJSONObject("task"))
+            val seq = m.optLong("seq")
+            val task = Task.read(m.getJSONObject("task")).copy(seq = seq)
             val cached = tasks.find { it.id == task.id }
-            if (cached == task || (m.optBoolean("replay") && cached != null && cached.at > task.at)) this
-            else copy(tasks = (listOf(task) + tasks.filterNot { it.id == task.id }).sortedByDescending { it.at }.take(200))
+            val checkpoint = if (replaying) sequence else maxOf(sequence, seq)
+            if (cached == task || cached != null && (seq > 0 && cached.seq > seq ||
+                    m.optBoolean("replay") && cached.at >= task.at && cached.seq >= seq)) this
+            else copy(sequence = checkpoint, tasks = (listOf(task) + tasks.filterNot { it.id == task.id })
+                .sortedByDescending { it.at }.take(200))
         }
         else -> this
     }

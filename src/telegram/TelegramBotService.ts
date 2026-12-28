@@ -5,6 +5,9 @@ import { access } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { config, IdeTarget, ideDisplayName, ideSupportsDebugMode } from "../config";
 import { autoIde } from "../cdp/AutoIde";
+import { CommandRouter } from "../platform/CommandRouter";
+import { cdpOnly, imSource } from "../platform/localIm";
+import { TextProgress } from "../platform/liveReply";
 import { canRunWithoutIde, noIdeMessage } from "../platform/quickMenu";
 import { logger } from "../logger";
 import { BridgeService } from "../bridge/BridgeService";
@@ -17,6 +20,7 @@ import { SessionMenu, sessionCommand } from "../platform/sessionMenu";
 export class TelegramBotService {
   private readonly bot = new Bot(config.telegramBotToken || "0:disabled");
   private readonly bridge = new BridgeService();
+  private readonly router = new CommandRouter(this.bridge);
   private readonly sessions = new SessionMenu(this.bridge);
   private nextRequestId = 1;
   private readonly latestDeliveredByChat = new Map<number, { requestId: number; text: string; at: number }>();
@@ -113,6 +117,54 @@ export class TelegramBotService {
     return !!userId && config.allowedTelegramUserIds.includes(userId);
   }
 
+  // grammY polls sequentially. Let the polling loop receive /pick, /stop and
+  // /cancel while a native turn waits for input. Keep legacy CDP media and
+  // Telegram-specific formatting on the existing path.
+  private async handleLocal(chatId: number, userId: number | undefined, text: string, media = false) {
+    if (!imSource || !userId) return false;
+    const channel = "telegram:" + chatId + ":" + userId;
+    const ide = await this.router.refreshIde(channel);
+    const local = this.router.isLocal(channel);
+    const routing = /^\/(?:targets?|chats|pick|answer|submit|question|stop|restore)(?:\s|$)/.test(text) ||
+      /^(?:切换已有窗口|切换窗口|窗口\s*\d+.*|自动选择)$/.test(text);
+    if (!local && !routing) {
+      if (ide) this.ideByChat.set(chatId, ide);
+      return false;
+    }
+    if (media || /^\/(?:photomode|attach|ask|plan|agent|code)(?:\s|$)/.test(text)) {
+      await this.sendText(chatId, cdpOnly);
+      return true;
+    }
+    if (this.pendingAttachmentByChat.has(chatId) || this.activeRequestByChat.has(chatId)) {
+      if (routing) await this.sendText(chatId, "请先处理当前请求或待发送的附件，再切换窗口。");
+      return routing;
+    }
+    if (!text) return true;
+    const input = await this.router.prepareImInput(channel, text === "/help all" ? "/help" : text);
+    if (typeof input !== "string") {
+      const inline_keyboard = input.buttons.map(button => [{
+        text: button.label, callback_data: "cmd:" + button.input
+      }]);
+      await this.sendText(chatId, input.title + "\n" + input.description, { reply_markup: { inline_keyboard } });
+      return true;
+    }
+    const run = async () => {
+      const updates = new TextProgress(message => this.sendText(chatId, message));
+      const reply = await this.router.handle(channel, input, { onProgress: event => updates.update(event) });
+      if (input.startsWith("/target ")) {
+        this.sessions.clear(channel);
+        const target = await this.router.refreshIde(channel);
+        if (target) this.ideByChat.set(chatId, target);
+        else this.ideByChat.delete(chatId);
+      }
+      await this.sendText(chatId, reply);
+    };
+    if (!input.startsWith("/") || /^\/(?:resume|choose)(?:\s|$)/.test(input)) {
+      void run().catch(error => logger.warn({ error }, "Telegram local relay failed"));
+    } else await run();
+    return true;
+  }
+
   private async handleMessage(msg: Message): Promise<void> {
     logger.info(
       {
@@ -131,6 +183,7 @@ export class TelegramBotService {
     }
 
     const text = msg.text?.trim();
+    if (await this.handleLocal(msg.chat.id, msg.from?.id, text ?? "", !!(msg.photo?.length || msg.document))) return;
     if (!this.ideByChat.has(msg.chat.id)) await autoIde.refresh();
     if (!this.currentIde(msg.chat.id) && !canRunWithoutIde(text ?? "")) {
       await this.sendText(msg.chat.id, noIdeMessage);
@@ -321,6 +374,8 @@ export class TelegramBotService {
       return;
     }
 
+    if (config.allowedTelegramUserIds.length && !config.allowedTelegramUserIds.includes(String(query.from.id))) return;
+    if (await this.handleLocal(chatId, query.from.id, command)) return;
     if (!this.ideByChat.has(chatId)) await autoIde.refresh();
     if (!this.currentIde(chatId) && !canRunWithoutIde(command)) {
       await this.sendText(chatId, noIdeMessage);

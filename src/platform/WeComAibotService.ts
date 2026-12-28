@@ -5,7 +5,9 @@ import { writeFile } from "node:fs/promises";
 import { extname, join } from "node:path";
 import { config } from "../config";
 import { logger } from "../logger";
+import { enqueueUserTask } from "./userTaskQueue";
 import { AgentProgressEvent } from "../types";
+import { cdpOnly } from "./localIm";
 import { CommandRouter } from "./CommandRouter";
 import { noIdeMessage, menuText, QuickMenu } from "./quickMenu";
 import { WeComMenuCards } from "./wecomMenuCards";
@@ -323,26 +325,11 @@ export class WeComAibotService {
   }
 
   private async enqueueUserJob(userId: string, reqId: string, job: () => Promise<void>, eventChatId?: string): Promise<void> {
-    const depth = (this.userQueueDepth.get(userId) ?? 0) + 1;
-    this.userQueueDepth.set(userId, depth);
-    const notifyQueued = async () => {
-      if (depth <= 1) return;
-      const notice = `已收到，前面还有 ${depth - 1} 个任务在跑，会按顺序单独回复，不会混在一起。`;
+    return enqueueUserTask(this.userQueue, this.userQueueDepth, userId, job, async ahead => {
+      const notice = `已收到，前面还有 ${ahead} 个任务在跑，会按顺序单独回复，不会混在一起。`;
       if (eventChatId) await this.sendCardResult(eventChatId, notice);
       else await this.pushStream(reqId, `stream-${reqId}`, notice, false);
-    };
-    // Reserve the queue slot before awaiting the notice, even if a later card gets a faster ACK.
-    const previous = this.userQueue.get(userId) ?? Promise.resolve();
-    const run = Promise.all([previous.catch(() => undefined), notifyQueued()]).then(job);
-    this.userQueue.set(userId, run);
-    try {
-      await run;
-    } finally {
-      if (this.userQueue.get(userId) === run) this.userQueue.delete(userId);
-      const left = (this.userQueueDepth.get(userId) ?? 1) - 1;
-      if (left > 0) this.userQueueDepth.set(userId, left);
-      else this.userQueueDepth.delete(userId);
-    }
+    });
   }
 
   private async handleMedia(
@@ -354,6 +341,7 @@ export class WeComAibotService {
     const streamId = `stream-${reqId}`;
     try {
       if (!await this.router.refreshIde(channelId)) return this.replyText(reqId, noIdeMessage);
+      if (this.router.isLocal(channelId)) return this.replyText(reqId, cdpOnly);
       let lastReply = "";
       let latest: AgentProgressEvent | undefined;
       const preview = this.livePreview(channelId, reqId, streamId);

@@ -122,7 +122,7 @@ class CursorWindow {
         return root.GetUpdatedCache(cache);
     }
     class Frame {
-        public string stamp="",tab="",prompt="",question="",hint="",text="";
+        public string stamp="",tab="",tabId="",prompt="",question="",hint="",text="";
         [ScriptIgnore] public string context="";
         public bool busy,stop,submit,freeform,minimized,available;
         public string[] choices=new string[0];
@@ -177,6 +177,9 @@ class CursorWindow {
         var active=Only(tabs.Where(Selected));
         var label=active!=null?Walk(active).FirstOrDefault(x=>Has(x,"composer-tab-label")):Only(all.Where(x=>Has(x,"composer-tab-label")));
         f.tab=Name(label);
+        // Tab names can change when Cursor generates a title for a new chat.
+        var identity=active??label??(tabs.Length==0?bar:null);
+        if(identity!=null)f.tabId=Hash(host.target,Id(identity));
         f.create=Only(all.Where(x=>x.Cached.ControlType==ControlType.Button&&Has(x,"action-label")&&NewChat.IsMatch(Name(x))));
         f.available=bar!=null&&!all.Any(x=>Has(x,"monaco-dialog")||Has(x,"monaco-dialog-box"));
         if(!f.available) {
@@ -213,7 +216,7 @@ class CursorWindow {
         f.context=Hash(host.target,Id(bar),Id(label),f.tab,f.busy,Id(Only(forms)),f.question,f.choices,
             f.selected,f.submit,Id(f.editor),Id(f.halt),tabs.Select(x=>Id(x)).ToArray(),
             otherValue==null?"":otherValue.Current.Value);
-        f.stamp=Hash(f.context,f.prompt);
+        f.stamp=Hash(f.context,f.tabId,f.prompt);
         return f;
     }
     static string Value(E field) {

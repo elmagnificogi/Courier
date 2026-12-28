@@ -135,6 +135,21 @@ fun SettingsScreen(app: CourierApp, back: () -> Unit) {
                     }
                 }
             }
+            if (app.pcs.isNotEmpty()) SettingsGroup("每台电脑的连接线路") {
+                app.pcs.values.sortedBy { it.endpoint.name }.forEach { pc ->
+                    Column(Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 12.dp)) {
+                        Text(pc.endpoint.name, fontWeight = FontWeight.Medium)
+                        Label(pc.connectionLabel, if (pc.online) pine else muted)
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            RouteMode.entries.forEach { mode ->
+                                FilterChip(pc.mode == mode, { app.setMode(pc.endpoint.pin,mode) },
+                                    label = { Text(mode.label) }, enabled = pc.endpoint.paths(mode).isNotEmpty())
+                            }
+                        }
+                        if (pc.endpoint.relay == null) Label("未配置中转，直连或扫码同步")
+                    }
+                }
+            }
             SettingsGroup("任务提醒") {
                 Option("提问提醒", "电脑需要你回答问题时通知", settings.questionAlerts) {
                     app.updateSettings(settings.copy(questionAlerts = it))

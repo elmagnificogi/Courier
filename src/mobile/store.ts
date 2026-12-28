@@ -4,6 +4,7 @@ import { hostname, networkInterfaces } from "node:os";
 import { mkdirSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { generate } from "selfsigned";
+import type { TaskStatus } from "../tasks/TaskFlow";
 
 export const mobileDir = resolve("artifacts", "mobile");
 export const name = (process.env.COURIER_MOBILE_NAME || hostname()).slice(0, 50);
@@ -26,15 +27,16 @@ export interface Task {
   title: string;
   prompt: string;
   text: string;
-  status: "running" | "queued" | "tracking" | "done" | "interrupted" | "failed" | "question" | "stopped";
-  queue?: { since: number; after: string; digest: string; turn?: string };
+  status: TaskStatus;
+  startedAt?: number;
+  queue?: { since: number; after: string; digest: string; turn?: string; missingSince?: number };
   at: number;
 }
 
 export class MobileStore {
   readonly db: DatabaseSync;
 
-  constructor(dir = mobileDir) {
+  constructor(readonly dir = mobileDir) {
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     this.db = new DatabaseSync(join(dir, "mobile.sqlite"));
     this.db.exec("PRAGMA busy_timeout=3000; PRAGMA journal_mode=WAL;" +
@@ -42,7 +44,9 @@ export class MobileStore {
       "CREATE TABLE IF NOT EXISTS devices(pin TEXT PRIMARY KEY, label TEXT, created INTEGER);" +
       "CREATE TABLE IF NOT EXISTS question_receipts(id TEXT PRIMARY KEY, state TEXT, created INTEGER);" +
       "CREATE TABLE IF NOT EXISTS tickets(hash TEXT PRIMARY KEY, expires INTEGER, pin TEXT, label TEXT, code TEXT);" +
-      "CREATE TABLE IF NOT EXISTS tasks(seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE, data TEXT);");
+      "CREATE TABLE IF NOT EXISTS tasks(seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE, data TEXT);" +
+      "CREATE TABLE IF NOT EXISTS task_receipts(id TEXT PRIMARY KEY);" +
+      "INSERT OR IGNORE INTO task_receipts SELECT id FROM tasks;");
   }
 
   async identity() {
@@ -105,8 +109,31 @@ export class MobileStore {
   }
 
   save(task: Task) {
-    this.db.prepare("INSERT OR REPLACE INTO tasks(id,data) VALUES(?,?)").run(task.id, JSON.stringify(task));
-    this.db.exec("DELETE FROM tasks WHERE seq <= (SELECT seq FROM tasks ORDER BY seq DESC LIMIT 1 OFFSET 200) AND json_extract(data,'$.status') NOT IN ('running','queued','tracking')");
+    // Keep a small id-only tombstone when message bodies age out. An old
+    // client retry must not cause a second execution after history pruning.
+    const payload = JSON.stringify(task);
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      this.db.prepare("INSERT OR IGNORE INTO task_receipts VALUES(?)").run(task.id);
+      const row = this.db.prepare("INSERT OR REPLACE INTO tasks(id,data) VALUES(?,?)").run(task.id, payload);
+      this.db.exec(`DELETE FROM tasks WHERE seq <= (SELECT seq FROM tasks ORDER BY seq DESC LIMIT 1 OFFSET 200)
+        AND json_extract(data,'$.status') NOT IN ('running','queued','tracking')`);
+      this.db.exec("COMMIT");
+      return Number(row.lastInsertRowid);
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  accepted(id: string) {
+    return !!this.db.prepare("SELECT 1 FROM task_receipts WHERE id=?").get(id);
+  }
+
+  changes(after: number) {
+    const high = Number(this.db.prepare("SELECT max(seq) AS seq FROM tasks").get()?.seq ?? 0);
+    const rows = this.db.prepare("SELECT seq,data FROM tasks WHERE seq>? ORDER BY seq").all(after <= high ? after : 0);
+    return { high, rows: rows.map(row => ({ seq: Number(row.seq), task: JSON.parse(String(row.data)) as Task })) };
   }
 
   task(id: string): Task | undefined {

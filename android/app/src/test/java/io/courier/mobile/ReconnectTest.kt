@@ -63,4 +63,45 @@ class ReconnectTest {
         assertSame(waiting, waiting.update(task(1, true)))
         assertEquals("result 3", waiting.update(task(3, true)).tasks.single().text)
     }
+
+    @Test fun deltaOnlyAdvancesOnceReplayIsCompleteAndRejectsStaleSnapshots() {
+        val sync = ready.put("features", JSONArray(listOf("delta", "receipts")))
+        val before = connected().copy(sequence = 11).update(sync)
+        assertTrue(before.replaying)
+        val latest = before.update(task(3, false).put("seq", 15))
+        val replay = latest.update(task(4, true).put("seq", 13))
+        assertEquals("result 3", replay.tasks.single().text)
+        assertEquals(11L, replay.sequence)
+        val next = replay.update(obj("type" to "synced", "seq" to 14))
+        assertFalse(next.replaying)
+        assertEquals(14L, next.sequence)
+        assertEquals(16L, next.update(task(5, false).put("seq", 16)).sequence)
+    }
+
+    @Test fun workbenchAndNotificationsAreBoundToComputerWindowAndSession() {
+        val current = connected()
+        val first = Destination(pc.endpoint.pin, "a", "s")
+        assertTrue(first.matches(current))
+        assertFalse(first.copy(session = "elsewhere").matches(current))
+        assertFalse(first.copy(pin = "b".repeat(64)).matches(current))
+        assertNotEquals(first.tag, first.copy(target = "b").tag)
+        assertNotEquals(first.tag, first.copy(session = "elsewhere").tag)
+        val rows = dashboard(current)
+        assertEquals(2, rows.size)
+        assertTrue(rows.all { it.rank == 0 })
+        val offline = dashboard(current.disconnected("信号丢失"))
+        assertTrue(offline.any { it.status == "离线" })
+        assertFalse(offline.any { it.rank == 0 })
+        val other = current.tasks.single().copy(id = "2", status = "queued", session = "other")
+        assertEquals(1, dashboard(current.copy(tasks = listOf(other))).count { it.rank == 1 })
+    }
+
+    @Test fun draftTicketRoundTripAndIsolation() {
+        val key = draftKey("a","b","c")
+        assertNotEquals(key, draftKey("a","b","d"))
+        assertNotEquals(key, draftKey("a","bc",""))
+        assertNotEquals(key, draftKey("d","b","c"))
+        val draft = Draft("测试 🌸","rev","ticket",true)
+        assertEquals(draft, Draft.decode(draft.encoded()))
+    }
 }

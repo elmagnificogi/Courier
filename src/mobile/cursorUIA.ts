@@ -10,6 +10,7 @@ import type { WindowInfo } from "./desktop";
 
 export interface NativeTab { key: string; title: string; selected: boolean }
 export interface CursorFrame {
+  tabId?: string;
   stamp: string; tab: string; prompt: string; text: string; question: string; choices: string[];
   busy: boolean; stop: boolean; submit: boolean; freeform: boolean; selected: number[];
   available: boolean; minimized: boolean; hint: string; tabs: NativeTab[];
@@ -22,13 +23,22 @@ async function compile() {
   const framework = join(process.env.SystemRoot ?? "C:\\Windows", "Microsoft.NET", "Framework64", "v4.0.30319");
   const dir = join(mobileDir, "uia");
   await mkdir(dir, { recursive: true });
-  const exe = join(dir, "CursorWindow-" + sha(await readFile(source)).slice(0, 16) + ".exe");
+  const base = join(dir, "CursorWindow-" + sha(await readFile(source)).slice(0, 16));
   // Always build at service start. Never execute a pre-existing binary from a checkout.
-  await promisify(execFile)(join(framework, "csc.exe"), ["/nologo", "/target:exe", "/platform:x64", "/optimize+",
+  const build = (exe: string) => promisify(execFile)(join(framework, "csc.exe"), ["/nologo", "/target:exe", "/platform:x64", "/optimize+",
     "/reference:System.Web.Extensions.dll", ...["UIAutomationClient", "UIAutomationTypes", "WindowsBase"]
       .map(lib => "/reference:" + join(framework, "WPF", lib + ".dll")), "/out:" + exe, source],
   { windowsHide: true, timeout: 20000 });
-  return exe;
+  // Windows locks a running helper. Another Courier instance or a read-only
+  // diagnostic can use a separate slot without touching the live worker.
+  for (const suffix of ["", "-2", "-3"]) {
+    const exe = base + suffix + ".exe";
+    try { await build(exe); return exe; }
+    catch (error) {
+      if (!/CS0016|CS2012/.test(String((error as { stdout?: string }).stdout))) throw error;
+    }
+  }
+  throw new Error("Cursor 辅助进程正在被其他实例使用。");
 }
 
 // Only one request is in flight. A stalled accessibility provider cannot block

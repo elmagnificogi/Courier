@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import type { BridgeService } from "../bridge/BridgeService";
-import type { SessionList } from "../cdp/desktopSessions";
+import type { DesktopSessions, SessionList } from "../cdp/desktopSessions";
 import { config, ideDisplayName, IdeTarget } from "../config";
 import { TextSecurityGuard } from "../security/TextSecurityGuard";
 import type { QuickMenu, QuickButton } from "./quickMenu";
@@ -42,7 +42,8 @@ function notice(ide: IdeTarget, description: string): QuickMenu {
 
 export class SessionMenu {
   private readonly lists = new Map<string, Snapshot>();
-  constructor(private readonly bridge: BridgeService) {}
+  constructor(private readonly bridge: BridgeService,
+    private readonly local?: (channel: string) => Pick<DesktopSessions, "list" | "select"> | undefined) {}
 
   clear(channel: string): void {
     this.lists.delete(channel);
@@ -57,7 +58,8 @@ export class SessionMenu {
   async page(channel: string, ide: IdeTarget, command: string): Promise<QuickMenu> {
     const args = /^\/sessions(?: ([1-9]\d{0,3})(?: #([a-f0-9]{12}))?)?$/.exec(command);
     if (!args) return notice(ide, "发送「切换会话」查看当前窗口的会话。");
-    const source = this.bridge.desktopSessions(ide);
+    const local = this.local?.(channel);
+    const source = local ?? this.bridge.desktopSessions(ide);
     if (!source) return notice(ide, config.bridgeBackendMode === "api"
       ? "API 模式下无法查看桌面会话。" : "请先选择 Cursor 或 Codex 窗口。");
     let list = this.current(channel, ide, args[2]);
@@ -65,7 +67,7 @@ export class SessionMenu {
       this.clear(channel);
       const data = await source.list();
       if (!data) return notice(ide, "无法连接当前调试窗口，请先点「切换已有窗口」选择目标。");
-      if (!data.rows.length) return notice(ide, ide === "cursor"
+      if (!data.rows.length) return notice(ide, local ? "本机暂无可切换的会话。可用「本窗新对话」创建会话。" : ide === "cursor"
         ? "未找到可切换的会话。请在 Cursor 展开 Agent 面板或聊天历史后重试。"
         : "未找到会话。请在 Codex 展开侧栏和项目后重试。");
       for (const [id, entry] of this.lists) {
@@ -104,13 +106,17 @@ export class SessionMenu {
     const args = /^\/session ([1-9]\d{0,3})(?: #([a-f0-9]{12}))?$/.exec(command);
     const list = this.current(channel, ide, args?.[2]);
     const row = list && args && list.rows[Number(args[1]) - 1];
-    const source = this.bridge.desktopSessions(ide);
+    const local = this.local?.(channel);
+    const source = local ?? this.bridge.desktopSessions(ide);
     if (!list || !source || !row) return { ok: false, text: expired };
     const result = await source.select(list.targetId, row.key);
     if (result === "busy") return { ok: false, text: "这个窗口正在处理其他请求，请稍后再切换。" };
     if (this.lists.get(channel) === list) this.clear(channel);
     if (result === "stale") return { ok: false, text: expired };
     if (result !== "selected") return { ok: false, text: "未能确认切换结果。请重新打开「切换会话」查看当前标记。" };
+    if (local && row.key.startsWith("history:")) {
+      return { ok: true, text: `已打开只读记录「${caption(row.title, 64)}」。发送 /last 查看，发送 /sessions 返回已打开的标签。` };
+    }
     return { ok: true, text: `已切换到 ${ideDisplayName(ide)} 会话「${caption(row.title, 64)}」。下一条消息会发到这里。` };
   }
 }

@@ -1,0 +1,20 @@
+[Unit]
+Description=Courier encrypted mobile transport
+Requires=courier-relay.socket
+After=courier-relay.socket
+
+[Service]
+User=courier-relay
+Group=courier-relay
+ExecStart=/opt/courier-relay/courier-relay
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectHome=yes
+ProtectSystem=full
+CapabilityBoundingSet=
+LimitNOFILE=2048
+MemoryLimit=128M
+UMask=0077

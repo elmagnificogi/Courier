@@ -10,7 +10,20 @@ const stale = "Cursor 窗口、会话或提问已变化，请核对后再操作�
 const clean = (s:string) => TextSecurityGuard.sanitizeOutbound(s);
 const same = (a:string,b:string) => a.replace(/\s/g,"") === b.replace(/\s/g,"");
 
+function activeTab(frame: CursorFrame) {
+  const selected = frame.tabs.filter(t => t.selected);
+  if (selected.length > 1 || (frame.tabs.length > 1 && !selected.length)) return "";
+  return frame.tabId || selected[0]?.key || frame.tab;
+}
+
+interface CursorOrigin {
+  view: View;
+  tab: string;
+  transcript: Transcript | undefined;
+}
+
 export class NativeCursor {
+  onView?: (view: View) => void;
   private readonly history: CursorHistory;
   private archive = "";
   private pending = false;
@@ -52,6 +65,7 @@ export class NativeCursor {
       if (row) {
         const turn=await this.history.read(row);
         return {view:{...base,session:row.id,title:row.title,readOnly:true,prompt:turn.prompt,text:turn.text,
+          turnId:turn.turnId ?? "", startedAt:turn.startedAt ?? 0, finishedAt:turn.finishedAt ?? 0,
           revision:sha(row.id+f.stamp+turn.at),questionHint:"历史记录仅供查看。点「会话」可返回当前窗口。"}};
       }
       this.archive="";
@@ -77,8 +91,9 @@ export class NativeCursor {
     if(this.selection?.stamp!==f.stamp)this.selection=undefined;
     const selected=f.selected;
     // Native selection and custom input are already part of the frame stamp.
-    const revision=sha(JSON.stringify([target,f.stamp]));
-    const view:View={...base,session,revision,prompt,text:text.slice(-120000),question,choices,selected,
+    const revision=sha(JSON.stringify([target,f.stamp,session,turn?.turnId]));
+    const view:View={...base,session,revision,tabKey:activeTab(f),prompt,text:text.slice(-120000),question,choices,selected,
+      turnId:turn?.turnId ?? "", startedAt:turn?.startedAt ?? 0, finishedAt:turn?.finishedAt ?? 0,
       busy:f.busy,stop:f.stop,submit:f.submit,freeform:f.freeform,questionHint:f.hint};
     if (question && (question!==f.question || choices.some((c,i)=>c!==f.choices[i]))) {
       Object.assign(view,{question:"",choices:[],submit:false,freeform:false,questionHint:"提问含有敏感信息，请在电脑上操作。"});
@@ -87,6 +102,11 @@ export class NativeCursor {
   }
 
   async view() {return (await this.snapshot(await this.inspect())).view;}
+
+  async historyPage(session: string, cursor: string) {
+    const row = (await this.history.list()).find(r => r.id === session);
+    return row ? this.history.page(row, cursor) : undefined;
+  }
 
   async sessions() {
     const f=await this.inspect();
@@ -97,14 +117,14 @@ export class NativeCursor {
     return tabs.concat(history.map(r=>({key:"history:"+r.id,title:r.title,project:"历史记录 · "+project,selected:this.archive===r.id})));
   }
 
-  private async exclusive<T>(revision:string, action:(frame:CursorFrame,v:View)=>Promise<T>) {
+  private async exclusive<T>(revision:string, action:(frame:CursorFrame,v:View,turn?:Transcript)=>Promise<T>) {
     if(this.pending)throw new Error("正在操作 Cursor，请勿重复点击。");
     this.pending=true;
     try {
       const frame=await this.call("read");
-      const {view}=await this.snapshot(frame);
+      const {view,turn}=await this.snapshot(frame);
       if (revision!==view.revision) throw new Error(stale);
-      return await action(frame,view);
+      return await action(frame,view,turn);
     } finally { this.pending=false; }
   }
 
@@ -165,8 +185,9 @@ export class NativeCursor {
   async send(revision:string,prompt:string,options:SendPromptOptions,onSelected?:(id:string,title:string)=>void):Promise<BridgeResponse> {
     const tracking=new AbortController();
     const start=Date.now();
-    const before=await this.exclusive(revision,async (f,v)=>{
-      if(this.tracking||v.busy||v.question||v.readOnly)throw new Error(stale);
+    const before=await this.exclusive(revision,async (f,v,turn)=>{
+      const identity=activeTab(f);
+      if(this.tracking||v.busy||v.question||v.readOnly||!identity)throw new Error(stale);
       // Early cancellation can put our own task back into the editor. The UIA
       // tab key may have been replaced by a transcript ID after the stop.
       const last=this.lastTask?.();
@@ -174,20 +195,25 @@ export class NativeCursor {
       const stopped=last?.status==="stopped" && last.target===v.target && last.title===v.title &&
         tab && (last.session===tab.key || last.session===v.session) &&
         start>=last.at && start-last.at<600000 ? last.prompt : undefined;
+      options.signal?.throwIfAborted();
       await this.call("send",f.stamp,undefined,prompt,stopped);
       this.tracking=tracking;
-      return v;
+      return { view:v, tab:identity, transcript:turn };
     });
     try {
-      return await this.follow(tracking.signal,start,before,clean(prompt),options,onSelected);
+      const signal = options.signal ? AbortSignal.any([options.signal, tracking.signal]) : tracking.signal;
+      return await this.followCursor(signal,start,before,clean(prompt),options,onSelected);
     } finally {
       this.tracking=undefined;
     }
   }
 
-  private async follow(signal:AbortSignal,start:number,before:View,prompt:string,options:SendPromptOptions,
+  private async followCursor(signal:AbortSignal,start:number,origin:CursorOrigin,prompt:string,options:SendPromptOptions,
     onSelected?: (id:string,title:string)=>void):Promise<BridgeResponse> {
-    let seen=false, previous="",stable=0, session=before.session,tabKey="",misses=0;
+    const before=origin.view;
+    let seen=false, previous="",stable=0,misses=0;
+    let session=origin.transcript ? before.session : undefined;
+    let turnId: string | undefined;
     while(!this.closed && Date.now()-start<3600000) {
       try {
         await delay(1000,undefined,{signal});
@@ -203,8 +229,14 @@ export class NativeCursor {
       if (signal.aborted || this.closed) break;
       if (this.pending) continue;
       if (view.minimized) continue;
-      const matches=!view.readOnly && same(view.prompt,prompt);
-      const tab=frame.tabs.find(t=>t.selected)?.key;
+      // Verify the original tab before accepting even the first progress event.
+      // A repeated prompt ("继续") is not an identity.
+      const tab=activeTab(frame);
+      if (tab && tab!==origin.tab) break;
+      if (turn && session && view.session!==session) break;
+      if (turnId && turn?.turnId && turnId!==turn.turnId) break;
+      const oldTurn = !!turn?.turnId && turn.turnId===origin.transcript?.turnId;
+      const matches=tab===origin.tab && !view.readOnly && !oldTurn && same(view.prompt,prompt);
       if(!seen && matches && (view.busy||view.text!==before.text||view.prompt!==before.prompt||!!(turn&&turn.at>=start))) seen=true;
       if(!seen) {
         if(Date.now()-start>14000)throw new Error("尚未确认 Cursor 已接收，请先在电脑检查，避免重复发送。");
@@ -212,14 +244,20 @@ export class NativeCursor {
       }
       if(!matches) {
         stable=0;
-        if (view.busy && !view.prompt && tab && tab===tabKey) continue;
+        if (view.busy && (!view.prompt || oldTurn) && tab===origin.tab) continue;
         if (++misses>=4) break;
         continue;
       }
       misses=0;
-      tabKey=tab??"";
-      if(view.session!==session) {session=view.session;onSelected?.(session,view.title);}
-      if(view.text!==previous) {
+      // Promote a UIA-only tab to a transcript once. A temporary history read
+      // failure must never rebind this task to another conversation.
+      if (turn && !session) {
+        session=view.session;
+        if(session!==before.session) onSelected?.(session,view.title);
+      }
+      if (turn?.turnId) turnId=turn.turnId;
+      this.onView?.(view);
+      if(view.text!==previous && !view.question) {
         previous=view.text;stable=0;
         await options.onProgress?.({phase:"working",text:"Cursor 正在处理",display:previous});
       }
@@ -227,6 +265,7 @@ export class NativeCursor {
       if(turn?.failed)return {text:previous||"Cursor 执行失败。",metadata:{status:"failed"}};
       if((turn?.ended && turn.at>=start)|| (previous&&++stable>=5))return {text:previous||"Cursor 本轮没有返回正文。",metadata:{status:"delivered"}};
     }
+    if (options.signal?.aborted) return {text:"已取消等待，桌面任务可能仍在执行。",metadata:{status:"interrupted"}};
     if (signal.aborted) return {text:previous+"\n任务已停止。",metadata:{status:"delivered",stopped:true}};
     return {text:previous+"\n会话已切换或跟踪中断，请查看桌面任务。",metadata:{status:"interrupted"}};
   }

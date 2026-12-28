@@ -2,7 +2,7 @@ import type { BridgeService } from "../bridge/BridgeService";
 import { config, ideDisplayName, ideSupportsDebugMode, IdeTarget } from "../config";
 import { TextSecurityGuard } from "../security/TextSecurityGuard";
 
-export const noIdeMessage = "暂无可连接的 IDE。请用「启动或重开」开启调试，或发送 /launch cursor、/launch codex。";
+export const noIdeMessage = "暂无可连接的 IDE。请打开 Cursor 聊天面板或检查本机 Codex CLI，也可以用「启动或重开」连接调试窗口。";
 
 const offlineCommands = new Set([
   "/help", "/start", "/queue", "/clearqueue", "/progress", "/cancel", "/cancel_all", "/restart", "/history", "/last",
@@ -36,10 +36,11 @@ const shortcuts = new Map<string, string>([
   ["调试模式", "/mode debug"], ["打开 Cursor", "/launch cursor"], ["打开 Codex", "/launch codex"],
   ["启动 Cursor", "/launch cursor"], ["启动 Codex", "/launch codex"],
   ["重开 Cursor", "/relaunch cursor"], ["重开 Codex", "/relaunch codex"],
-  ["取消重开", "/cancel-relaunch"]
+  ["取消重开", "/cancel-relaunch"], ["当前提问", "/question"], ["提交选择", "/submit"],
+  ["停止任务", "/stop"], ["还原窗口", "/restore"]
 ]);
 
-function menu(title: string, description: string, labels: string[]): QuickMenu {
+export function menu(title: string, description: string, labels: string[]): QuickMenu {
   return { title, description, buttons: labels.map((label) => ({ label, input: label })) };
 }
 
@@ -55,11 +56,13 @@ export function mainMenu(ide: IdeTarget | null): QuickMenu {
   };
 }
 
-async function windowMenu(ide: IdeTarget | null, bridge: BridgeService, page: number): Promise<QuickMenu> {
+type TargetSource = Pick<BridgeService, "routedTargets">;
+
+async function windowMenu(ide: IdeTarget | null, bridge: TargetSource, page: number): Promise<QuickMenu> {
   if (config.bridgeBackendMode === "api") return menu("切换窗口", "API 模式下无法选择窗口。", ["返回菜单"]);
   const targets = await bridge.routedTargets();
   if (!targets.length) {
-    return menu("切换已有窗口", "没有可连接的调试窗口。选择应用启动，普通模式已运行时会先询问是否重开。",
+    return menu("切换已有窗口", "暂无本机入口或调试窗口。可打开 Cursor 聊天面板后刷新。",
       ["启动 Cursor", "启动 Codex", "切换已有窗口", "返回菜单"]);
   }
   const count = Math.ceil(targets.length / 3);
@@ -82,7 +85,7 @@ async function windowMenu(ide: IdeTarget | null, bridge: BridgeService, page: nu
   return result;
 }
 
-export async function prepareImInput(ide: IdeTarget | null, bridge: BridgeService, text: string): Promise<string | QuickMenu> {
+export async function prepareImInput(ide: IdeTarget | null, bridge: TargetSource, text: string): Promise<string | QuickMenu> {
   const value = text.trim();
   switch (value) {
     case "菜单":
@@ -116,6 +119,8 @@ export async function prepareImInput(ide: IdeTarget | null, bridge: BridgeServic
   if (page) return windowMenu(ide, bridge, Number(page[1]));
   const target = /^(?:切换)?窗口\s*([1-9]\d?)( #[a-f0-9]{12})?$/.exec(value);
   if (target) return `/target ${target[1]}${target[2] ?? ""}`;
+  const pick = /^选择\s*([1-9]\d?)$/.exec(value);
+  if (pick) return "/pick " + pick[1];
   const choice = /^选\s*([a-d])$/i.exec(value);
   if (choice) return `/choose ${choice[1]?.toUpperCase()}`;
   return shortcuts.get(value) ?? value;

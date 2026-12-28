@@ -1,6 +1,7 @@
 package io.courier.mobile
 
 import android.os.Bundle
+import android.content.Intent
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -31,6 +32,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
 
 val ink = Color(0xFF192D2B)
 val pine = Color(0xFF006B5C)
@@ -44,8 +48,13 @@ class MainActivity : ComponentActivity() {
     private val app get() = application as CourierApp
     override fun onStart() { super.onStart(); app.active(true) }
     override fun onStop() { app.active(false); super.onStop() }
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        Destination.read(intent)?.let { app.destination = it }
+    }
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
+        if (state == null) Destination.read(intent)?.let { app.destination = it }
         enableEdgeToEdge()
         setContent {
             MaterialTheme(colorScheme = lightColorScheme(primary = pine, background = fog, surface = Color.White,
@@ -73,15 +82,39 @@ fun Badge(label: String, attention: Boolean = false) {
 
 @Composable
 fun Home(app: CourierApp) {
-    var page by rememberSaveable { mutableIntStateOf(0) }
+    var page by rememberSaveable { mutableIntStateOf(if (app.hasPairedComputer) 2 else 0) }
     var settingsOpen by rememberSaveable { mutableStateOf(false) }
-    val list = rememberLazyListState()
+    var searching by rememberSaveable { mutableStateOf(false) }
+    var query by rememberSaveable { mutableStateOf("") }
+    var focus by rememberSaveable { mutableStateOf(DeskFilter.All) }
+    val list = key(page) { rememberLazyListState() }
+    var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(page) {
+        while (page == 2) {
+            now = System.currentTimeMillis()
+            kotlinx.coroutines.delay(15000)
+        }
+    }
     var selected by rememberSaveable { mutableStateOf("") }
     var target by rememberSaveable { mutableStateOf("") }
     var remove by remember { mutableStateOf("") }
     var pairing by rememberSaveable { mutableStateOf(false) }
     var input by remember { mutableStateOf("") }
     val pcs = app.pcs.values.sortedBy { it.endpoint.name }
+    var requested by rememberSaveable { mutableStateOf<String?>(null) }
+    var ticket by rememberSaveable { mutableStateOf("") }
+    LaunchedEffect(app.destination) {
+        val d = app.destination ?: return@LaunchedEffect
+        app.destination = null
+        if (d.pin !in app.pcs) return@LaunchedEffect
+        pairing = false
+        remove = ""
+        settingsOpen = false
+        selected = d.pin
+        target = d.target
+        ticket = d.task
+        requested = d.session
+    }
     fun bind(raw: String) {
         runCatching {
             val (endpoint, token) = Endpoint.pairing(raw.trim())
@@ -99,8 +132,14 @@ fun Home(app: CourierApp) {
     }
     val current = app.pcs[selected]
     if (current != null && target.isNotEmpty()) {
-        BackHandler { target = "" }
-        key(selected, target) { Conversation(app, current, target) { target = "" } }
+        val back = { target = ""; requested = null }
+        BackHandler { back() }
+        val route = requested?.let { Destination(selected, target, it, ticket) }
+        if (route != null && !route.matches(current)) TaskLanding(app, current, route, back)
+        else {
+            if (route != null && current.live(target)) LaunchedEffect(route) { requested = null }
+            key(selected, target) { Conversation(app, current, target, back) }
+        }
         return
     }
     Column(Modifier.fillMaxSize()) {
@@ -118,11 +157,39 @@ fun Home(app: CourierApp) {
             }
             IconButton({ settingsOpen = true }) { Icon(Icons.Default.Settings, "设置", tint = pine) }
         }
-        Row(Modifier.padding(horizontal = 18.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            listOf("我的电脑", "任务记录").forEachIndexed { index, text ->
-                FilterChip(page == index, { page = index }, { Text(text) })
+        Row(Modifier.fillMaxWidth().padding(horizontal = 18.dp), horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically) {
+            listOf(2 to "工作台", 0 to "我的电脑", 1 to "任务记录").forEach { (index, text) ->
+                FilterChip(page == index, { page = index; query = ""; searching = false }, { Text(text) })
+            }
+            Spacer(Modifier.weight(1f))
+            if (page != 0 && pcs.isNotEmpty()) IconButton({
+                searching = !searching
+                query = ""
+                focus = DeskFilter.All
+            }) { Icon(if (searching) Icons.Default.Close else Icons.Default.Search,
+                if (searching) "退出搜索" else "跨电脑搜索", tint = pine) }
+        }
+        val filter = query.trim()
+        if (searching && page != 0 && pcs.isNotEmpty()) {
+            BackHandler { searching = false; query = "" }
+            OutlinedTextField(query, { query = it.take(100) },
+                Modifier.fillMaxWidth().padding(horizontal = 16.dp), singleLine = true, shape = rounded,
+                placeholder = { Text(if (page == 2) "搜索电脑、项目、会话或任务" else "搜索电脑、提问或回复") })
+        }
+        if (page == 2 && searching) {
+            // Loading a history index never switches a desktop tab or resumes a task.
+            pcs.forEach { pc ->
+                val targets = pc.historyTargets()
+                key(pc.endpoint.pin) {
+                    LaunchedEffect(targets) {
+                        for (entry in targets) app.send(pc.endpoint.pin, obj("type" to "sessions", "target" to entry))
+                    }
+                }
             }
         }
+        val records = if (page == 1) taskResults(pcs, filter) else emptyList()
+        LaunchedEffect(filter, focus, searching) { list.scrollToItem(0) }
         LazyColumn(Modifier.weight(1f).fillMaxWidth(), state = list, contentPadding = PaddingValues(16.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)) {
             if (pcs.isEmpty()) item {
@@ -131,13 +198,16 @@ fun Home(app: CourierApp) {
                     Spacer(Modifier.height(22.dp))
                     Text("连接第一台电脑", fontSize = 24.sp, fontWeight = FontWeight.Bold, color = Color.White)
                     Spacer(Modifier.height(12.dp))
-                    Text("手机和电脑加入同一个 ZeroTier 网络，在电脑的 Courier 目录运行", color = mint)
+                    Text("电脑配置中转或两端加入同一 ZeroTier 网络，然后在电脑的 Courier 目录运行", color = mint)
                     SelectionContainer { Text("npm run mobile:pair", color = Color.White,
                         fontFamily = FontFamily.Monospace, modifier = Modifier.padding(vertical = 16.dp)) }
                     Button({ pairing = true }, colors = ButtonDefaults.buttonColors(containerColor = mint, contentColor = pine)) {
                         Text("扫码配对")
                     }
                 }
+            }
+            if (page == 2 && pcs.isNotEmpty()) workbench(app, pcs, now, filter, focus, { focus = it }) {
+                page = 0; searching = false; query = ""
             }
             if (page == 0) items(pcs, key = { it.endpoint.pin }) { pc ->
                 DeviceCard(pc, app.settings.hideIp, { remove = pc.endpoint.pin }, { app.reconnect(pc.endpoint.pin) }) {
@@ -146,14 +216,13 @@ fun Home(app: CourierApp) {
                 }
             }
             if (page == 1) {
-                val tasks = pcs.flatMap { pc -> pc.tasks.map { pc to it } }.sortedByDescending { it.second.at }
-                if (tasks.isEmpty() && pcs.isNotEmpty()) item { Label("还没有手机下发的任务。连接电脑后可同步最近记录。") }
-                items(tasks, key = { it.first.endpoint.pin + it.second.id }) { (pc, task) ->
-                    TaskCard(task, pc.endpoint.name) {
-                        if (pc.windows.any { it.target == task.target } && (pc.online || task.target in pc.turns)) {
-                            selected = pc.endpoint.pin
-                            target = task.target
-                        } else app.note("原窗口已离线，仍可查看任务记录。")
+                if (records == null) item { Label("正在搜索任务记录…") }
+                else if (records.isEmpty() && pcs.isNotEmpty()) item {
+                    Label(if (filter.isBlank()) "暂无任务记录" else "没有匹配的任务")
+                }
+                items(records.orEmpty(), key = { it.first.pin + it.second.id }) { (endpoint, task) ->
+                    TaskCard(task, endpoint.name) {
+                        app.destination = Destination(endpoint.pin, task.target, task.session, task.id)
                     }
                 }
             }
@@ -162,7 +231,7 @@ fun Home(app: CourierApp) {
 
     if (pairing) AlertDialog(onDismissRequest = { pairing = false }, title = { Text("添加电脑") }, text = {
         Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
-            Text("在已开启 ZeroTier 的电脑上运行 npm run mobile:pair，扫描二维码，再把手机显示的六位码输入电脑。")
+            Text("在已配置中转或 ZeroTier 的电脑上运行 npm run mobile:pair，扫描二维码，再把手机显示的六位码输入电脑。")
             FilledTonalButton({ scan.launch(ScanOptions().setDesiredBarcodeFormats(ScanOptions.QR_CODE)
                 .setOrientationLocked(false).setBeepEnabled(false).setPrompt("扫描 Courier 配对二维码")) }, Modifier.fillMaxWidth()) {
                 Text("打开相机扫码")
@@ -181,13 +250,36 @@ fun Home(app: CourierApp) {
 }
 
 @Composable
+private fun taskResults(pcs: List<Pc>, query: String): List<Pair<Endpoint, Task>>? {
+    // Results can be 160k characters each. Keep full-text scans off the main
+    // thread, and don't repeat the scan whenever only a live window updates.
+    val sources = pcs.map { it.endpoint to it.tasks }
+    val records = remember(sources) {
+        sources.flatMap { (endpoint, tasks) -> tasks.map { endpoint to it } }.sortedByDescending { it.second.at }
+    }
+    if (query.isEmpty()) return records
+    var hits by remember(query, pcs.map { it.endpoint.pin }) { mutableStateOf<List<Pair<Endpoint, Task>>?>(null) }
+    LaunchedEffect(records, query) {
+        hits = withContext(Dispatchers.Default) {
+            records.filter { (endpoint, task) ->
+                ensureActive()
+                task.matchesSearch(endpoint.name, query)
+            }
+        }
+    }
+    return hits
+}
+
+@Composable
 private fun DeviceCard(pc: Pc, hideIp: Boolean, remove: () -> Unit, reconnect: () -> Unit, open: (String) -> Unit) {
     Column(Modifier.fillMaxWidth().background(Color.White, rounded).padding(16.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Box(Modifier.size(10.dp).background(if (pc.online) pine else Color(0xFFA8B6B3), CircleShape))
             Column(Modifier.padding(start = 10.dp).weight(1f)) {
                 Text(pc.endpoint.name, fontSize = 19.sp, fontWeight = FontWeight.SemiBold)
-                Label(if (hideIp) pc.status else pc.endpoint.host + "  ·  " + pc.status, if (pc.online) pine else muted)
+                val address = if (pc.via == "中转") pc.endpoint.relay?.host.orEmpty() else pc.endpoint.host
+                Label(if (hideIp || address.isBlank()) pc.connectionLabel else address + "  ·  " + pc.connectionLabel,
+                    if (pc.online) pine else muted)
             }
             if (!pc.online && pc.code.isEmpty()) IconButton(reconnect) { Icon(Icons.Default.Refresh, "重连") }
             IconButton(remove) { Icon(Icons.Default.Close, "移除电脑", tint = muted) }
@@ -196,15 +288,10 @@ private fun DeviceCard(pc: Pc, hideIp: Boolean, remove: () -> Unit, reconnect: (
             Label("请在这台电脑的配对终端输入", modifier = Modifier.padding(top = 16.dp))
             Text(pc.code, fontSize = 34.sp, color = pine, letterSpacing = 5.sp, fontWeight = FontWeight.Bold)
         }
-        if (pc.online && pc.windows.none { it.target != "codex:local" }) {
-            Label(if (pc.windows.isEmpty()) "未发现调试窗口。请检查 IDE 调试端口或安装 Codex CLI。"
-                else "未发现调试窗口，可使用 Codex 本机会话。部分 Cursor 版本禁止远程调试。",
-                modifier = Modifier.padding(top = 14.dp))
-        }
         pc.windows.forEach { w ->
             val turn = pc.turns[w.target]
             val live = pc.live(w.target)
-            val task = pc.tasks.firstOrNull { it.target == w.target && it.session == turn?.session }
+            val task = pc.tasks.firstOrNull { it.target == w.target && it.session == turn?.draftScope }
             HorizontalDivider(Modifier.padding(top = 12.dp), color = fog)
             Row(Modifier.fillMaxWidth().clickable(enabled = live || turn != null) { open(w.target) }.padding(vertical = 12.dp),
                 verticalAlignment = Alignment.CenterVertically) {
@@ -217,7 +304,7 @@ private fun DeviceCard(pc: Pc, hideIp: Boolean, remove: () -> Unit, reconnect: (
                     }, pine)
                     Text(turn?.title?.takeUnless { it == "当前会话" } ?: w.title, fontWeight = FontWeight.Medium,
                         maxLines = 2, overflow = TextOverflow.Ellipsis)
-                    if (turn != null && turn.title != w.title && turn.title != "当前会话")
+                    if (w.target != "codex:local" && turn != null && turn.title != w.title && turn.title != "当前会话")
                         Text(w.title, color = muted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
                 when {

@@ -15,6 +15,8 @@ type Ide = "cursor" | "codex";
 export interface WindowInfo { target: string; ide: Ide; title: string }
 export interface View {
   target: string; session: string; title: string; revision: string; prompt: string; text: string;
+  tabKey?: string; turnId?: string; startedAt?: number; finishedAt?: number;
+  projectKey?: string;
   busy: boolean; stop: boolean; question: string; choices: string[]; submit: boolean;
   asyncQuestion?: boolean; questionHidden?: boolean; questionHint?: string;
   selected?: number[]; freeform?: boolean; readOnly?: boolean; minimized?: boolean;
@@ -61,7 +63,9 @@ function controlsExpression(action?: { index: number; question: string; choices:
     const choices = items.map(e=>label(e).slice(0,300));
     const question = group && choices.length ? String(form.innerText || group.getAttribute('aria-label') || '').trim().slice(0,2000) : '';
     const submit = question ? all(form,'button').filter(e=>/^(submit|continue|next|提交|继续|下一步|确认选择)$/i.test(label(e))) : [];
-    if (!action) return { question, choices, submit:submit.length===1, stop:stops.length===1 };
+    const selected = items.flatMap((el,i) => el.getAttribute("aria-checked")==="true" ||
+      el.querySelector('input[type="radio"]:checked') ? [i] : []);
+    if (!action) return { question, choices, selected, submit:submit.length===1, stop:stops.length===1 };
     if (!question || question !== action.question || JSON.stringify(choices)!==JSON.stringify(action.choices)) return false;
     const el = action.index===-2 && submit.length===1 ? submit[0] : items[action.index];
     if (!el || el.type==='submit' && action.index!==-2) return false;
@@ -96,7 +100,7 @@ export class Desktop {
     const [turn, sessions, controls] = await Promise.all([
       this.cdp.evaluateJson<DesktopTurn>(client, turnExpression(this.ide, selector)),
       this.cdp.evaluateJson<SessionRow[]>(client, sessionExpression(this.ide, undefined, false)),
-      this.cdp.evaluateJson<Pick<View, "choices" | "question" | "stop" | "submit">>(client, controlsExpression())
+      this.cdp.evaluateJson<Pick<View, "choices" | "question" | "stop" | "submit" | "selected">>(client, controlsExpression())
     ]);
     if (!turn || !sessions || !controls) throw new Error("当前窗口暂时无法读取。");
     const active = sessions.filter(row => row.selected);

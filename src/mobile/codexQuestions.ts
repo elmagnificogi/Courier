@@ -79,19 +79,32 @@ export function questionKey(session: string, turn: string, q: AsyncQuestion) {
   return sha(JSON.stringify([session, turn, q.id, q.title, q.choices]));
 }
 
+// Duplicate clients can see the same asynchronous desktop question before
+// the desktop writer consumes the answer. Share only hashed delivery state,
+// never drafts, answers, or a client's decision to hide a question.
+export class QuestionDelivery {
+  readonly sending = new Set<string>();
+  readonly recent = new Map<string, string>();
+  remember(key: string, state: string) {
+    this.recent.set(key, state);
+    if (this.recent.size > 4096) this.recent.delete(this.recent.keys().next().value!);
+  }
+}
+
 // Keep partially filled forms in memory. Receipt storage contains only hashed references and delivery state.
 export class CodexQuestions {
   private readonly drafts = new Map<string, Answer>();
   private readonly receipts = new Map<string, string>();
   private sending = false;
-  constructor(private readonly store?: Pick<MobileStore, "receipt" | "markQuestion">) {}
+  constructor(private readonly store?: Pick<MobileStore, "receipt" | "markQuestion">,
+    private readonly delivery = new QuestionDelivery()) {}
 
   get busy() { return this.sending; }
 
   private form(session: string, turn: string, rows: AsyncQuestion[]) {
     const entries = rows.map(q => {
       const key = questionKey(session, turn, q);
-      return { q, key, answer: this.drafts.get(key), state: this.receipts.get(key) ?? this.store?.receipt(key) };
+      return { q, key, answer: this.drafts.get(key), state: this.delivery.recent.get(key) ?? this.receipts.get(key) ?? this.store?.receipt(key) };
     });
     const current = entries.find(e => !e.state && !e.answer);
     const group = entries.filter(e => !e.state && e.q.group === current?.q.group);
@@ -119,8 +132,11 @@ export class CodexQuestions {
       return "已展开问题。";
     }
     if (this.sending || !current || current.key !== view.revision) throw new Error("问题已变化或正在提交，请勿重复操作。");
+    const first = group[0]!.key;
+    if (this.delivery.sending.has(first)) throw new Error("其他客户端正在回答这组问题，请勿重复提交。");
     const finish = (state: string) => {
       for (const entry of group) {
+        if (state !== "dismissed") this.delivery.remember(entry.key, state);
         this.receipts.set(entry.key, state);
         this.drafts.delete(entry.key);
         this.store?.markQuestion(entry.key, state);
@@ -136,11 +152,12 @@ export class CodexQuestions {
     }
     const payload = encodeAnswers(group.map(e => e === current ? row : e.answer!));
     if (payload.length > 16000) throw new Error("回答过长，请缩短后重试。");
+    this.delivery.sending.add(first);
     this.sending = true;
     try {
       const result = await deliver(payload);
       finish(result);
       return result === "queued" ? "答案已加入桌面 Codex 队列。" : "答案已提交给当前任务。";
-    } finally { this.sending = false; }
+    } finally { this.delivery.sending.delete(first); this.sending = false; }
   }
 }

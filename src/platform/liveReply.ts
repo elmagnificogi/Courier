@@ -1,5 +1,6 @@
 import { logger } from "../logger";
-import { TextSecurityGuard } from "../security/TextSecurityGuard";
+import { previewText } from "../tasks/TaskFlow";
+export { previewText, finalDisplay } from "../tasks/TaskFlow";
 import type { AgentProgressEvent } from "../types";
 
 /** One in-flight send and one replaceable snapshot. CDP keeps sampling while the IM server replies. */
@@ -42,17 +43,6 @@ export class ProgressPump {
   }
 }
 
-export function previewText(event: AgentProgressEvent): string {
-  return TextSecurityGuard.sanitizeOutbound((event.display || event.content || event.text).trim());
-}
-
-export function finalDisplay(event: AgentProgressEvent | undefined, reply: string): string {
-  if (event?.display && event.content && reply.startsWith(event.content)) {
-    return previewText(event) + reply.slice(event.content.length);
-  }
-  return reply;
-}
-
 /** A rendered paragraph may be rewritten by Markdown or a completed tool header. */
 export function textDelta(previous: string, current: string): string {
   if (!previous || current.startsWith(previous)) return current.slice(previous.length);
@@ -78,7 +68,7 @@ export class TextProgress {
   constructor(private readonly send: (text: string) => Promise<void>, private readonly max = Infinity) {}
 
   async update(event: AgentProgressEvent): Promise<void> {
-    if (Date.now() < this.nextAt || this.count >= this.max) return;
+    if ((event.phase !== "waiting" && Date.now() < this.nextAt) || this.count >= this.max) return;
     const text = previewText(event);
     const delta = textDelta(this.previous, text).trim();
     if (!delta) return;

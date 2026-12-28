@@ -1,7 +1,11 @@
 import "./environment";
 import { testNativeCursor } from "./nativeCursor";
+import { testImLocal } from "./imLocal";
 import { strict as assert } from "node:assert";
-import { mkdtempSync, rmSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { CursorHistory } from "../mobile/cursorHistory";
+import { TaskFlow } from "../tasks/TaskFlow";
+import { mkdtempSync, rmSync, mkdirSync, readFileSync, writeFileSync, readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
@@ -153,7 +157,10 @@ async function testLocalCodex() {
   const calls: string[] = [];
   const replies: object[] = [];
   const turn = { id: "turn", items: [], status: "inProgress" };
+  let released = 0;
   Object.assign(rpc, {
+    openWriter: () => rpc,
+    finishWriter: async () => { released++; },
     write: (msg: object) => replies.push(msg),
     call: async (method: string) => {
       calls.push(method);
@@ -195,6 +202,7 @@ async function testLocalCodex() {
   rpc.onEvent!({ method: "turn/completed", params: { ...ids, turn: { ...turn, status: "completed",
     items: [{ type: "agentMessage", id: "a", text: "第一步完成" }] } } });
   assert.equal((await task).text, "第一步完成");
+  assert.equal(released, 1);
   await local.switch((await local.view()).revision);
   let session = "";
   const frames: View[] = [];
@@ -216,6 +224,7 @@ async function testLocalCodex() {
   assert.equal(calls.at(-1), "turn/interrupt");
   rpc.onEvent!({ method: "turn/completed", params: { ...ids, turn: { ...turn, status: "interrupted" } } });
   assert.match((await next).text, /已停止/);
+  assert.equal(released, 2);
   let submitted = 0;
   const previous = { id: "old", status: "completed", items: [
     { type: "userMessage", content: [{ type: "text", text: "again" }] }
@@ -236,6 +245,7 @@ async function testLocalCodex() {
   });
   const receipt = await local.send((await local.view(true)).revision, "again", {});
   assert.equal(receipt.metadata?.status, "queued");
+  assert.equal(released, 3);
   assert.equal(receipt.metadata?.after, previous.id);
   const waiting: Task = { id: "task", target: "codex:local", session: thread.id, title: thread.name, prompt: "again",
     at: Date.now(), status: "queued", text: receipt.text, queue: { after: previous.id, since: Date.now(), digest: promptDigest("again") } };
@@ -272,11 +282,194 @@ async function testLocalCodex() {
   console.log("mobile: local Codex sessions, progress, answers, approvals and stop passed");
 }
 
+async function testProjectHandoff(root: string) {
+  const one = join(root, "work", "api");
+  const two = join(root, "home", "api");
+  for (const dir of [one, two]) mkdirSync(dir, { recursive: true });
+  const reader = new CodexRpc("unused");
+  const local = new LocalCodex(reader);
+  const account = [{ id: "aa", cwd: one }, { id: "bb", cwd: two }, { id: "cc", cwd: one }];
+  const writers: CodexRpc[] = [];
+  const closed: CodexRpc[] = [];
+  const starts: string[] = [];
+  let fail = false;
+  Object.assign(reader, {
+    call: async (method: string) => {
+      if (method === "thread/list") return { data: account };
+      if (method === "thread/turns/list") return { data: [] };
+      throw new Error("reader tried to write: " + method);
+    },
+    openWriter: () => {
+      const writer = new CodexRpc("unused");
+      writers.push(writer);
+      Object.assign(writer, {
+        finishWriter: async () => { closed.push(writer); },
+        call: async (method: string, p: { cwd: string }) => {
+          if (method === "thread/start") starts.push(p.cwd);
+          if (method === "thread/start" || method === "thread/resume") return { thread: { id: "created", cwd: two } };
+          if (method !== "turn/start") throw new Error(method);
+          if (fail) throw new Error("turn failed");
+          setImmediate(() => writer.onEvent!({ method: "turn/completed", params: { threadId: "created",
+            turn: { id: "run", status: "completed", items: [{id: "answer", type: "agentMessage", text: "完成"}] } } }));
+          return { turn: { id: "run" } };
+        }
+      });
+      return writer;
+    }
+  });
+  const rows = await local.sessions();
+  const a = rows[0]!.projectKey!;
+  const b = rows[1]!.projectKey!;
+  assert.ok(a && b && a !== b);
+  assert.equal(a, rows[2]!.projectKey);
+  assert.notEqual(rows[0]!.projectLabel, rows[1]!.projectLabel);
+  const blank = await local.view();
+  await assert.rejects(local.switch(blank.revision, two), /列表已过期/);
+  await assert.rejects(local.switch(blank.revision, "project:" + sha(root)), /项目已失效/);
+  await local.switch(blank.revision, a);
+  const prior = await local.view();
+  await local.switch(prior.revision, b);
+  const draft = await local.view();
+  assert.equal(draft.projectKey, b);
+  assert.equal(draft.session, "");
+  assert.notEqual(draft.revision, prior.revision);
+  await assert.rejects(local.send(prior.revision, "过期草稿", {}), /重新确认/);
+  assert.equal(writers.length, 0);
+  assert.equal((await local.send(draft.revision, "新任务", {})).text, "完成");
+  assert.deepEqual(starts, [two]);
+  assert.equal(closed[0], writers[0]);
+  const after = await local.view(true);
+  assert.equal(after.session, "created");
+  assert.equal(after.projectKey, undefined);
+  fail = true;
+  await assert.rejects(local.send(after.revision, "继续", {}), /turn failed/);
+  assert.equal(closed.length, 2);
+  assert.notEqual(closed[0], closed[1]);
+  await local.switch((await local.view()).revision, b);
+  account.splice(1, 1);
+  await assert.rejects(local.send((await local.view()).revision, "项目已移除", {}), /项目已失效/);
+  assert.equal(writers.length, 2);
+  console.log("mobile: isolated writers, scoped new chats, stale project and draft guards passed");
+}
+
+async function testQueuedHistory() {
+  const rpc = new CodexRpc("mock");
+  const local = new LocalCodex(rpc);
+  const thread = { id: "history", cwd: process.cwd() };
+  const make = (id: string, prompt = "other", status = "completed") => ({
+    id, status, items: [{ type: "userMessage", content: [{ type: "text", text: prompt }] },
+      { type: "agentMessage", text: "reply-" + id }]
+  });
+  const old = make("boundary", "again");
+  const pending = make("mine", "again", "inProgress");
+  const other = Array.from({ length: 15 }, (_, i) => make("other-" + i));
+  let rows = [make("latest", "again"), ...other, pending, old];
+  let badCursor = false;
+  const pages: number[] = [];
+  Object.assign(rpc, { call: async (method: string, params: { limit: number; cursor?: string }) => {
+    if (method === "thread/list") return { data: [thread] };
+    assert.equal(method, "thread/turns/list");
+    const from = Number(params.cursor ?? 0), end = from + params.limit;
+    pages.push(from);
+    return { data: rows.slice(from, end), nextCursor: badCursor ? "6" : end < rows.length ? String(end) : null };
+  } });
+  await local.sessions();
+  await local.switch((await local.view()).revision, thread.id);
+  const page = await local.historyPage(thread.id, "");
+  assert.equal(page.rows[0]!.text, "reply-latest");
+  assert.equal(page.rows.length, 6);
+  assert.equal(page.next, "6");
+  const older = await local.historyPage(thread.id, page.next);
+  assert.equal(older.rows[0]!.text, "reply-other-5");
+  await assert.rejects(local.historyPage("not-selected", ""));
+  assert.equal(await local.desktopHistory(JSON.stringify(["remote",thread.id]),""),undefined);
+  assert.equal((await local.desktopHistory(JSON.stringify(["local",thread.id]),""))?.rows[0]?.text,"reply-latest");
+  assert.equal(local.selectedSession,thread.id);
+  const published: string[] = [];
+  local.onView = view => published.push(view.text);
+  const task: Task = { id: "phone", target: "codex:local", session: thread.id, title: "test", prompt: "again",
+    status: "queued", at: Date.now(), text: "", queue: { after: old.id, since: Date.now(), digest: promptDigest("again") } };
+  pages.length = 0;
+  const tracking = (await local.follow(task))!;
+  assert.deepEqual(pages, [0, 6, 12]);
+  assert.deepEqual(published, ["reply-latest"]);
+  assert.equal(tracking.queue?.turn, pending.id);
+  assert.equal(tracking.text, "reply-mine");
+  rows = [make("different", "again"), ...other, old];
+  const missing = (await local.follow(tracking))!;
+  assert.ok(missing.queue?.missingSince);
+  assert.equal(missing.status, "tracking");
+  assert.equal(await local.follow(missing), undefined);
+  const lost = (await local.follow({ ...missing, queue: { ...missing.queue!, missingSince: Date.now() - 31000 } }))!;
+  assert.equal(lost.status, "interrupted");
+  assert.equal(lost.queue, undefined);
+  rows.splice(-1, 0, make("mine", "again"));
+  // A service restart reloads this task from SQLite, including its pinned turn ID.
+  const restored = JSON.parse(JSON.stringify(missing)) as Task;
+  restored.queue!.since = Date.now() - 3601000;
+  const done = (await new LocalCodex(rpc).follow(restored))!;
+  assert.equal(done.status, "done");
+  assert.equal(done.text, "reply-mine");
+  assert.equal(done.queue, undefined);
+  rows.splice(-2, 1, pending);
+  const expired = (await local.follow(restored))!;
+  assert.equal(expired.status, "interrupted");
+  assert.equal(expired.queue, undefined);
+  badCursor = true;
+  await assert.rejects(local.follow(task), /游标重复/);
+  console.log("mobile: paginated Codex history, pinned turn, gap recovery and stuck cursor passed");
+}
+
+async function testTimeline(dir: string) {
+  const flow = new TaskFlow();
+  const update = { phase: "working" as const, text: "step", content: "答案", display: "› 检查\n\n答案" };
+  assert.equal(flow.progress(update)?.text, update.display);
+  assert.equal(flow.progress(update), undefined);
+  const final = flow.finish({text:"答案完成", metadata:{status:"delivered"}});
+  assert.equal(final.reply, "答案完成");
+  assert.equal(final.text, "› 检查\n\n答案完成");
+  assert.equal(final.status, "done");
+  assert.equal(flow.progress(update), undefined);
+  const corrected = new TaskFlow();
+  corrected.progress(update);
+  assert.equal(corrected.finish({text:"修订后"}).text, "› 检查\n\n修订后");
+  assert.equal(new TaskFlow().finish({text:"确认？"}).status, "question");
+  assert.equal(new TaskFlow().finish({text:"撤回",metadata:{stopped:true}}).status, "stopped");
+  assert.equal(new TaskFlow().fail(new Error("ghp_123456789abcd")).reply, "[REDACTED_TOKEN]");
+
+  const file = join(dir,"demo.jsonl");
+  const chat = Array.from({length:9}, (_, i) => [
+    {role:"user",timestamp:1700000000+i,message:{content:[{type:"text",text:"<user_query>问题"+i+"</user_query>"}]}},
+    {role:"assistant",message:{content:[{type:"thinking",text:"hidden"},{type:"tool_use",name:"Read",input:"private"},
+      {type:"text",text:"测试".repeat(6000)+i}]}},
+    {type:"turn_ended"}
+  ].map(row => JSON.stringify(row)).join("\n"));
+  writeFileSync(file,chat.join("\n")+"\n");
+  const h = new CursorHistory("demo - Cursor"), row = {file,id:"demo",title:"test",time:1};
+  const recent = await h.page(row,"");
+  assert.equal(recent.rows.length,6);
+  assert.ok(recent.next);
+  const all = recent.rows.concat((await h.page(row,recent.next)).rows);
+  assert.equal(all.length,9);
+  for (const [i, entry] of all.entries()) {
+    assert.equal(entry.prompt,"问题"+(8-i));
+    assert.equal(entry.at,(1700000008-i)*1000);
+    assert.equal(entry.steps,"› 读取文件");
+    assert.equal(entry.text,"测试".repeat(6000)+(8-i));
+  }
+  await assert.rejects(h.page(row,"-1"));
+  console.log("mobile: shared timeline and paginated public Cursor history across byte boundaries passed");
+}
+
 async function test() {
+  await testImLocal();
   await testNativeCursor();
   await testQuestionSnapshot();
   await testLocalCodex();
+  await testQueuedHistory();
   const tmp = mkdtempSync(join(tmpdir(), "courier-mobile-"));
+  await testProjectHandoff(tmp);
+  await testTimeline(tmp);
   const db = new MobileStore(tmp);
   await testQuestions(db);
   assert.equal(mobileAddress({}), undefined);
@@ -304,9 +497,11 @@ async function test() {
   const withoutCert = new WebSocket(url, tls);
   try {
     assert.equal((await once(withoutCert, "close"))[0], 4003);
-    const connect = () => {
-      const socket = new WebSocket(url, { ...tls, key: phone.private, cert: phone.cert });
-      const events: Array<{ type: string; code?: string; replay?: boolean; task?: Task }> = [];
+    const connect = (since = 0) => {
+      const socket = new WebSocket(url + "?since=" + since, { ...tls, key: phone.private, cert: phone.cert });
+      const events: Array<{ type: string; code?: string; replay?: boolean; task?: Task; seq?: number;
+        id?: string; accepted?: boolean; data?: string; done?: boolean; path?: string; offset?: number;
+        diff?: string; files?: {key:string}[]; rows?: {prompt:string}[]; features?: string[] }> = [];
       socket.on("message", data => events.push(JSON.parse(data.toString())));
       const get = async (type: string, status?: string) => {
         for (let i = 0; i < 120; i++) {
@@ -328,8 +523,64 @@ async function test() {
     assert.equal(db.approve(token, "invalid"), false);
     assert.equal(db.approve(token, code!), true);
     assert.equal(db.approve(token, code!), false);
-    await first.get("ready");
+    assert.deepEqual((await first.get("ready")).features, ["history","receipts","delta","files","codexProjects"]);
     await first.get("view");
+    await first.get("synced");
+    const file = {type:"file",id:randomUUID()};
+    const upload = { ...file,op:"upload",name:"demo.png",data:Buffer.from("123").toString("base64") };
+    for (const name of ["../bad","C:\\bad",".env","file:stream","dir/file","nul.txt"]) {
+      first.send({...upload,name});
+      assert.equal((await first.get("error")).id, file.id);
+    }
+    first.send(upload);
+    assert.equal((await first.get("file")).offset,3);
+    first.send({...upload,offset:4,done:true});
+    await first.get("error");
+    assert.deepEqual(readdirSync(join(tmp,"inbox")),[]);
+    first.send(upload);
+    await first.get("file");
+    first.send({...upload,offset:3,done:true});
+    const complete = await first.get("file");
+    assert.equal(readFileSync(complete.path!, "utf8"),"123123");
+    const data = Buffer.alloc(290000, 42);
+    mkdirSync(join(tmp,"shared"));
+    writeFileSync(join(tmp,"shared","test.apk"),data);
+    first.send({...file,op:"list"});
+    const key = (await first.get("file")).files![0]!.key;
+    const download = {...file,op:"download",key};
+    first.send({...download,key:"../mobile.sqlite"});
+    await first.get("error");
+    first.send(download);
+    const a = await first.get("file");
+    assert.equal(a.done,false);
+    first.send({...download,offset:a.offset});
+    const b = await first.get("file");
+    assert.equal(b.done,true);
+    assert.deepEqual(Buffer.concat([a,b].map(e=>Buffer.from(e.data!, "base64"))),data);
+    const root = process.env.COURIER_MOBILE_DIFF_ROOT;
+    try {
+      delete process.env.COURIER_MOBILE_DIFF_ROOT;
+      first.send({...file,op:"diff"});
+      await first.get("error");
+      const repo = join(tmp,"repo");
+      mkdirSync(repo);
+      const git = (...args:string[]) => execFileSync("git",args,{cwd:repo, windowsHide:true,stdio:"ignore"});
+      git("init","-q");
+      for (const name of ["code.txt",".env"]) writeFileSync(join(repo,name),"old\n");
+      git("add","-f","code.txt",".env");
+      git("-c","user.name=Test","-c","user.email=test@example.invalid","-c","commit.gpgSign=false",
+        "-c","core.hooksPath="+join(repo,"nohooks"),"commit","-qm","base");
+      writeFileSync(join(repo,"code.txt"),"new ghp_123456789abcd\n");
+      writeFileSync(join(repo,".env"),"not-visible\n");
+      process.env.COURIER_MOBILE_DIFF_ROOT = repo;
+      first.send({...file,op:"diff"});
+      const patch = (await first.get("file")).diff!;
+      assert.match(patch,/new \[REDACTED_TOKEN\]/);
+      assert.doesNotMatch(patch,/not-visible|\.env|ghp_/);
+    } finally {
+      if (root === undefined) delete process.env.COURIER_MOBILE_DIFF_ROOT;
+      else process.env.COURIER_MOBILE_DIFF_ROOT = root;
+    }
     const send = { type: "send", target: w.target, revision, id: randomUUID(), text: "hello" };
     first.send({ ...send, revision: sha("stale") });
     await first.get("error");
@@ -340,6 +591,14 @@ async function test() {
     first.send(send);
     await first.get("task", "done");
     assert.equal(sends, 1);
+    first.send({type:"history",target:w.target,session:"wrong",id:randomUUID()});
+    await first.get("error");
+    first.send({type:"history",target:w.target,session:"a",id:randomUUID()});
+    assert.equal((await first.get("history")).rows![0]!.prompt,"hello");
+    first.send({type:"receipt",id:send.id});
+    assert.equal((await first.get("task","done")).replay,true);
+    first.send({type:"receipt",id:randomUUID()});
+    assert.equal((await first.get("receipt")).accepted,false);
     first.socket.close();
     for (let i = 0; i < 40; i++) {
       db.save({ ...db.task(send.id)!, id: randomUUID(), text: "长回复".repeat(30000) });
@@ -352,6 +611,19 @@ async function test() {
       assert.equal(event.replay, true);
       assert.equal(event.task?.text.length, 90000);
     }
+    const since = (await second.get("synced")).seq!;
+    const saved = db.task(send.id)!;
+    const next = db.save({...saved,id:randomUUID(),text:"new"});
+    const resumed = connect(since);
+    await resumed.get("ready");
+    assert.equal((await resumed.get("task")).seq,next);
+    assert.equal((await resumed.get("synced")).seq,next);
+    for (let i = 0; i < 201; i++) db.save({...saved,id:randomUUID()});
+    assert.equal(db.task(send.id),undefined);
+    resumed.send(send);
+    assert.equal((await resumed.get("receipt")).accepted,true);
+    assert.equal(sends,1);
+    resumed.socket.close();
     db.revoke(pin);
     const closed = once(second.socket, "close");
     second.send({ ...send, id: randomUUID() });

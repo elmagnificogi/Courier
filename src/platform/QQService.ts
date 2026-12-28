@@ -4,7 +4,9 @@ import { join } from "node:path";
 import { createPrivateKey, createPublicKey, sign, verify } from "node:crypto";
 import { config } from "../config";
 import { logger } from "../logger";
+import { enqueueUserTask } from "./userTaskQueue";
 import { AgentProgressEvent } from "../types";
+import { cdpOnly } from "./localIm";
 import { CommandRouter } from "./CommandRouter";
 import { noIdeMessage, menuText, QuickMenu } from "./quickMenu";
 import { finalDisplay, previewText, textDelta, TextProgress } from "./liveReply";
@@ -342,6 +344,8 @@ export class QQService {
       return;
     }
     try {
+      if (!await this.router.refreshIde(channelId)) return send(noIdeMessage);
+      if (this.router.isLocal(channelId)) return send(cdpOnly);
       let reply = "";
       for (let index = 0; index < items.length; index += 1) {
         const item = items[index];
@@ -434,37 +438,9 @@ export class QQService {
   }
 
   private async enqueuePrivateJob(openId: string, msgId: string, job: () => Promise<void>): Promise<void> {
-    const depth = (this.privateQueueDepth.get(openId) ?? 0) + 1;
-    this.privateQueueDepth.set(openId, depth);
-    if (depth > 1) {
-      await this.sendPrivate(
-        openId,
-        `已收到，前面还有 ${depth - 1} 个任务在跑，会按顺序单独回复，不会混在一起。`,
-        msgId
-      );
-    }
-    const previous = this.privateRelayQueue.get(openId) ?? Promise.resolve();
-    const run = previous.catch(() => undefined).then(async () => {
-      try {
-        await job();
-      } finally {
-        const left = Math.max(0, (this.privateQueueDepth.get(openId) ?? 1) - 1);
-        if (left === 0) {
-          this.privateQueueDepth.delete(openId);
-        } else {
-          this.privateQueueDepth.set(openId, left);
-        }
-      }
+    return enqueueUserTask(this.privateRelayQueue, this.privateQueueDepth, openId, job, async ahead => {
+      await this.sendPrivate(openId, `已收到，前面还有 ${ahead} 个任务在跑，会按顺序单独回复，不会混在一起。`, msgId);
     });
-    this.privateRelayQueue.set(
-      openId,
-      run.finally(() => {
-        if (this.privateRelayQueue.get(openId) === run) {
-          this.privateRelayQueue.delete(openId);
-        }
-      })
-    );
-    await run;
   }
 
   private async relayPrivateStream(

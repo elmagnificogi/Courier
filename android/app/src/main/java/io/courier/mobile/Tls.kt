@@ -44,7 +44,7 @@ private class PhoneKey : X509ExtendedKeyManager() {
 
 private val key by lazy { PhoneKey() }
 
-fun secureClient(endpoint: Endpoint): OkHttpClient {
+fun secureClient(endpoint: Endpoint, relay: RelayRoute? = null): OkHttpClient {
     val trust = object : X509TrustManager {
         override fun checkClientTrusted(chain: Array<out X509Certificate>?, type: String?) { throw CertificateException() }
         override fun checkServerTrusted(chain: Array<out X509Certificate>?, type: String?) {
@@ -56,10 +56,12 @@ fun secureClient(endpoint: Endpoint): OkHttpClient {
     }
     val tls = SSLContext.getInstance("TLS").apply { init(arrayOf<KeyManager>(key), arrayOf<TrustManager>(trust), null) }
     return OkHttpClient.Builder()
+        .apply { if (relay != null) socketFactory(RelaySockets(relay)) }
         .sslSocketFactory(tls.socketFactory, trust)
         .hostnameVerifier { host, session ->
-            host == endpoint.host && session.peerCertificates.firstOrNull()?.let { pinOf(it.encoded) } == endpoint.pin
+            host == (relay?.host ?: endpoint.host) && session.peerCertificates.firstOrNull()?.let { pinOf(it.encoded) } == endpoint.pin
         }
         .proxy(Proxy.NO_PROXY).followRedirects(false).followSslRedirects(false)
-        .pingInterval(18, TimeUnit.SECONDS).connectTimeout(8, TimeUnit.SECONDS).build()
+        .retryOnConnectionFailure(false)
+        .pingInterval(9, TimeUnit.SECONDS).connectTimeout(4, TimeUnit.SECONDS).build()
 }

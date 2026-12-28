@@ -1,5 +1,6 @@
 import { createServer, IncomingMessage, ServerResponse } from "node:http";
 import { config, enabledAdapterNames } from "../config";
+import { imStatus } from "../platform/localIm";
 import { autoIde } from "../cdp/AutoIde";
 import { logger } from "../logger";
 import { CommandRouter } from "../platform/CommandRouter";
@@ -77,6 +78,7 @@ export function startHealthServer(): void {
           service: "courier",
           backend: config.bridgeBackendMode,
           ide: autoIde.current,
+          im: imStatus(autoIde.current),
           adapters: enabledAdapterNames()
         })
       );

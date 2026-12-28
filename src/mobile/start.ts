@@ -4,24 +4,34 @@ import { logger } from "../logger";
 
 export function startMobile() {
   if (config.bridgeBackendMode !== "cdp") return;
-  let current: { host: string; close: () => void } | undefined;
+  let current: Awaited<ReturnType<typeof import("./server").serveMobile>> | undefined;
   let store: import("./store").MobileStore | undefined;
   let lastError = "";
   const reconcile = async () => {
     const enabled = existsSync("artifacts/mobile/enabled");
-    if (!enabled && !current) return;
+    if (!enabled) {
+      current?.close();
+      current = undefined;
+      return;
+    }
     const { mobileAddress, MobileStore, port } = await import("./store");
-    const host = enabled ? mobileAddress() : undefined;
-    if (current && current.host !== host) { current.close(); current = undefined; }
-    if (!enabled || current) return;
-    if (!host) throw new Error("等待 ZeroTier 地址。多个地址时请设置 COURIER_MOBILE_IP。");
-    if (!Number.isInteger(port) || port < 1024 || port > 65535) throw new Error("手机端口无效。");
+    const { readRelay } = await import("./relay");
+    const host = mobileAddress() ?? "";
+    let relay;
+    let problem: unknown;
+    try { relay = readRelay("artifacts/mobile/relay.json"); }
+    catch (error) { problem = error; }
+    if (!current && !host && !relay) throw problem ?? new Error("等待 ZeroTier 地址或中转配置。");
     if (!store) { store = new MobileStore(); store.interrupt(); }
-    const { serveMobile } = await import("./server");
-    const listener = await serveMobile(store, host, port);
-    current = { host, close: listener.close };
+    if (!current) {
+      const { serveMobile } = await import("./server");
+      current = await serveMobile(store, "", 0);
+    }
+    const valid = Number.isInteger(port) && port >= 1024 && port <= 65535;
+    await current.paths.configure(valid ? host : "",port,relay);
+    if (!valid) throw new Error("手机直连端口无效。");
+    if (problem) throw problem;
     lastError = "";
-    logger.info({ host, port }, "Courier 手机接入已就绪");
   };
   const check = () => {
     void reconcile().catch(error => {

@@ -80,4 +80,8 @@ class ProtocolTest {
         assertTrue(Pc(endpoint.copy(pin = "c".repeat(64))).tasks.isEmpty())
         assertTrue(runCatching { pc.update(obj("type" to "ready", "pin" to "c".repeat(64), "v" to 1)) }.isFailure)
     }
+    @Test fun copyOnlyCompleteCodeBlocksWithoutFenceOrLanguage() {
+        val source = "示例\n```kt\n  val x = 1\n```\n~~~\n中文\n~~~\n```\n未完成"
+        assertEquals(listOf("  val x = 1", "中文"), codeBlocks(source))
+    }
 }

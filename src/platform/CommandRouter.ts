@@ -1,12 +1,15 @@
+import type { WindowInfo } from "../mobile/desktop";
+import { LocalChat, LocalSource, imSource, preferredLocal, cdpOnly } from "./localIm";
 import { autoIde } from "../cdp/AutoIde";
 import { BridgeService } from "../bridge/BridgeService";
-import { BridgeMode, SendPromptOptions } from "../types";
+import { BridgeMode, BridgeResponse, SendPromptOptions } from "../types";
+import { TaskFlow } from "../tasks/TaskFlow";
 import { ChatStateStore } from "../telegram/ChatStateStore";
 import { TextSecurityGuard } from "../security/TextSecurityGuard";
 import { config, IdeTarget, ideDisplayName, ideSupportsDebugMode } from "../config";
 import { buildMultiChoiceRelayPrompt, buildSingleChoiceRelayPrompt, chooseUsageText } from "./choosePrompt";
-import { canRunWithoutIde, mainMenu, menuText, noIdeMessage, prepareImInput, QuickMenu } from "./quickMenu";
-import { randomInt } from "node:crypto";
+import { canRunWithoutIde, mainMenu, menu, menuText, noIdeMessage, prepareImInput, QuickMenu } from "./quickMenu";
+import { createHash, randomInt } from "node:crypto";
 import { inspectIde, launchIde, resolveLaunchIde } from "./IdeLauncher";
 import { ProgressPump } from "./liveReply";
 import { SessionMenu, sessionCommand } from "./sessionMenu";
@@ -30,8 +33,25 @@ function canForceClose(channelId: string): boolean {
 }
 
 export class CommandRouter {
-  private readonly bridge = new BridgeService();
-  private readonly sessions = new SessionMenu(this.bridge);
+  private readonly local = new Map<string, LocalChat>();
+  private readonly sessions: SessionMenu;
+  constructor(private readonly bridge = new BridgeService(), private readonly source?: LocalSource) {
+    this.sessions = new SessionMenu(bridge, id => this.local.get(id));
+  }
+
+  private provider(channel: string) {
+    // No implicit expansion of filesystem/session access for the HTTP endpoint or email.
+    return config.bridgeBackendMode === "cdp" && /^(?:qq|qq-group|wecom|wecom-aibot|wecom-aibot-group|wechat|feishu|discord|telegram):/.test(channel)
+      ? this.source ?? imSource : undefined;
+  }
+
+  isLocal(channel: string) { return this.local.has(channel); }
+
+  private resetSession(channel: string) {
+    this.sessions.clear(channel);
+    this.lastPromptByChannel.delete(channel);
+    this.stateStore.clearLastExchange(this.channelKeyToNumber(channel));
+  }
   private readonly switching = new Set<string>();
   private readonly stateStore = new ChatStateStore();
   private readonly lastPromptByChannel = new Map<string, { prompt: string; at: number }>();
@@ -65,6 +85,7 @@ export class CommandRouter {
   ): Promise<string> {
     const ide = await this.refreshIde(channelId);
     if (!ide) return noIdeMessage;
+    if (this.isLocal(channelId)) return cdpOnly;
     const prompt = String(options?.prompt ?? "").trim();
     const injectOptions: { autoSubmit: false; fileName?: string; mimeType?: string } = { autoSubmit: false };
     if (options?.fileName) {
@@ -98,12 +119,29 @@ export class CommandRouter {
   }
 
   async refreshIde(channelId: string): Promise<IdeTarget | null> {
-    if (!this.ideByChannel.has(channelId)) await autoIde.refresh();
+    if (this.ideByChannel.has(channelId) || this.isLocal(channelId)) return this.currentIde(channelId);
+    const source = this.provider(channelId);
+    const [rows] = await Promise.all([source?.windows(), autoIde.refresh()]);
+    // Recheck after asynchronous discovery. A concurrent target command wins.
+    if (source && rows && !this.isLocal(channelId) && !this.ideByChannel.has(channelId)) {
+      const info = preferredLocal(rows, autoIde.current);
+      if (info && !this.pendingAttachmentByChannel.has(channelId) && !this.activeRequestByChannel.has(channelId))
+        this.local.set(channelId, new LocalChat(info, source));
+    }
     return this.currentIde(channelId);
   }
 
   async mainMenu(channelId: string): Promise<QuickMenu> {
-    return mainMenu(await this.refreshIde(channelId));
+    const result = mainMenu(await this.refreshIde(channelId));
+    const chat = this.local.get(channelId);
+    if (chat) {
+      result.title = "Courier · " + chat.label;
+      result.description = chat.info.ide === "codex"
+        ? "点「切换会话」继续已有对话。点「新对话位置」可在当前项目或 Courier 工作目录另开对话。"
+        : "无需调试。点「切换会话」选择 Cursor 标签，查看历史记录时只能阅读。";
+      if (chat.info.target === "codex:local") result.buttons[0] = { label: "新对话位置", input: "新对话位置" };
+    }
+    return result;
   }
 
   async prepareImInput(channelId: string, text: string): Promise<string | QuickMenu> {
@@ -111,9 +149,31 @@ export class CommandRouter {
     const command = sessionCommand(text.trim());
     if (command) {
       if (!current) return mainMenu(null);
-      return command.startsWith("/sessions") ? this.sessions.page(channelId, current, command) : command;
+      if (!command.startsWith("/sessions")) return command;
+      try { return await this.sessions.page(channelId, current, command); }
+      catch {
+        return menu("切换会话", "无法列出当前会话，请检查窗口或本机接口。", ["切换已有窗口", "返回菜单"]);
+      }
     }
-    const value = await prepareImInput(current, this.bridge, text);
+    const chat = this.local.get(channelId);
+    if (text.trim() === "新对话位置") {
+      if (chat?.info.target !== "codex:local") return this.mainMenu(channelId);
+      return menu(chat.label, "先通过「切换会话」选中项目。新对话会在下一条任务发送时创建，原对话保留。",
+        ["本项目新对话", "默认新对话", "切换会话", "返回菜单"]);
+    }
+    if (text.trim() === "本项目新对话") return "/newchat here";
+    if (text.trim() === "默认新对话") return chat?.info.target === "codex:local" ? "/newchat" : this.mainMenu(channelId);
+    if (chat && ["当前提问", "回答选项", "/question"].includes(text.trim())) {
+      return chat.questionMenu().catch(() => menu(chat.label, "无法读取当前提问，请重新选择窗口。", ["切换已有窗口", "返回菜单"]));
+    }
+    if (chat && text.trim() === "更多操作") {
+      return menu(chat.label, "取消等待不会终止桌面任务。需要切换模型或发送附件时请先选择 CDP 窗口。",
+        ["上条回复", "当前提问", chat.info.ide === "cursor" ? "还原窗口" : "当前窗口", "取消等待", "停止任务", "返回菜单"]);
+    }
+    const value = await prepareImInput(current, { routedTargets: () => this.targets(channelId) }, text);
+    if (chat && typeof value !== "string" && value.home) return this.mainMenu(channelId);
+    if (chat && typeof value === "string" && chat.hasQuestion && /^\/choose(?:\s|$)/.test(value))
+      return value.replace(/^\/choose/, "/pick");
     if (!current && typeof value === "string" && !value.startsWith("/")) return mainMenu(null);
     if (typeof value !== "string" || !/^\/(?:re)?launch(?:\s|$)/.test(value)) return value;
     const resolved = resolveLaunchIde(value.replace(/^\/(?:re)?launch/, ""), current ?? config.bridgeIdeTarget);
@@ -135,12 +195,21 @@ export class CommandRouter {
     };
   }
 
-  async handleImText(channelId: string, text: string): Promise<string> {
+  async handleImText(channelId: string, text: string, options?: SendPromptOptions): Promise<string> {
     const input = await this.prepareImInput(channelId, text);
-    return typeof input === "string" ? this.handle(channelId, input) : menuText(input);
+    return typeof input === "string" ? this.handle(channelId, input, options) : menuText(input);
   }
 
   async handle(channelId: string, text: string, options?: SendPromptOptions): Promise<string> {
+    try {
+      return await this.dispatch(channelId, text, options);
+    } catch (error) {
+      if (!this.isLocal(channelId)) throw error;
+      return TextSecurityGuard.sanitizeOutbound(error instanceof Error ? error.message : "本机操作失败，请重新选择窗口。");
+    }
+  }
+
+  private async dispatch(channelId: string, text: string, options?: SendPromptOptions): Promise<string> {
     const value = text.trim();
     if (!value) {
       return "消息为空。";
@@ -149,6 +218,17 @@ export class CommandRouter {
     const target = await this.refreshIde(channelId);
     if (!target && !canRunWithoutIde(value)) return noIdeMessage;
     const ide = target ?? config.bridgeIdeTarget;
+    const chat = this.local.get(channelId);
+    if (/^\/(?:pick|answer|submit|stop|restore|question)(?:\s|$)/.test(value) || (chat?.hasQuestion && /^\/choose(?:\s|$)/.test(value))) {
+      if (!chat) return "此操作需要本机入口，请用 /targets 选择 Codex 本机会话或 Cursor 本机窗口。";
+      if (value === "/question") return chat.describe(value);
+      return chat.control(value);
+    }
+    if (chat) {
+      if (/^\/(?:mode|usage|context|attach)/.test(value)) return cdpOnly;
+      if (value === "/last" || value === "/diag" || value === "/target" || (value === "/progress" && !this.progressByChannel.has(channelId)))
+        return TextSecurityGuard.sanitizeOutbound(await chat.describe(value));
+    }
     if (this.switching.has(channelId)) return "正在切换会话，请等切换结果返回后再发送。";
     if (/^\/sessions(?:\s|$)/.test(value)) {
       return menuText(await this.sessions.page(channelId, ide, value));
@@ -190,7 +270,14 @@ export class CommandRouter {
       }
       return TextSecurityGuard.sanitizeOutbound(await this.bridge.switchMode(mode, ide));
     }
-    if (value === "/newchat") {
+    if (value === "/newchat" || value === "/newchat here") {
+      const sameProject = value === "/newchat here";
+      if (sameProject && chat?.info.target !== "codex:local") return "请先选择 Codex 本机会话。";
+      if (chat) {
+        const message = await chat.change(undefined, sameProject);
+        this.resetSession(channelId);
+        return message;
+      }
       this.sessions.clear(channelId);
       // Allow raw output so diagnostic fields (e.g., new chat candidates) are visible to the user
       return await this.bridge.newChat(ide);
@@ -240,7 +327,12 @@ export class CommandRouter {
       return await this.bridge.diagnostics(ide);
     }
     if (value === "/chats" || value === "/targets") {
-      return TextSecurityGuard.sanitizeOutbound(await this.bridge.listChats(ide));
+      if (!this.provider(channelId)) return TextSecurityGuard.sanitizeOutbound(await this.bridge.listChats(ide));
+      const targets = await this.targets(channelId);
+      if (!targets.length) return noIdeMessage;
+      const lines = targets.map((row, i) =>
+        (i + 1) + ". " + ideDisplayName(row.ide) + " · " + row.title + (row.ide === ide && (row.pinned || row.onlyWindow) ? "（当前）" : ""));
+      return TextSecurityGuard.sanitizeOutbound([...lines, "发送 /target 序号 选择，/target auto 恢复自动选择。"].join("\n"));
     }
     if (value.startsWith("/target")) {
       return await this.handleTarget(channelId, value);
@@ -298,7 +390,8 @@ export class CommandRouter {
   }
 
   private async handleChoose(channelId: string, text: string, ide: IdeTarget, options?: SendPromptOptions): Promise<string> {
-    const latest = (await this.bridge.latestResponse(ide))
+    const chat = this.local.get(channelId);
+    const latest = (chat ? await chat.describe("/last") : await this.bridge.latestResponse(ide))
       ?? this.stateStore.getLastDelivered(this.channelKeyToNumber(channelId))?.text;
     if (!latest) {
       return "当前没有待回答的助手问题。可先发送 /last 查看上一条回复。";
@@ -326,6 +419,8 @@ export class CommandRouter {
   }
 
   private async relayPrompt(channelId: string, prompt: string, ide: IdeTarget, options?: SendPromptOptions): Promise<string> {
+    const chat = this.local.get(channelId);
+    if (chat?.busy || (chat && this.activeRequestByChannel.has(channelId))) return "当前任务仍在执行，请用 /progress 查看进度。";
     const attachment = this.pendingAttachmentByChannel.get(channelId);
     if (attachment && attachment.ide !== ide && Date.now() - attachment.createdAt <= 15 * 60_000) {
       return `附件已放进 ${ideDisplayName(attachment.ide)}。请切回原窗口，或用 /clearqueue 清理后再发送。`;
@@ -335,7 +430,8 @@ export class CommandRouter {
       return policy.reason ?? "已被安全策略拦截。";
     }
     const requestId = this.nextRequestId++;
-    const startedAt = Date.now();
+    const flow = new TaskFlow();
+    const startedAt = flow.startedAt;
     this.lastPromptByChannel.set(channelId, { prompt, at: startedAt });
     this.stateStore.recordPrompt(this.channelKeyToNumber(channelId), prompt, startedAt);
     this.activeRequestByChannel.set(channelId, requestId);
@@ -352,25 +448,32 @@ export class CommandRouter {
     }
     const pump = options?.onProgress ? new ProgressPump(options.onProgress) : null;
     try {
-      const relayOptions: SendPromptOptions = { signal: controller.signal };
-      if (pump) {
-        relayOptions.onProgress = (event) => {
+      let result: BridgeResponse | undefined;
+      const relayOptions: SendPromptOptions = { signal: controller.signal, onResult: value => { result = value; },
+        onProgress: raw => {
           if (controller.signal.aborted) return;
-          this.progressByChannel.set(channelId, {
-            requestId,
-            phase: event.text || event.phase,
-            startedAt,
-            updatedAt: Date.now()
-          });
-          pump.offer(event);
-        };
-      }
+          const step = flow.progress(raw);
+          if (!step) return;
+          const { event } = step;
+          this.progressByChannel.set(channelId, { requestId, phase: event.text || event.phase, startedAt, updatedAt: Date.now() });
+          pump?.offer(event);
+        }
+      };
       const pending = this.takePendingAttachment(channelId);
-      const response = pending
+      if (chat) {
+        result = await chat.send(prompt, relayOptions);
+        options?.onResult?.(result);
+      }
+      const response = result ? result.text : pending
         ? await this.bridge.relayPromptForPendingAttachment(prompt, pending.kind, pending.fileName, relayOptions, ide)
         : await this.bridge.relayPrompt(prompt, relayOptions, ide);
-      this.stateStore.recordDelivered(this.channelKeyToNumber(channelId), response, requestId, Date.now());
-      return TextSecurityGuard.sanitizeOutbound(response);
+      const final = flow.finish(result ?? { text: response });
+      if (final.status === "done" || final.status === "question")
+        this.stateStore.recordDelivered(this.channelKeyToNumber(channelId), final.reply, requestId, Date.now());
+      return final.reply;
+    } catch (error) {
+      const failure = flow.fail(error);
+      throw new Error(failure.reply);
     } finally {
       await pump?.drain();
       if (this.activeRequestByChannel.get(channelId) === requestId) {
@@ -440,40 +543,87 @@ export class CommandRouter {
 
   ideLabel(channelId: string): string {
     const current = this.currentIde(channelId);
-    return current ? ideDisplayName(current) : "未连接";
+    return this.local.get(channelId)?.label ?? (current ? ideDisplayName(current) : "未连接");
   }
 
   private currentIde(channelId: string): IdeTarget | null {
-    return this.ideByChannel.get(channelId) ?? autoIde.current;
+    return this.local.get(channelId)?.info.ide ?? this.ideByChannel.get(channelId) ?? autoIde.current;
   }
 
   private ideFor(channelId: string): IdeTarget {
     return this.currentIde(channelId) ?? config.bridgeIdeTarget;
   }
 
+  private async targets(channelId: string) {
+    const source = this.provider(channelId);
+    const [cdp, rows] = await Promise.all([this.bridge.routedTargets(), source?.windows() ?? []]);
+    const current = this.local.get(channelId)?.info.target;
+    const pages: (typeof cdp[number] & { local?: WindowInfo })[] = cdp.map(row => ({
+      ...row, title: (source ? "CDP · " : "") + row.title,
+      pinned: !current && row.pinned, onlyWindow: !current && row.onlyWindow
+    }));
+    for (const info of rows) {
+      const ref = createHash("sha256").update("local:" + info.target).digest("hex").slice(0, 12);
+      pages.push({ local: info, ide: info.ide, id: info.target, localIndex: 0, ref, pinned: current === info.target,
+        onlyWindow: false, title: info.ide === "cursor" ? "本机窗口 · " + info.title : info.title });
+    }
+    return pages;
+  }
+
   private async handleTarget(channelId: string, value: string): Promise<string> {
     const arg = value.replace("/target", "").trim().toLowerCase();
     const current = this.ideFor(channelId);
-    if (!arg) {
-      return TextSecurityGuard.sanitizeOutbound(await this.bridge.targetStatus(current));
-    }
-    if (arg === "auto") {
-      const result = await this.bridge.selectRoutedTarget("auto", current);
-      this.sessions.clear(channelId);
-      this.ideByChannel.delete(channelId);
+    if (!arg) return TextSecurityGuard.sanitizeOutbound(await this.bridge.targetStatus(current));
+    const chat = this.local.get(channelId);
+    if (this.activeRequestByChannel.has(channelId) || chat?.busy) return "请先结束当前任务再切换窗口。";
+    const pending = this.pendingAttachmentByChannel.get(channelId);
+    if (pending && Date.now() - pending.createdAt <= 900000) return "请先发送附件或用 /clearqueue 清理后再切换窗口。";
+    const source = this.provider(channelId);
+    this.switching.add(channelId);
+    try {
+      if (arg === "auto") {
+        const result = chat ? undefined : await this.bridge.selectRoutedTarget("auto", current);
+        chat?.close();
+        this.local.delete(channelId);
+        this.ideByChannel.delete(channelId);
+        this.sessions.clear(channelId);
+        if (!source) return TextSecurityGuard.sanitizeOutbound(result!.text);
+        this.resetSession(channelId);
+        await this.refreshIde(channelId);
+        return "已改回自动选择，当前为 " + this.ideLabel(channelId) + "。";
+      }
+      const button = /^(\d+) #([a-f0-9]{12})$/.exec(arg);
+      const index = Number(button?.[1] ?? arg);
+      if (!Number.isInteger(index) || index <= 0) return "目标无效。请使用 /target <序号> 或 /target auto。";
+      let ref = button?.[2];
+      if (source) {
+        const rows = await this.targets(channelId);
+        const row = ref ? rows.find(r => r.ref === ref) : rows[index - 1];
+        if (!row) return "窗口已关闭或列表已变化，请重新打开「切换已有窗口」。";
+        if (row.local) {
+          if (row.id !== chat?.info.target) {
+            const next = new LocalChat(row.local, source);
+            chat?.close();
+            this.local.set(channelId, next);
+            this.ideByChannel.delete(channelId);
+            this.resetSession(channelId);
+          }
+          return TextSecurityGuard.sanitizeOutbound(await this.local.get(channelId)!.describe("/target"));
+        }
+        ref = row.ref;
+      }
+      const result = await this.bridge.selectRoutedTarget(index, current, ref);
+      if (result.ide) {
+        chat?.close();
+        this.local.delete(channelId);
+        if (source) this.resetSession(channelId);
+        else this.sessions.clear(channelId);
+        this.ideByChannel.set(channelId, result.ide);
+      }
       return TextSecurityGuard.sanitizeOutbound(result.text);
+    } finally {
+      this.switching.delete(channelId);
     }
-    const button = /^(\d+) #([a-f0-9]{12})$/.exec(arg);
-    const index = Number(button?.[1] ?? arg);
-    if (!Number.isInteger(index) || index <= 0) {
-      return "目标无效。请使用 /target <序号> 或 /target auto。";
-    }
-    const result = await this.bridge.selectRoutedTarget(index, current, button?.[2]);
-    if (result.ide) {
-      this.sessions.clear(channelId);
-      this.ideByChannel.set(channelId, result.ide);
-    }
-    return TextSecurityGuard.sanitizeOutbound(result.text);
   }
 
   private channelKeyToNumber(channelId: string): number {
@@ -486,14 +636,24 @@ export class CommandRouter {
 
   private helpText(channelId: string): string {
     const ide = this.ideFor(channelId);
+    const local = this.isLocal(channelId);
     return [
       `Courier 命令（当前${this.ideLabel(channelId)}）：`,
+      ...(local ? [
+        "本机入口无需调试。用 /sessions 选择已有项目，/targets 可选择 CDP 调试窗口。",
+        "/question  查看提问，/pick 1  选择，/answer 内容  自填，/submit  提交选择",
+        "/stop  停止可控任务，/restore  还原 Cursor 窗口",
+        "模式、模型、用量和附件需要 CDP 窗口。"
+      ] : []),
       ...(/^(?:qq|wecom|wechat|feishu|discord)[:-]/.test(channelId) ? ["发送「菜单」打开快捷操作。「重开 Cursor」和「重开 Codex」可将普通窗口改为调试启动。"] : []),
-      ideSupportsDebugMode(ide) ? "/mode ask|code|plan|debug  切换模式" : "/mode ask|code|plan  切换模式",
-      "/model [模型名]  查看或切换模型",
-      "/newchat  在当前窗口新建对话，不另开窗口",
-      "/context  Context 用量",
-      "/usage  用量状态",
+      ...(!local ? [
+        ideSupportsDebugMode(ide) ? "/mode ask|code|plan|debug  切换模式" : "/mode ask|code|plan  切换模式",
+        "/model [模型名]  查看或切换模型",
+        "/context  上下文用量",
+        "/usage  用量状态"
+      ] : []),
+      "/newchat  在当前入口新建对话",
+      "/newchat here  在已选 Codex 本机会话的项目中新建对话",
       "/progress  当前请求进度",
       "切换会话 或 /sessions  列出当前窗口的会话",
       "会话2 或 /session 2  选择列表里的会话，不发送任务",
@@ -502,14 +662,12 @@ export class CommandRouter {
       "/last  上一条助手回复",
       "/choose A|B|C|D [自定义]  回答助手提问",
       "/history [条数|clear]  历史记录",
-      "/chats 或 /targets  列出各 IDE 已打开的窗口",
+      "/chats 或 /targets  列出本机入口和调试窗口",
       "/target <序号>|auto  把当前对话发到这个窗口，或改回自动",
       "/launch [cursor|codex]  启动 Cursor 或 Codex，并打开远程调试",
       "/diag  诊断",
       "/whoami  查看 QQ openid，或企业微信智能机器人 userid",
-      "/queue  查看待发送的图片或文件",
-      "/clearqueue  清掉待发送的附件",
-      "企业微信智能机器人、QQ 可以直接发图片或文件，下一条文字会一起进入当前 IDE"
+      ...(!local ? ["/queue  查看待发送的图片或文件", "/clearqueue  清掉待发送的附件"] : [])
     ].join("\n");
   }
 

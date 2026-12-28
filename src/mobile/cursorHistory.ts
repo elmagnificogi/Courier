@@ -1,22 +1,28 @@
 import { lstat, open, readdir } from "node:fs/promises";
 import { homedir } from "node:os";
+import { createHash } from "node:crypto";
 import { basename, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { TextSecurityGuard } from "../security/TextSecurityGuard";
+
+import { ConversationPage, historyRow, timestamp } from "./conversationHistory";
 
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const clean = (s: string) => TextSecurityGuard.sanitizeOutbound(s);
 const labels = new Map([["Shell","执行命令"],["Read","读取文件"],["Grep","搜索"],["WebSearch","搜索资料"],
   ["Write","写入文件"],["StrReplace","修改文件"],["ReadLints","检查代码"]]);
 export interface CursorRecord { id: string; title: string; file: string; time: number }
-export interface Transcript { prompt: string; text: string; ended: boolean; failed: boolean; at: number }
+export interface Transcript { prompt: string; text: string; ended: boolean; failed: boolean; at: number; startedAt?: number; finishedAt?: number; turnId?: string }
 
 // Only public assistant text and a small set of generic activity labels.
 // Ignore tool parameters, system/context blocks, thoughts and partially written JSON.
-export function readTranscript(lines: string, at: number): Transcript {
-  let prompt = "", ended = false, failed = false;
+export function readTranscript(lines: string, at: number, offset = 0): Transcript {
+  let startedAt = 0, finishedAt = 0;
+  let prompt = "", ended = false, failed = false, turnId = "";
   const output: string[] = [];
   for (const line of lines.split("\n")) {
+    const position = offset;
+    offset += Buffer.byteLength(line) + 1;
     if (!line.trim()) continue;
     try {
       const row = JSON.parse(line);
@@ -25,6 +31,7 @@ export function readTranscript(lines: string, at: number): Transcript {
       // immediately after the preceding, already completed turn.
       if (row?.type === "turn_ended" && prompt && !ended) {
         ended = true;
+        finishedAt = timestamp(row.timestamp ?? row.createdAt) || finishedAt;
         failed = row.status === "error";
       }
       if (!Array.isArray(blocks)) continue;
@@ -33,10 +40,17 @@ export function readTranscript(lines: string, at: number): Transcript {
           const query = /<user_query>([\s\S]*?)<\/user_query>/i.exec(block.text)?.[1]?.trim();
           if (query) {
             prompt = query;
+            startedAt = timestamp(row.timestamp ?? row.createdAt ?? /<timestamp>(.*?)<\/timestamp>/.exec(block.text)?.[1]);
+            finishedAt = 0;
+            // Some Cursor versions omit a message ID. The absolute byte offset
+            // remains stable even when the rolling transcript tail moves.
+            const key = row.uuid ?? row.message?.id ?? row.id;
+            turnId = createHash("sha256").update(typeof key === "string" && key ? key : position + ":" + line).digest("hex");
             output.length = 0;
             ended = failed = false;
           }
         } else if (prompt && row.role === "assistant") {
+          finishedAt = timestamp(row.timestamp ?? row.createdAt) || finishedAt;
           if (block?.type === "text" && typeof block.text === "string" && block.text.trim()) output.push(block.text.trim());
           if (block?.type === "tool_use") {
             const label = labels.get(block.name);
@@ -46,7 +60,8 @@ export function readTranscript(lines: string, at: number): Transcript {
       }
     } catch { /* A single incomplete line does not invalidate the preceding snapshot. */ }
   }
-  return { prompt: clean(prompt).slice(0,16000), text: clean(output.join("\n\n")).slice(-120000), ended, failed, at };
+  return { prompt: clean(prompt).slice(0,16000), text: clean(output.join("\n\n")).slice(-120000), ended, failed, at, turnId,
+    ...(startedAt ? { startedAt } : {}), ...(finishedAt ? { finishedAt } : {}) };
 }
 
 export class CursorHistory {
@@ -99,6 +114,46 @@ export class CursorHistory {
     return this.records;
   }
 
+  async page(row: CursorRecord, cursor: string): Promise<ConversationPage> {
+    const handle = await open(row.file, "r");
+    try {
+      const { size } = await handle.stat();
+      const end = cursor ? Number(cursor) : size;
+      if (!Number.isSafeInteger(end) || end < 0 || end > size) throw new Error("历史记录已变化，请刷新。");
+      const rows: ConversationPage["rows"] = [];
+      // Read backwards. Cursors are absolute byte boundaries so appends do not
+      // shift the previous page. Parse only the public blocks readTranscript allows.
+      let pos = end, next = 0, tail = Buffer.alloc(0);
+      while (pos > 0 && rows.length < 6) {
+        const length = Math.min(pos, 256 * 1024);
+        pos -= length;
+        const chunk = Buffer.alloc(length);
+        const read = await handle.read(chunk, 0, length, pos);
+        if (read.bytesRead !== length) throw new Error("历史记录正在变化，请重试。");
+        const data = Buffer.concat([chunk, tail]);
+        let right = data.length;
+        for (let i = length - 1; i >= (pos === 0 ? -1 : 0); i--) {
+          if (i >= 0 && data[i] !== 10) continue;
+          const begin = i + 1;
+          const lf = data.indexOf(10, begin);
+          const line = data.toString("utf8", begin, lf < 0 ? right : lf);
+          if (!line.includes("<user_query>")) continue;
+          try { if (JSON.parse(line).role !== "user") continue; } catch { continue; }
+          const block = data.toString("utf8", begin, right);
+          const turn = readTranscript(block, 0, pos + begin);
+          if (!turn.prompt || !turn.turnId) continue;
+          rows.push(historyRow(turn.turnId, turn.startedAt ?? 0, turn.prompt, turn.text, undefined, turn.finishedAt));
+          right = begin;
+          next = pos + begin;
+          if (rows.length === 6) break;
+        }
+        tail = data.subarray(0, right);
+        if (tail.length > 8 * 1024 * 1024) throw new Error("单轮记录过大，请在电脑查阅。");
+      }
+      return { source: "cursor", rows, next: rows.length === 6 && next > 0 ? String(next) : "" };
+    } finally { await handle.close(); }
+  }
+
   async read(row: CursorRecord): Promise<Transcript> {
     const handle=await open(row.file,"r");
     try {
@@ -107,7 +162,9 @@ export class CursorHistory {
       const length=Math.min(4*1024*1024,s.size);
       const buf=Buffer.alloc(length);
       const {bytesRead}=await handle.read(buf,0,length,s.size-length);
-      const data=readTranscript(buf.toString("utf8",0,bytesRead),s.mtimeMs);
+      const start=s.size-length;
+      const first=start ? buf.subarray(0,bytesRead).indexOf(10)+1 : 0;
+      const data=readTranscript(buf.toString("utf8",first,bytesRead),s.mtimeMs,start+first);
       this.last={id:row.id, size:s.size, data};
       return data;
     } finally { await handle.close(); }

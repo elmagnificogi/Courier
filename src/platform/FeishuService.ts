@@ -78,7 +78,9 @@ export class FeishuService {
     }
 
     try {
-      const reply = await this.router.handleImText(`feishu:${openId}`, text);
+      const reply = await this.router.handleImText(`feishu:${openId}`, text, {
+        onProgress: event => event.phase === "waiting" ? this.sendText(openId, event.text) : undefined
+      });
       await this.sendText(openId, reply);
       return { status: 200, body: { ok: true } };
     } catch (error) {

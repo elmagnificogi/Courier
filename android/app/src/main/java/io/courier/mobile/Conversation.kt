@@ -3,9 +3,6 @@ package io.courier.mobile
 import android.widget.TextView
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -23,15 +20,33 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
-import androidx.compose.ui.window.Dialog
 import io.noties.markwon.Markwon
 import io.noties.markwon.ext.tables.TablePlugin
 import kotlinx.coroutines.launch
 import java.text.DateFormat
 import java.util.*
 
+fun codeBlocks(text: String): List<String> {
+    val result = mutableListOf<String>()
+    var fence = ""
+    val buffer = StringBuilder()
+    for (line in text.lineSequence()) {
+        val clean = line.trim()
+        if (fence.isEmpty()) {
+            if (clean.startsWith("```") || clean.startsWith("~~~")) {
+                fence = clean.takeWhile { it == clean[0] }
+                buffer.clear()
+            }
+        } else if (clean.length >= fence.length && clean.all { it == fence[0] }) {
+            if (buffer.isNotBlank()) result.add(buffer.toString().removeSuffix("\n"))
+            fence = ""
+        } else buffer.appendLine(line)
+    }
+    return result
+}
+
 @Composable
-private fun Body(text: String) {
+internal fun Body(text: String) {
     val context = LocalContext.current
     val markdown = remember(context) { Markwon.builder(context).usePlugin(TablePlugin.create(context)).build() }
     AndroidView(factory = { ctx -> TextView(ctx).apply {
@@ -42,10 +57,21 @@ private fun Body(text: String) {
             runCatching { markdown.setMarkdown(view, text) }.onFailure { view.text = text }
         }
     })
+    val blocks = remember(text) { codeBlocks(text) }
+    if (blocks.isNotEmpty()) Row(Modifier.horizontalScroll(rememberScrollState())) {
+        blocks.forEachIndexed { index, code ->
+            TextButton({
+                val clipboard = context.getSystemService(android.content.ClipboardManager::class.java)
+                clipboard.setPrimaryClip(android.content.ClipData.newPlainText("Courier", code))
+                if (android.os.Build.VERSION.SDK_INT < 33)
+                    android.widget.Toast.makeText(context, "代码已复制", android.widget.Toast.LENGTH_SHORT).show()
+            }) { Text(if (blocks.size == 1) "复制代码" else "复制代码 " + (index + 1)) }
+        }
+    }
 }
 
 @Composable
-fun TaskCard(task: Task, computer: String, open: () -> Unit) {
+fun TaskCard(task: Task, computer: String, showOpen: Boolean = true, open: () -> Unit) {
     var expanded by rememberSaveable(task.id) { mutableStateOf(false) }
     Column(Modifier.fillMaxWidth().background(Color.White, rounded).padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -59,7 +85,7 @@ fun TaskCard(task: Task, computer: String, open: () -> Unit) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Label(DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date(task.at)), modifier = Modifier.weight(1f))
             TextButton({ expanded = !expanded }) { Text(if (expanded) "收起" else "全文") }
-            TextButton(open) { Text("查看窗口") }
+            if (showOpen) TextButton(open) { Text("查看会话") }
         }
     }
 }
@@ -70,7 +96,7 @@ fun Conversation(app: CourierApp, pc: Pc, target: String, back: () -> Unit) {
     val turn = pc.turns[target]
     val window = pc.windows.find { it.target == target }
     val live = turn != null && pc.live(target)
-    val task = pc.tasks.firstOrNull { it.target == target && it.session == turn?.session }
+    val task = pc.tasks.firstOrNull { it.target == target && it.session == turn?.draftScope }
     val running = task?.inFlight == true
     val idle = live && !running && turn?.busy == false && turn.question.isBlank() && !turn.readOnly
     val local = target == "codex:local"
@@ -78,18 +104,22 @@ fun Conversation(app: CourierApp, pc: Pc, target: String, back: () -> Unit) {
     val answering = live && turn?.canAnswer == true
     val switchable = idle || (nativeCursor && live && !running && turn?.minimized == false && !answering) ||
         (local && live && task?.status != "running" && turn?.stop == false && (!answering || turn.asyncQuestion))
-    var draft by rememberSaveable(turn?.session) { mutableStateOf("") }
-    var draftRevision by rememberSaveable(turn?.session) { mutableStateOf("") }
-    var pending by remember { mutableStateOf<String?>(null) }
+    val draftId = remember(id, target, turn?.draftScope) { draftKey(id, target, turn?.draftScope.orEmpty()) }
+    val saved = app.drafts[draftId]
+    val draft = saved.text
+    val draftRevision = saved.revision
+    val pending = saved.ticket.takeIf { it.isNotEmpty() }
+    fun edit(value: String, revision: String = turn?.revision.orEmpty()) {
+        app.drafts.put(draftId, Draft(value.take(16000), revision))
+    }
+    var files by remember(turn?.draftScope) { mutableStateOf(false) }
+    var projectPicker by remember(live, turn?.draftScope) { mutableStateOf(false) }
     var answerId by remember(turn?.session) { mutableStateOf("") }
     var answerText by remember(turn?.session) { mutableStateOf("") }
-    var submittedId by rememberSaveable { mutableStateOf("") }
-    var submittedDraft by rememberSaveable { mutableStateOf("") }
     var dismissed by rememberSaveable { mutableStateOf("") }
     val failure = task?.takeIf { it.status in listOf("failed", "interrupted") && it.id != dismissed }
     var showList by remember(live) { mutableStateOf(false) }
     var confirm by remember(target, live, turn?.stop) { mutableStateOf("") }
-    val list = rememberLazyListState()
     fun command(type: String) = obj("type" to type, "target" to target, "revision" to (turn?.revision ?: ""))
     fun action(index: Int, reply: String? = null) {
         val message = command("control").put("index", index)
@@ -106,7 +136,7 @@ fun Conversation(app: CourierApp, pc: Pc, target: String, back: () -> Unit) {
         if (answerId.isEmpty()) return@LaunchedEffect
         if (pc.controlId == answerId) {
             if (pc.controlOk && answerText.isNotBlank() && draft.trim() == answerText) {
-                draft = ""; draftRevision = ""
+                edit("")
             }
         } else {
             kotlinx.coroutines.delay(20000)
@@ -114,23 +144,38 @@ fun Conversation(app: CourierApp, pc: Pc, target: String, back: () -> Unit) {
         }
         answerId = ""; answerText = ""
     }
-    LaunchedEffect(task?.id, task?.status, turn?.session, pending) {
-        if (task != null && task.id == submittedId && pending == null && !task.inFlight) {
-            if (task.status == "failed" && draft.isBlank() && submittedDraft.isNotBlank()) {
-                draft = submittedDraft
-                draftRevision = turn?.revision.orEmpty()
-            }
-            submittedId = ""; submittedDraft = ""
+    fun submit(ticket: String) {
+        // A second tap may arrive before Compose has disabled the send button.
+        if (app.drafts[draftId] != saved) return
+        if (!app.drafts.put(draftId, saved.copy(ticket = ticket, retry = false), immediate = true)) {
+            app.drafts.put(draftId, saved)
+            return
         }
+        if (!app.send(id, command("send").put("id", ticket).put("text", draft.trim())))
+            app.drafts.receipt(id, ticket, false)
     }
-    LaunchedEffect(pending, pc.tasks, pc.online) {
-        val taskId = pending ?: return@LaunchedEffect
-        if (pc.tasks.any { it.id == taskId }) {
-            draft = ""; draftRevision = ""; pending = null
-        } else if (pc.online) {
+    LaunchedEffect(id, target, turn?.session, live) {
+        if (live) app.rememberSession(Destination(id, target, turn.session))
+    }
+    LaunchedEffect(pending, saved.retry, pc.online) {
+        val ticket = pending ?: return@LaunchedEffect
+        if (saved.retry || !pc.online) return@LaunchedEffect
+        kotlinx.coroutines.delay(9000)
+        if ("receipts" in pc.features) {
+            app.send(id, obj("type" to "receipt", "id" to ticket))
             kotlinx.coroutines.delay(9000)
-            app.note("未收到确认，请先核对电脑端的执行状态。")
-            pending = null
+        }
+        app.drafts.receipt(id, ticket, false)
+    }
+    if (files && turn != null) key(draftId) {
+        FilePanel(app, pc, pending == null && !turn.readOnly && !answering, { files = false }) { attachment ->
+            val current = app.drafts[draftId]
+            val value = (current.text.trimEnd() + "\n" + attachment).trimStart()
+            if (current.ticket.isNotBlank() || value.length > 16000) app.note("请先处理原草稿或减少输入内容。")
+            else {
+                edit(value, if (draft.isBlank()) turn.revision else current.revision)
+                files = false
+            }
         }
     }
 
@@ -139,7 +184,7 @@ fun Conversation(app: CourierApp, pc: Pc, target: String, back: () -> Unit) {
             IconButton(back) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "返回") }
             Column(Modifier.weight(1f)) {
                 Text(turn?.title ?: window?.title ?: "窗口已关闭", fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Label(pc.endpoint.name + " · " + (window?.ide ?: "") + " · " + when {
+                Label(pc.endpoint.name + " · " + pc.via.ifBlank { window?.ide.orEmpty() } + " · " + when {
                     !pc.online -> pc.status
                     !live -> "等待窗口"
                     turn?.minimized == true -> "窗口已最小化"
@@ -148,15 +193,20 @@ fun Conversation(app: CourierApp, pc: Pc, target: String, back: () -> Unit) {
                     task?.desktopPending == true -> statusText(task.status)
                     turn?.busy == true || running -> "执行中"
                     failure != null -> statusText(failure.status)
-                    local && turn?.session.isNullOrEmpty() -> "未选会话"
+                    local && turn?.session.isNullOrEmpty() -> "新对话"
                     else -> "已同步"
                 }, pine)
             }
+            if ("files" in pc.features && turn != null) TextButton({ files = true }, enabled = pc.online) { Text("文件") }
             TextButton({
                 app.send(id, obj("type" to "sessions", "target" to target))
                 showList = true
             }, enabled = live) { Text("会话") }
-            IconButton({ confirm = "new" }, enabled = if (nativeCursor) idle else switchable) { Icon(Icons.Default.Add, "新对话") }
+            IconButton({
+                if (local && "codexProjects" in pc.features) {
+                    if (app.send(id, obj("type" to "sessions", "target" to target))) projectPicker = true
+                } else confirm = "new"
+            }, enabled = if (nativeCursor) idle else switchable) { Icon(Icons.Default.Add, "新对话") }
         }
         val useTask = task?.showsCurrentTurn(turn) == true
         val prompt = if (useTask) task!!.prompt else turn?.prompt.orEmpty()
@@ -181,22 +231,35 @@ fun Conversation(app: CourierApp, pc: Pc, target: String, back: () -> Unit) {
         }
         Box(Modifier.weight(1f)) {
             Column(Modifier.fillMaxSize().verticalScroll(scroll).padding(16.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
-                if (!live) Label(if (turn != null) "正在显示上次同步的内容，连接恢复后可继续操作。"
-                    else "暂时无法同步，请检查电脑、调试窗口和 ZeroTier。")
-                if (local && live) Label(when {
-                    turn.session.isEmpty() -> "在 Courier 项目里发送新任务，或点右上角「会话」选择已有项目。"
-                    task?.desktopPending == true -> "由桌面 Codex 接收并执行。可切换会话，或在「任务记录」查看后续进度。"
-                    else -> "显示最近一轮对话。已在桌面打开的会话会通过 Codex 队列接收任务。"
-                })
+                if (!live && turn != null) Label("只读缓存")
+                if (turn != null && turn.session.isNotBlank() && "history" in pc.features) key(turn.session, turn.turnId, prompt) {
+                    History(app, pc, turn, task, prompt, scroll) { follow = false }
+                }
+                if (prompt.isNotBlank()) Label("我  " + messageTime(turn?.startedAt?.takeIf { it > 0 && !useTask } ?: task?.takeIf { it.prompt.trim() == prompt.trim() }?.startedAt ?: 0),
+                    modifier = Modifier.align(Alignment.End))
                 if (prompt.isNotBlank()) SelectionContainer(Modifier.align(Alignment.End)) {
                     Text(prompt, Modifier.background(mint, rounded).padding(15.dp), color = ink)
                 }
                 if (answer.isNotEmpty()) Column(Modifier.fillMaxWidth().background(Color.White, rounded).padding(16.dp)) {
-                    Body(answer)
-                } else if (live && turn.question.isBlank() && turn.questionHint.isBlank()) {
-                    Label(if (!idle) "等待桌面回复…" else "当前没有可见回复，可以发送任务。")
+                    val split = remember(answer) { answer.split("\n\n").let { parts ->
+                        val index = parts.indexOfLast { it.startsWith("› ") } + 1
+                        parts.take(index).joinToString("\n\n") to parts.drop(index).joinToString("\n\n")
+                    } }
+                    if (split.first.isNotBlank()) {
+                        Label("执行步骤", pine)
+                        Body(split.first)
+                    }
+                    if (split.second.isNotBlank()) {
+                        val at = turn?.finishedAt?.takeIf { it > 0 && !useTask } ?: task?.takeIf { it.prompt.trim() == prompt.trim() }?.at ?: 0
+                        Label((if (turn?.busy == true || running) "AI 回复中" else if (turn?.question.isNullOrBlank()) "最终结果" else "AI 回答")
+                            + "  " + messageTime(at), pine)
+                        Body(split.second)
+                    }
+                } else if (live && (turn.busy || running) && turn.question.isBlank() && turn.questionHint.isBlank()) {
+                    Label("等待回复…")
                 }
-                if (live && turn.question.isEmpty() && turn.questionHint.isNotBlank()) Label(turn.questionHint, pine)
+                if (live && !turn.minimized && !turn.questionHidden && (!turn.readOnly || turn.session.isBlank()) &&
+                    turn.question.isEmpty() && turn.questionHint.isNotBlank()) Label(turn.questionHint, pine)
                 if (live && turn.minimized) OutlinedButton({ action(-5) }) { Text("还原 Cursor 窗口") }
                 if (live && turn.questionHidden) OutlinedButton({ action(-5) }) { Text("展开问题") }
                 if (!live && turn != null && turn.question.isNotBlank() && !answer.endsWith(turn.question)) {
@@ -218,13 +281,12 @@ fun Conversation(app: CourierApp, pc: Pc, target: String, back: () -> Unit) {
                         if (turn.submit) Button({ action(-2) }, Modifier.fillMaxWidth(), enabled = answerId.isEmpty() && !turn.readOnly) { Text("提交选择") }
                     }
                 }
-                if (idle) {
+                if (idle && pending == null) {
                     val choices = Regex("(?m)^\\s*([A-D])[.、:：)）]\\s*(.{1,100})$").findAll(answer).toList()
                     if (choices.size in 2..4 && choices.map { it.groupValues[1] }.distinct().size == choices.size)
                         choices.forEach { match ->
                             OutlinedButton({
-                                draft = "我选择 " + match.value.trim()
-                                draftRevision = turn!!.revision
+                                edit("我选择 " + match.value.trim())
                             }, Modifier.fillMaxWidth()) { Text(match.value.trim()) }
                         }
                 }
@@ -239,62 +301,52 @@ fun Conversation(app: CourierApp, pc: Pc, target: String, back: () -> Unit) {
                 Text(failure.text, maxLines = 3, overflow = TextOverflow.Ellipsis, fontSize = 14.sp)
                 Row {
                     if (draft.isBlank()) TextButton({
-                        draft = failure.prompt; draftRevision = turn?.revision.orEmpty()
+                        edit(failure.prompt)
                     }) { Text("放回输入框") }
                     TextButton({ dismissed = failure.id }) { Text("关闭提示") }
                 }
             }
         }
         if (turn != null && turn.stop && live) TextButton({ confirm = "stop" }, Modifier.align(Alignment.End)) { Text("停止桌面任务", color = rust) }
-        if (live && draft.isNotBlank() && draftRevision != turn?.revision) {
-            TextButton({ draftRevision = turn!!.revision }) { Text("桌面已更新，点此确认向当前会话发送", color = rust) }
+        if (pending != null) {
+            Column(Modifier.fillMaxWidth().background(mint).padding(horizontal = 16.dp, vertical = 6.dp)) {
+                Label(if (!saved.retry) "等待电脑回执…" else "未确认接收。请先核对原任务，恢复编辑后再发会创建新任务。")
+                if (saved.retry) Row {
+                    TextButton({ submit(pending) }, enabled = idle && draftRevision == turn?.revision && "receipts" in pc.features) {
+                        Text("用原编号重试")
+                    }
+                    TextButton({ edit(draft, draftRevision) }) { Text("恢复编辑") }
+                }
+            }
         }
-        if (turn?.readOnly != true && (!nativeCursor || !answering || turn.freeform))
+        if (pending == null && live && draft.isNotBlank() && draftRevision != turn?.revision) {
+            TextButton({ edit(draft) }) { Text("桌面已更新，点此确认向当前会话发送", color = rust) }
+        }
+        if (turn?.readOnly != true && (!answering || turn.canWriteAnswer))
         Row(Modifier.fillMaxWidth().background(Color.White).padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
             OutlinedTextField(draft, {
-                if (draft.isBlank()) draftRevision = turn?.revision.orEmpty()
-                draft = it.take(16000)
-            }, Modifier.weight(1f), enabled = live && pending == null && answerId.isEmpty(), shape = rounded,
+                edit(it, if (draft.isBlank()) turn?.revision.orEmpty() else draftRevision)
+            }, Modifier.weight(1f), enabled = turn != null && pending == null && answerId.isEmpty(), shape = rounded,
                 placeholder = { Text(if (answering && nativeCursor) "填写其他答案" else if (answering) "输入回答" else if (idle) "回复或下发任务" else "等待窗口空闲") }, maxLines = 5)
             Spacer(Modifier.width(8.dp))
             FilledIconButton({
                 if (answering) {
                     action(-3, draft.trim())
                 } else {
-                    val taskId = UUID.randomUUID().toString()
-                    if (app.send(id, command("send").put("id", taskId).put("text", draft.trim()))) {
-                        submittedId = taskId; submittedDraft = draft; pending = taskId
-                    }
+                    submit(UUID.randomUUID().toString())
                 }
             }, enabled = (idle || answering) && pending == null && answerId.isEmpty() && draft.isNotBlank() && draftRevision == turn?.revision) {
                 Icon(Icons.AutoMirrored.Filled.Send, "发送")
             }
         }
     }
-    if (showList) Dialog(onDismissRequest = { showList = false }) {
-        Column(Modifier.fillMaxWidth().fillMaxHeight(.82f).background(Color.White, rounded).padding(18.dp)) {
-            Text("切换会话", fontSize = 21.sp, fontWeight = FontWeight.Bold)
-            Label(when {
-                !switchable -> "任务期间仅可查看列表。"
-                nativeCursor -> "选择已打开的标签会同步切换电脑窗口。历史记录仅供查看。"
-                local -> "仅切换手机查看的会话，电脑窗口保持不变。"
-                else -> "切换会同步改变电脑上显示的会话。"
-            })
-            val rows = pc.sessions[target]
-            LazyColumn(Modifier.weight(1f), state = list) {
-                if (rows.isNullOrEmpty()) item { Label(if (rows == null) "正在读取…" else if (local) "暂无本机会话。" else "请在电脑上展开会话列表。") }
-                items(rows.orEmpty()) { row ->
-                    Column(Modifier.fillMaxWidth().clickable(enabled = switchable && !row.selected) {
-                        app.send(id, command("switch").put("key", row.key)); showList = false
-                    }.padding(vertical = 12.dp)) {
-                        if (row.project.isNotBlank()) Label(row.project)
-                        Text((if (row.selected) "✓  " else "") + row.title, color = if (row.selected) pine else ink)
-                    }
-                    HorizontalDivider(color = fog)
-                }
-            }
-            TextButton({ showList = false }, Modifier.align(Alignment.End)) { Text("关闭") }
-        }
+    if (projectPicker && turn != null) ProjectPicker(pc, turn, switchable, { projectPicker = false }) { key ->
+        val message = command("switch")
+        if (key.isNotEmpty()) message.put("key", key)
+        if (app.send(id, message)) projectPicker = false
+    }
+    if (showList) SessionPicker(app, pc, target, switchable, dismiss = { showList = false }) { key ->
+        if (app.send(id, command("switch").put("key", key))) showList = false
     }
     if (confirm.isNotEmpty()) {
         val revision = remember(confirm) { turn?.revision }

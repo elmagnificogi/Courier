@@ -4,7 +4,51 @@ import { CursorHistory, readTranscript } from "../mobile/cursorHistory";
 import type { CursorCall, CursorFrame } from "../mobile/cursorUIA";
 import { sha, type Task } from "../mobile/store";
 
+async function testCursorBinding() {
+  // One transcript per tab, both containing the same command. Neither progress
+  // nor the final message may be taken from a later tab or same-text turn.
+  for (const change of ["before-poll", "tab", "record", "turn", "title"]) {
+    let frame: CursorFrame = {
+      stamp: sha("start"), tab: "A", tabId: "tab-A", tabs: [{ key:"a", title:"A", selected:true }],
+      prompt:"prior", text:"old", question:"", choices:[], selected:[], busy:false, stop:false,
+      submit:false, freeform:false, hint:"", available:true, minimized:false
+    };
+    const history = new CursorHistory("demo - Cursor");
+    let id = "history-A", turnId = "prior", ended = true;
+    history.list = async () => [{ id, title:frame.tab, file:"", time:1 }];
+    history.read = async () => ({ turnId, prompt:frame.prompt, text:frame.text, at:Date.now(), ended, failed:false });
+    const changeFrame = () => {
+      ended = true;
+      if (change === "record") id = "history-B";
+      if (change === "turn") turnId = "next";
+      if (change === "tab" || change === "before-poll") frame = { ...frame, tabId:"tab-B", tab:"B" };
+      if (change === "title") frame = { ...frame, tab:"renamed" };
+      frame = { ...frame, stop:false, busy:false, text:change === "title" ? "A result" : "foreign result" };
+    };
+    const call: CursorCall = async op => {
+      if (op === "send") {
+        frame = { ...frame, stamp:sha("next"), busy:true, stop:true, prompt:"继续", text:"A progress" };
+        turnId = "mine";
+        ended = false;
+        if (change === "before-poll") changeFrame();
+      }
+      return frame;
+    };
+    const agent = new NativeCursor({target:"cursor:uia-test",title:"demo - Cursor",ide:"cursor"}, call, history);
+    const seen: string[] = [];
+    const result = await agent.send((await agent.view()).revision, "继续", {
+      onProgress: async event => { seen.push(event.display ?? ""); changeFrame(); }
+    }, () => assert.fail("must not change the pinned transcript"));
+    assert.equal(result.metadata?.status, change === "title" ? "delivered" : "interrupted", change);
+    assert.ok(!result.text.includes("foreign") && !seen.some(text => text.includes("foreign")), change);
+    if (change === "title") assert.equal(result.text, "A result");
+    if (change === "before-poll") assert.deepEqual(seen, []);
+    agent.close();
+  }
+}
+
 export async function testNativeCursor() {
+  await testCursorBinding();
   const content = (role:string,text:string) => JSON.stringify({role,message:{content:[{type:"text",text}]}});
   const log = [
     content("user","<user_query>earlier</user_query>"),content("assistant","unrelated"),
@@ -14,7 +58,11 @@ export async function testNativeCursor() {
     content("assistant","complete"),JSON.stringify({type:"turn_ended",status:"success"}),"{"
   ].join("\n");
   const transcript=readTranscript(log,4);
-  assert.deepEqual(transcript,{prompt:"test",text:"› 读取文件\n\ncomplete",at:4,ended:true,failed:false});
+  assert.deepEqual(transcript,{prompt:"test",text:"› 读取文件\n\ncomplete",at:4,ended:true,failed:false,turnId:transcript.turnId});
+  assert.ok(transcript.turnId);
+  const prefix = log.split("\n").slice(0,2).join("\n")+"\n";
+  assert.equal(readTranscript(log.slice(prefix.length),5,Buffer.byteLength(prefix)).turnId,transcript.turnId);
+  assert.notEqual(readTranscript(log+"\n"+log,6).turnId,transcript.turnId);
   const cancelled=JSON.stringify({type:"turn_ended",status:"error"});
   assert.deepEqual(readTranscript(log+"\n"+cancelled,4),transcript);
   assert.ok(readTranscript(log+"\n"+content("user","<user_query>next</user_query>")+"\n"+cancelled,5).failed);

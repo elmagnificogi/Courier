@@ -151,10 +151,10 @@ export class BridgeService {
   }
 
   async relayPrompt(prompt: string, options?: SendPromptOptions, ide?: IdeTarget): Promise<string> {
-    if (config.bridgeBackendMode === "api") {
-      return (await this.apiBackend.relayPrompt(prompt)).text;
-    }
-    const result = await this.client(ide).sendPrompt(prompt, options);
+    const result = config.bridgeBackendMode === "api"
+      ? await this.apiBackend.relayPrompt(prompt)
+      : await this.client(ide).sendPrompt(prompt, options);
+    options?.onResult?.(result);
     return result.text;
   }
 
@@ -174,6 +174,7 @@ export class BridgeService {
       relayOptions.attachmentFileName = fileName;
     }
     const result = await this.client(ide).sendPrompt(prompt, relayOptions);
+    options?.onResult?.(result);
     return result.text;
   }
 

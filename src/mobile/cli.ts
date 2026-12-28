@@ -1,15 +1,66 @@
 import "dotenv/config";
-import { writeFileSync, rmSync } from "node:fs";
+import { once } from "node:events";
+import { connect, Socket } from "node:net";
+import { connect as tlsConnect } from "node:tls";
+import { existsSync, writeFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { setTimeout as delay } from "node:timers/promises";
 import QRCode from "qrcode";
+import { readRelay, forPhone, tunnel } from "./relay";
 import { MobileStore, mobileAddress, mobileDir, name, port, sha } from "./store";
+
+// Exercise the full transport without a phone key, pairing, or IDE access.
+async function diagnose(store: MobileStore, relayPath: string) {
+  const host = mobileAddress();
+  const relay = readRelay(relayPath);
+  if (!host && !relay) throw new Error("未发现直连地址或中转配置。");
+  const identity = await store.identity();
+  async function verify(label: string, dial: () => Socket | Promise<Socket>) {
+    const started = performance.now();
+    let socket: Socket | undefined;
+    try {
+      socket = await dial();
+      const secure = tlsConnect({socket,servername:"courier.local",ca:identity.cert});
+      secure.setTimeout(6000,()=>secure.destroy(new Error("timeout")));
+      await once(secure,"secureConnect");
+      if (sha(secure.getPeerCertificate().raw) !== identity.pin) throw new Error("wrong PC");
+      console.log(label + "可用，已核对本机证书，建连耗时 " + Math.round(performance.now()-started) + " ms");
+      return true;
+    } catch {
+      console.log(label + "不可用，请检查网络、配置及 Courier 运行状态。");
+      return false;
+    } finally {socket?.destroy();}
+  }
+  const results = await Promise.all([
+    host ? verify("ZeroTier 直连",()=>connect(port,host)) : console.log("未检测到 ZeroTier 地址。"),
+    relay ? verify("中转",()=>tunnel(relay)) : console.log("未配置中转。")
+  ]);
+  if (!results.includes(true)) process.exitCode = 1;
+}
 
 async function main() {
   const store = new MobileStore();
   const enabled = join(mobileDir, "enabled");
   const [action, pin] = process.argv.slice(2);
+  const fileRelay = join(mobileDir, "relay.json");
+  if (action === "status") {
+    if (!existsSync(enabled)) throw new Error("手机接入已停用。");
+    await diagnose(store,fileRelay);
+    return;
+  }
+  if (action === "relay-import" && pin) {
+    const settings = readRelay(pin);
+    if (!settings) throw new Error("没有找到中转配置文件。");
+    writeFileSync(fileRelay, JSON.stringify(settings), {mode:0o600});
+    console.log("本机中转已配置。手机接入开启时将在几秒内应用。");
+    return;
+  }
+  if (action === "relay-off") {
+    rmSync(fileRelay,{force:true});
+    console.log("已删除本机中转配置，手机仍可通过 ZeroTier 直连。");
+    return;
+  }
   if (action === "list") {
     console.table(store.db.prepare("SELECT pin,label,datetime(created/1000, 'unixepoch','localtime') AS paired FROM devices").all());
     return;
@@ -23,15 +74,17 @@ async function main() {
     console.log("已关闭手机接入，现有连接将在几秒内断开。");
     return;
   }
-  if (action !== "pair" && action !== "enable") throw new Error("可用命令为 pair、enable、list、revoke <指纹>、disable");
-  const host = mobileAddress();
-  if (!host) throw new Error("请连接 ZeroTier。有多个虚拟地址时，在 .env 指定 COURIER_MOBILE_IP。");
+  if (action !== "pair" && action !== "enable") throw new Error("可用命令为 pair、enable、status、list、revoke <指纹>、disable、relay-import <本机配置文件>、relay-off");
+  const host = mobileAddress() ?? "";
+  const relay = forPhone(readRelay(fileRelay));
+  if (!host && !relay) throw new Error("请连接 ZeroTier，或导入本机中转配置。");
   const identity = await store.identity();
   writeFileSync(enabled, "enabled");
-  console.log("手机接入已启用，地址 " + host + ":" + port + "。请保持 Courier 服务在线。");
+  console.log("手机接入已启用。" + (host ? "直连 " + host + ":" + port + "。" : "") +
+    (relay ? "已配置中转。" : "") + "请保持 Courier 服务在线。");
   if (action === "enable") return;
   const token = store.issue();
-  const payload = JSON.stringify({ v: 1, host, port, pin: identity.pin, token, name });
+  const payload = JSON.stringify({ v: 1, host, port, pin: identity.pin, token, name, ...(relay ? {relay} : {}) });
   const file = join(mobileDir, "pair.png");
   try {
     await QRCode.toFile(file, payload, { width: 640 });
