@@ -72,7 +72,11 @@ function Resolve-NodeExe {
     return $override
   }
 
-  $command = Get-Command node -ErrorAction SilentlyContinue
+  $portable = Resolve-ExistingFile (Join-Path $root "runtime\node.exe")
+  if ($portable) {
+    return $portable
+  }
+  $command = Get-Command node.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
   if ($command -and $command.Source) {
     $fromCommand = Resolve-ExistingFile $command.Source
     if ($fromCommand) {

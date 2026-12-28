@@ -6,6 +6,9 @@
   "scripts": {
     "mobile": "tsx src/mobile/cli.ts",
     "mobile:pair": "tsx src/mobile/cli.ts pair",
+    "mobile:join": "node scripts/windows/open-invite.cjs",
+    "mobile:links": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/windows/register-links.ps1",
+    "test:invite": "tsx src/smoke/invitation.ts",
     "test:mobile": "tsx src/smoke/mobile.ts",
     "test:relay": "tsx src/smoke/relay.ts",
     "build": "tsc -p tsconfig.json",

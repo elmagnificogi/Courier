@@ -2,6 +2,10 @@
 
 ## 给另一台电脑接入已有服务器
 
+已启用手机邀请的服务器可以直接[用手机邀请新电脑](mobile.md#用手机邀请新电脑)。服务器按电脑分配新线路。保留旧的扫码和手动导入方式。
+
+## 手动导入独立配置
+
 每台电脑需要一份独立的接入文件。请通过私密方式传到目标电脑，妥善保管，勿提交到仓库、放入手机共享目录或将内容贴到聊天中。
 
 1. 在目标电脑更新 Courier。若使用 PC 源码更新包，请备份本机改动并在旧项目停服后更新同名文件。保留原来的 `.env` 和 `artifacts/mobile`，原手机配对依赖此目录。已有项目不要复制其他电脑的数据库。新装需要 Node.js 22.13 或更新版本。
@@ -55,6 +59,31 @@ umask 027
 ```
 
 在服务器移除某台电脑对应的路由文件后，再次接入会被拒绝。若需立刻断开已有中转连接，可重启 `courier-relay.service`，其他电脑的中转也会短暂重连。关闭整个中转时先停止并禁用 socket，再停止 service。
+
+## 允许一台手机邀请新电脑
+
+此功能默认关闭。已有服务器先备份原程序并升级为支持 `invite-init` 的版本，保留原有的 `rooms` 目录。使用原端口，无需增加防火墙规则。建议先确认原有线路正常。
+
+1. 在已授权的手机上打开「配对 → 生成邀请链接」，点「复制手机证书指纹」。如果已经保存过服务器，先点「管理中转」。与原电脑执行 `npm run mobile -- list` 显示的已配对手机指纹核对。只授权自己的手机。
+2. 在服务器以管理员身份执行以下命令，将占位值换成核对后的 64 位小写十六进制指纹。初始化命令仅允许首次运行，输出的是**服务器证书指纹**。请保存这个公开指纹。重启时现有连接会短暂重连。
+
+```sh
+set -e
+install -d -m 0750 -o root -g courier-relay /var/lib/courier-relay
+install -d -m 0700 -o courier-relay -g courier-relay /var/lib/courier-relay/invited
+phone_pin='替换为核对后的手机证书指纹'
+/opt/courier-relay/courier-relay invite-init "$phone_pin"
+chown root:courier-relay /etc/courier-relay/invitation.json
+chmod 0640 /etc/courier-relay/invitation.json
+systemctl restart courier-relay.service
+systemctl is-active courier-relay.service courier-relay.socket
+```
+
+3. 用实际 IPv4、端口和上一步输出的服务器指纹拼出 `courier://server/192.0.2.10:443/服务器证书指纹`，在手机的「中转配置链接」粘贴并保存。此地址只标识服务器，签发权限由手机证书决定。以后点「生成链接」即可。每台中转当前只支持一个签发手机，手机可以保存多个中转。
+
+临时邀请保存在内存中，取消、到期或服务器重启都会使未完成的邀请失效。邀请双方使用 TLS，客户端固定服务器证书，服务端校验签发手机和领取电脑的证书。手机确认后才写入独立路由。手机仅获得手机端密钥，邀请链接不含长期接入密钥。为防止冒充，请在新电脑上只输入自己手机实际显示的核对码。
+
+`/etc/courier-relay/invitation.json` 含服务器私钥及签发手机的 `Owner` 指纹，切勿发给客户端。换手机时核对新指纹后只替换 `Owner` 并重启服务，另外在每台电脑撤销旧手机授权。该文件缺失时邀请功能和邀请签发的线路均不加载。邀请生成的长期路由在 `/var/lib/courier-relay/invited`，手工签发的路由仍在 `/etc/courier-relay/rooms`。撤销某台电脑时移除对应路由文件，若需立即断开请重启服务。
 
 ## 数据流和诊断
 

@@ -68,6 +68,7 @@ type broker struct {
 	root    string
 	rooms   map[string]*room
 	pending map[string]int
+	invites *invitationService
 }
 
 func (b *broker) authenticate(c net.Conn) (string, byte, error) {
@@ -101,9 +102,15 @@ func (b *broker) authenticate(c net.Conn) (string, byte, error) {
 	if _, err := io.ReadFull(c, req[:]); err != nil {
 		return "", 0, err
 	}
+	if req == ([49]byte{'I'}) && b.invites != nil {
+		return "", 'I', nil
+	}
 	id := hex.EncodeToString(req[1:17])
 	var cred credential
 	raw, err := os.ReadFile(filepath.Join(b.root, id+".json"))
+	if os.IsNotExist(err) && b.invites != nil {
+		raw, err = os.ReadFile(filepath.Join(b.invites.rooms, id+".json"))
+	}
 	denied := errors.New("denied")
 	if err != nil || json.Unmarshal(raw, &cred) != nil || cred.Route != id {
 		return "", 0, denied
@@ -148,6 +155,10 @@ func (b *broker) handle(c net.Conn) {
 	}()
 	id, role, err := b.authenticate(c)
 	if err != nil {
+		return
+	}
+	if role == 'I' {
+		b.invites.serve(c)
 		return
 	}
 	b.mu.Lock()
@@ -267,6 +278,23 @@ func (b *broker) handle(c net.Conn) {
 
 func main() {
 	const root = "/etc/courier-relay/rooms"
+	const inviteFile = "/etc/courier-relay/invitation.json"
+	if len(os.Args) == 4 && os.Args[1] == "local-init" {
+		pin, err := initInvites(filepath.Join(os.Args[2], "invitation.json"), os.Args[3])
+		if err != nil {
+			log.Fatal(err)
+		}
+		fmt.Println(pin)
+		return
+	}
+	if len(os.Args) == 3 && os.Args[1] == "invite-init" {
+		pin, err := initInvites(inviteFile, os.Args[2])
+		if err != nil {
+			log.Fatal(err)
+		}
+		fmt.Println(pin)
+		return
+	}
 	if len(os.Args) == 4 && os.Args[1] == "issue" {
 		path, err := issue(root, os.Args[2], os.Args[3])
 		if err != nil {
@@ -276,10 +304,12 @@ func main() {
 		return
 	}
 	dir := root
+	ownerFile, issued := inviteFile, "/var/lib/courier-relay/invited"
 	var l net.Listener
 	var err error
 	if len(os.Args) == 4 && os.Args[1] == "local" {
 		dir = os.Args[2]
+		ownerFile, issued = filepath.Join(dir, "invitation.json"), filepath.Join(dir, "invited")
 		l, err = net.Listen("tcp4", "127.0.0.1:"+os.Args[3])
 	} else if os.Getenv("LISTEN_FDS") == "1" && os.Getenv("LISTEN_PID") == strconv.Itoa(os.Getpid()) {
 		f := os.NewFile(3, "courier-relay.socket")
@@ -291,7 +321,11 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	b := &broker{root: dir, rooms: make(map[string]*room)}
+	invites, err := loadInvites(ownerFile, issued)
+	if err != nil {
+		log.Fatal(err)
+	}
+	b := &broker{root: dir, rooms: make(map[string]*room), invites: invites}
 	slots := make(chan struct{}, 256)
 	log.Print("Courier relay ready")
 	for {

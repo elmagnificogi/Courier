@@ -44,17 +44,24 @@ private class PhoneKey : X509ExtendedKeyManager() {
 
 private val key by lazy { PhoneKey() }
 
-fun secureClient(endpoint: Endpoint, relay: RelayRoute? = null): OkHttpClient {
+internal fun phonePin() = pinOf(key.getCertificateChain(alias)!!.first().encoded)
+
+internal fun pinnedTls(expected: String): Pair<SSLContext, X509TrustManager> {
     val trust = object : X509TrustManager {
         override fun checkClientTrusted(chain: Array<out X509Certificate>?, type: String?) { throw CertificateException() }
         override fun checkServerTrusted(chain: Array<out X509Certificate>?, type: String?) {
             val leaf = chain?.firstOrNull() ?: throw CertificateException()
             leaf.checkValidity()
-            if (pinOf(leaf.encoded) != endpoint.pin) throw CertificateException("电脑证书已更换")
+            if (pinOf(leaf.encoded) != expected) throw CertificateException("证书已更换")
         }
         override fun getAcceptedIssuers() = emptyArray<X509Certificate>()
     }
     val tls = SSLContext.getInstance("TLS").apply { init(arrayOf<KeyManager>(key), arrayOf<TrustManager>(trust), null) }
+    return tls to trust
+}
+
+fun secureClient(endpoint: Endpoint, relay: RelayRoute? = null): OkHttpClient {
+    val (tls, trust) = pinnedTls(endpoint.pin)
     return OkHttpClient.Builder()
         .apply { if (relay != null) socketFactory(RelaySockets(relay)) }
         .sslSocketFactory(tls.socketFactory, trust)

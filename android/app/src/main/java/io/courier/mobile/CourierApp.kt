@@ -123,6 +123,14 @@ class CourierApp : Application() {
         if (visible || backgroundActive) links[pc.pin]?.start()
     }
 
+    internal var invitation by mutableStateOf<PendingInvite?>(null)
+
+    internal fun acceptInvite(pc: Endpoint) {
+        require(pc.pin !in pcs && pc.relay != null)
+        saved.edit().putString(pc.pin, pc.saved().toString()).apply()
+        add(pc)
+    }
+
     fun remove(id: String) {
         links.remove(id)?.stop(true)
         pcs.remove(id)

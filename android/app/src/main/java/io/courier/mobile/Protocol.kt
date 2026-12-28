@@ -9,11 +9,11 @@ fun obj(vararg values: Pair<String, Any>) = JSONObject().apply { values.forEach 
 // Older desktop versions still send a success toast when opening a local chat.
 internal fun showNotice(text: String) = text.isNotBlank() && text.trim().removeSuffix("。") != "已切换本机会话"
 
-private fun String.isFingerprint() = matches(Regex("[0-9a-f]{64}"))
+internal fun String.isFingerprint() = matches(Regex("[0-9a-f]{64}"))
 fun pinOf(bytes: ByteArray) = MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
 fun <T> JSONArray.mapRows(read: (JSONObject) -> T) = List(length()) { read(getJSONObject(it)) }
 
-private fun validHost(host: String): Boolean {
+internal fun validHost(host: String): Boolean {
     val parts = host.split(".")
     return parts.size == 4 && parts.all { it.toIntOrNull() in 0..255 && it.toInt().toString() == it } &&
         parts[0].toInt() in 1..223 && parts[0] != "127"

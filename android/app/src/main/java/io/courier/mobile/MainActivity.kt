@@ -99,6 +99,7 @@ fun Home(app: CourierApp) {
     var target by rememberSaveable { mutableStateOf("") }
     var remove by remember { mutableStateOf("") }
     var pairing by rememberSaveable { mutableStateOf(false) }
+    var inviting by rememberSaveable { mutableStateOf(false) }
     var input by remember { mutableStateOf("") }
     val pcs = app.pcs.values.sortedBy { it.endpoint.name }
     var requested by rememberSaveable { mutableStateOf<String?>(null) }
@@ -229,9 +230,19 @@ fun Home(app: CourierApp) {
         }
     }
 
+    if (inviting) InvitePanel(app, dismiss = { inviting = false }, added = {
+        inviting = false
+        page = 0
+        searching = false
+        query = ""
+    })
     if (pairing) AlertDialog(onDismissRequest = { pairing = false }, title = { Text("添加电脑") }, text = {
         Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
-            Text("在已配置中转或 ZeroTier 的电脑上运行 npm run mobile:pair，扫描二维码，再把手机显示的六位码输入电脑。")
+            Button({ pairing = false; input = ""; inviting = true }, Modifier.fillMaxWidth()) {
+                Text(if (app.invitation == null) "生成邀请链接" else "查看待确认邀请")
+            }
+            HorizontalDivider(color = fog)
+            Label("已有电脑配对码")
             FilledTonalButton({ scan.launch(ScanOptions().setDesiredBarcodeFormats(ScanOptions.QR_CODE)
                 .setOrientationLocked(false).setBeepEnabled(false).setPrompt("扫描 Courier 配对二维码")) }, Modifier.fillMaxWidth()) {
                 Text("打开相机扫码")
