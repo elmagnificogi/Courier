@@ -9,9 +9,33 @@ class SettingsTest {
     @Test fun existingDisplayAndConnectionDefaults() {
         assertFalse(defaults.hideIp)
         assertTrue(defaults.followReplies)
+        assertEquals(listOf(HomeTab.Workbench, HomeTab.Computers, HomeTab.Tasks), defaults.visibleTabs)
         assertFalse(defaults.background)
         assertEquals(TaskAlert("PC", "开发 · 已完成"), defaults.alert("PC", "开发", "done"))
         assertEquals(TaskAlert("PC", "开发 · 等待回答"), defaults.alert("PC", "开发", "question"))
+    }
+
+    @Test fun everyHomeTabCombinationPreservesVisibleSelectionOrFallsBackInOrder() {
+        val tabs = HomeTab.entries
+        for (mask in 0 until (1 shl tabs.size)) {
+            val visible = tabs.filterIndexed { index, _ -> mask and (1 shl index) != 0 }
+            val settings = tabs.fold(defaults) { state, tab -> state.showTab(tab, tab in visible) }
+            assertEquals(visible, settings.visibleTabs)
+            assertEquals(visible.firstOrNull(), settings.homeTab(null))
+            for (page in tabs) {
+                val expected = if (page in visible) page else visible.firstOrNull()
+                assertEquals(expected, settings.homeTab(page))
+            }
+        }
+    }
+
+    @Test fun restoringOneTabLeavesOthersHiddenAndPreservesPreferences() {
+        val settings = defaults.copy(background = true, hideIp = true, hiddenTabs = HomeTab.entries.toSet())
+        assertNull(settings.homeTab(HomeTab.Workbench))
+        val restored = settings.showTab(HomeTab.Tasks, true)
+        assertEquals(listOf(HomeTab.Tasks), restored.visibleTabs)
+        assertEquals(HomeTab.Tasks, restored.homeTab(null))
+        assertEquals(settings, restored.showTab(HomeTab.Tasks, false))
     }
 
     @Test fun questionAndResultFiltersAreIndependent() {

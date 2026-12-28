@@ -31,7 +31,7 @@ private fun CourierApp.copyInvite(text: String) {
 }
 
 @Composable
-internal fun InvitePanel(app: CourierApp, dismiss: () -> Unit, added: () -> Unit) {
+internal fun InvitePanel(app: CourierApp, dismiss: () -> Unit, added: (String) -> Unit) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val file = remember { File(app.filesDir, "invite-servers.txt") }
@@ -64,7 +64,7 @@ internal fun InvitePanel(app: CourierApp, dismiss: () -> Unit, added: () -> Unit
                 if (status == "approved") {
                     app.acceptInvite(invite.endpoint(msg))
                     app.invitation = null
-                    added()
+                    added(pin)
                 }
             }
             "storage" -> error = "中转无法保存配置，请检查服务器权限。"

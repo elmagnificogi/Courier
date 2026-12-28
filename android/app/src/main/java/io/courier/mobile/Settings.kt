@@ -26,18 +26,34 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
+enum class HomeTab(val label: String, val description: String) {
+    Workbench("工作台", "查看会话进度和待回答的问题"),
+    Computers("我的电脑", "管理连接、启动客户端和选择窗口"),
+    Tasks("任务记录", "查找已发送的任务和回复")
+}
+
 data class AppSettings(
     val hideIp: Boolean = false,
     val followReplies: Boolean = true,
     val background: Boolean = false,
     val questionAlerts: Boolean = true,
     val resultAlerts: Boolean = true,
-    val hideDetails: Boolean = false
+    val hideDetails: Boolean = false,
+    val hiddenTabs: Set<HomeTab> = emptySet()
 ) {
+    val visibleTabs get() = HomeTab.entries.filterNot { it in hiddenTabs }
+
+    fun showTab(tab: HomeTab, show: Boolean) =
+        copy(hiddenTabs = if (show) hiddenTabs - tab else hiddenTabs + tab)
+
+    fun homeTab(preferred: HomeTab?): HomeTab? =
+        preferred?.takeUnless { it in hiddenTabs } ?: visibleTabs.firstOrNull()
+
     fun save(prefs: SharedPreferences) {
         prefs.edit().putBoolean("hideIp", hideIp).putBoolean("followReplies", followReplies)
             .putBoolean("background", background).putBoolean("questionAlerts", questionAlerts)
-            .putBoolean("resultAlerts", resultAlerts).putBoolean("hideDetails", hideDetails).apply()
+            .putBoolean("resultAlerts", resultAlerts).putBoolean("hideDetails", hideDetails)
+            .putStringSet("hiddenHomeTabs", hiddenTabs.map { it.name }.toSet()).apply()
     }
 
     companion object {
@@ -47,7 +63,10 @@ data class AppSettings(
             background = prefs.getBoolean("background", false),
             questionAlerts = prefs.getBoolean("questionAlerts", true),
             resultAlerts = prefs.getBoolean("resultAlerts", true),
-            hideDetails = prefs.getBoolean("hideDetails", false)
+            hideDetails = prefs.getBoolean("hideDetails", false),
+            hiddenTabs = prefs.getStringSet("hiddenHomeTabs", null).orEmpty().mapNotNull { key ->
+                HomeTab.entries.find { it.name == key }
+            }.toSet()
         )
     }
 
@@ -107,6 +126,14 @@ fun SettingsScreen(app: CourierApp, back: () -> Unit) {
                 HorizontalDivider(Modifier.padding(horizontal = 18.dp), color = fog)
                 Option("自动跟随新回复", "对话有新内容时滚到最新，上滑阅读时暂停", settings.followReplies) {
                     app.updateSettings(settings.copy(followReplies = it))
+                }
+            }
+            SettingsGroup("首页标签") {
+                HomeTab.entries.forEachIndexed { index, tab ->
+                    if (index > 0) HorizontalDivider(Modifier.padding(horizontal = 18.dp), color = fog)
+                    Option(tab.label, tab.description, tab !in settings.hiddenTabs) { show ->
+                        app.updateSettings(app.settings.showTab(tab, show))
+                    }
                 }
             }
             SettingsGroup("连接") {

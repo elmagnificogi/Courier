@@ -142,7 +142,7 @@ fun Pc.searchDesk(query: String): List<DeskRow> {
 }
 
 fun LazyListScope.workbench(app: CourierApp, pcs: List<Pc>, now: Long, query: String, filter: DeskFilter,
-    select: (DeskFilter) -> Unit, devices: () -> Unit) {
+    select: (DeskFilter) -> Unit, devices: (String) -> Unit) {
     val last = app.lastOpened()
     val all = pcs.flatMap { it.searchDesk(query) }
     val rows = all.filter(filter::accepts).sortedWith(compareBy<DeskRow> { it.rank }.thenByDescending { it.at })
@@ -167,7 +167,7 @@ fun LazyListScope.workbench(app: CourierApp, pcs: List<Pc>, now: Long, query: St
     items(rows, key = { it.dest.tag }) { row ->
         val pc = app.pcs[row.dest.pin] ?: return@items
         Column(Modifier.fillMaxWidth().background(Color.White, rounded).clickable {
-            if (row.dest.target.isEmpty()) devices() else app.destination = row.dest
+            if (row.dest.target.isEmpty()) devices(row.dest.pin) else app.destination = row.dest
         }.padding(16.dp), verticalArrangement = Arrangement.spacedBy(7.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 val ide = row.dest.target.substringBefore(':').replaceFirstChar { it.uppercase() }
@@ -198,7 +198,7 @@ fun TaskLanding(app: CourierApp, pc: Pc, d: Destination, back: () -> Unit) {
     }
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(18.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        TextButton(back) { Text("‹  返回工作台") }
+        TextButton(back) { Text("‹  返回") }
         Text(pc.endpoint.name, fontSize = 22.sp, fontWeight = FontWeight.Bold)
         when {
             !live -> Label("窗口离线")

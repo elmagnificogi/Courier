@@ -107,6 +107,20 @@ internal fun Body(text: String) {
 }
 
 @Composable
+internal fun OutgoingMessage(prompt: String, at: Long) {
+    Column(Modifier.fillMaxWidth().padding(start = 32.dp), horizontalAlignment = Alignment.End,
+        verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Label(if (at > 0) "我  " + messageTime(at) else "我")
+        SelectionContainer {
+            // The selection container may occupy the full row. Align the bubble inside it.
+            Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterEnd) {
+                Text(prompt, Modifier.background(mint, rounded).padding(15.dp), color = ink)
+            }
+        }
+    }
+}
+
+@Composable
 fun TaskCard(task: Task, computer: String, showOpen: Boolean = true, open: () -> Unit) {
     var expanded by rememberSaveable(task.id) { mutableStateOf(false) }
     Column(Modifier.fillMaxWidth().background(Color.White, rounded).padding(16.dp),
@@ -268,10 +282,10 @@ fun Conversation(app: CourierApp, pc: Pc, target: String, back: () -> Unit) {
                 if (turn != null && turn.session.isNotBlank() && "history" in pc.features) key(turn.session, turn.turnId, prompt) {
                     History(app, pc, turn, task, prompt, scroll, anchor) { follow = false }
                 }
-                if (prompt.isNotBlank()) Label("我  " + messageTime(turn?.startedAt?.takeIf { it > 0 && !useTask } ?: task?.takeIf { it.prompt.trim() == prompt.trim() }?.startedAt ?: 0),
-                    modifier = Modifier.align(Alignment.End))
-                if (prompt.isNotBlank()) SelectionContainer(Modifier.align(Alignment.End)) {
-                    Text(prompt, Modifier.background(mint, rounded).padding(15.dp), color = ink)
+                if (prompt.isNotBlank()) {
+                    val at = turn?.startedAt?.takeIf { it > 0 && !useTask }
+                        ?: task?.takeIf { it.prompt.trim() == prompt.trim() }?.startedAt ?: 0
+                    OutgoingMessage(prompt, at)
                 }
                 if (answer.isNotEmpty()) Column(Modifier.fillMaxWidth().background(Color.White, rounded).padding(16.dp)) {
                     val split = remember(answer) { answer.split("\n\n").let { parts ->

@@ -8,6 +8,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.*
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -25,6 +26,11 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.semantics.onLongClick
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -85,24 +91,36 @@ fun Badge(label: String, attention: Boolean = false) {
 
 @Composable
 fun Home(app: CourierApp) {
-    var page by rememberSaveable { mutableIntStateOf(if (app.hasPairedComputer) 2 else 0) }
+    val tabs = app.settings.visibleTabs
+    var selectedPage by rememberSaveable {
+        mutableStateOf<HomeTab?>(if (app.hasPairedComputer) HomeTab.Workbench else HomeTab.Computers)
+    }
+    val page = app.settings.homeTab(selectedPage)
     var settingsOpen by rememberSaveable { mutableStateOf(false) }
     var searching by rememberSaveable { mutableStateOf(false) }
     var query by rememberSaveable { mutableStateOf("") }
     var focus by rememberSaveable { mutableStateOf(DeskFilter.All) }
     val list = key(page) { rememberLazyListState() }
     var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
-    LaunchedEffect(page) {
-        while (page == 2) {
+    fun selectTab(tab: HomeTab?) {
+        selectedPage = tab
+        query = ""
+        searching = false
+        focus = DeskFilter.All
+    }
+    LaunchedEffect(page, settingsOpen) {
+        if (settingsOpen) return@LaunchedEffect
+        if (page != selectedPage) selectTab(page)
+        while (page == HomeTab.Workbench) {
             now = System.currentTimeMillis()
             kotlinx.coroutines.delay(15000)
         }
     }
     var selected by rememberSaveable { mutableStateOf("") }
     var target by rememberSaveable { mutableStateOf("") }
-    var remove by remember { mutableStateOf("") }
     var pairing by rememberSaveable { mutableStateOf(false) }
     var inviting by rememberSaveable { mutableStateOf(false) }
+    var detailPin by rememberSaveable { mutableStateOf("") }
     var input by remember { mutableStateOf("") }
     val pcs = app.pcs.values.sortedBy { it.endpoint.name }
     var requested by rememberSaveable { mutableStateOf<String?>(null) }
@@ -112,12 +130,17 @@ fun Home(app: CourierApp) {
         app.destination = null
         if (d.pin !in app.pcs) return@LaunchedEffect
         pairing = false
-        remove = ""
+        inviting = false
+        detailPin = ""
         settingsOpen = false
         selected = d.pin
         target = d.target
         ticket = d.task
         requested = d.session
+    }
+    fun showComputer(pin: String) {
+        if (HomeTab.Computers in tabs) selectTab(HomeTab.Computers)
+        else detailPin = pin
     }
     fun bind(raw: String) {
         runCatching {
@@ -125,7 +148,7 @@ fun Home(app: CourierApp) {
             app.add(endpoint, token)
             pairing = false
             input = ""
-            page = 0
+            showComputer(endpoint.pin)
         }.onFailure { app.note("无法识别配对信息，请使用 Courier 电脑端生成的二维码。") }
     }
     val scan = rememberLauncherForActivityResult(ScanContract()) { result -> result.contents?.let { bind(it) } }
@@ -146,6 +169,17 @@ fun Home(app: CourierApp) {
         }
         return
     }
+    @Composable
+    fun computerCard(pc: Pc) {
+        DeviceCard(app, pc, app.settings.hideIp, onRemoveConfirmed = {
+            detailPin = ""
+            app.remove(pc.endpoint.pin)
+        }, reconnect = { app.reconnect(pc.endpoint.pin) }) {
+            detailPin = ""
+            selected = pc.endpoint.pin
+            target = it
+        }
+    }
     Column(Modifier.fillMaxSize()) {
         Row(Modifier.fillMaxWidth().padding(start = 21.dp, end = 14.dp, top = 14.dp, bottom = 16.dp),
             verticalAlignment = Alignment.CenterVertically) {
@@ -161,27 +195,29 @@ fun Home(app: CourierApp) {
             }
             IconButton({ settingsOpen = true }) { Icon(Icons.Default.Settings, "设置", tint = pine) }
         }
-        Row(Modifier.fillMaxWidth().padding(horizontal = 18.dp), horizontalArrangement = Arrangement.spacedBy(8.dp),
+        val canSearch = page != null && page != HomeTab.Computers && pcs.isNotEmpty()
+        if (tabs.isNotEmpty()) Row(Modifier.fillMaxWidth().padding(horizontal = 18.dp), horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically) {
-            listOf(2 to "工作台", 0 to "我的电脑", 1 to "任务记录").forEach { (index, text) ->
-                FilterChip(page == index, { page = index; query = ""; searching = false }, { Text(text) })
+            tabs.forEach { tab ->
+                key(tab) { FilterChip(page == tab, { selectTab(tab) }, { Text(tab.label) }) }
             }
             Spacer(Modifier.weight(1f))
-            if (page != 0 && pcs.isNotEmpty()) IconButton({
+            if (canSearch) IconButton({
                 searching = !searching
                 query = ""
                 focus = DeskFilter.All
             }) { Icon(if (searching) Icons.Default.Close else Icons.Default.Search,
                 if (searching) "退出搜索" else "跨电脑搜索", tint = pine) }
         }
-        val filter = query.trim()
-        if (searching && page != 0 && pcs.isNotEmpty()) {
+        val showSearch = searching && canSearch && page == selectedPage
+        val filter = if (showSearch) query.trim() else ""
+        if (showSearch) {
             BackHandler { searching = false; query = "" }
             OutlinedTextField(query, { query = it.take(100) },
                 Modifier.fillMaxWidth().padding(horizontal = 16.dp), singleLine = true, shape = rounded,
-                placeholder = { Text(if (page == 2) "搜索电脑、项目、会话或任务" else "搜索电脑、提问或回复") })
+                placeholder = { Text(if (page == HomeTab.Workbench) "搜索电脑、项目、会话或任务" else "搜索电脑、提问或回复") })
         }
-        if (page == 2 && searching) {
+        if (page == HomeTab.Workbench && showSearch) {
             // Loading a history index never switches a desktop tab or resumes a task.
             pcs.forEach { pc ->
                 val targets = pc.historyTargets()
@@ -192,7 +228,7 @@ fun Home(app: CourierApp) {
                 }
             }
         }
-        val records = if (page == 1) taskResults(pcs, filter) else emptyList()
+        val records = if (page == HomeTab.Tasks) taskResults(pcs, filter) else emptyList()
         LaunchedEffect(filter, focus, searching) { list.scrollToItem(0) }
         LazyColumn(Modifier.weight(1f).fillMaxWidth(), state = list, contentPadding = PaddingValues(16.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)) {
@@ -210,16 +246,18 @@ fun Home(app: CourierApp) {
                     }
                 }
             }
-            if (page == 2 && pcs.isNotEmpty()) workbench(app, pcs, now, filter, focus, { focus = it }) {
-                page = 0; searching = false; query = ""
-            }
-            if (page == 0) items(pcs, key = { it.endpoint.pin }) { pc ->
-                DeviceCard(app, pc, app.settings.hideIp, { remove = pc.endpoint.pin }, { app.reconnect(pc.endpoint.pin) }) {
-                    selected = pc.endpoint.pin
-                    target = it
+            if (page == null && pcs.isNotEmpty()) item {
+                Column(Modifier.fillMaxWidth().padding(top = 24.dp), horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Label("首页标签已全部隐藏")
+                    FilledTonalButton({ settingsOpen = true }) { Text("设置首页标签") }
                 }
             }
-            if (page == 1) {
+            if (page == HomeTab.Workbench && pcs.isNotEmpty()) {
+                workbench(app, pcs, now, filter, focus, { focus = it }, ::showComputer)
+            }
+            if (page == HomeTab.Computers) items(pcs, key = { it.endpoint.pin }) { pc -> computerCard(pc) }
+            if (page == HomeTab.Tasks) {
                 if (records == null) item { Label("正在搜索任务记录…") }
                 else if (records.isEmpty() && pcs.isNotEmpty()) item {
                     Label(if (filter.isBlank()) "暂无任务记录" else "没有匹配的任务")
@@ -233,11 +271,18 @@ fun Home(app: CourierApp) {
         }
     }
 
-    if (inviting) InvitePanel(app, dismiss = { inviting = false }, added = {
+    // Keep pairing codes and offline controls accessible even when the computers tab is hidden.
+    app.pcs[detailPin]?.let { pc ->
+        androidx.compose.ui.window.Dialog(onDismissRequest = { detailPin = "" }) {
+            Column(Modifier.fillMaxWidth().background(Color.White, rounded).verticalScroll(rememberScrollState())) {
+                computerCard(pc)
+                TextButton({ detailPin = "" }, Modifier.align(Alignment.End).padding(end = 12.dp)) { Text("关闭") }
+            }
+        }
+    }
+    if (inviting) InvitePanel(app, dismiss = { inviting = false }, added = { pin ->
         inviting = false
-        page = 0
-        searching = false
-        query = ""
+        showComputer(pin)
     })
     if (pairing) AlertDialog(onDismissRequest = { pairing = false }, title = { Text("添加电脑") }, text = {
         Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
@@ -254,13 +299,6 @@ fun Home(app: CourierApp) {
         }
     }, confirmButton = { TextButton({ bind(input) }, enabled = input.isNotBlank()) { Text("使用配对信息") } },
         dismissButton = { TextButton({ pairing = false; input = "" }) { Text("取消") } })
-
-    app.pcs[remove]?.let { pc ->
-        AlertDialog(onDismissRequest = { remove = "" }, title = { Text("移除 " + pc.endpoint.name + "？") },
-            text = { Text("本机会删除记录并尝试撤销授权。电脑离线时，请在电脑端用 npm run mobile -- list 和 revoke 撤销授权。") },
-            confirmButton = { TextButton({ app.remove(remove); remove = "" }) { Text("移除", color = rust) } },
-            dismissButton = { TextButton({ remove = "" }) { Text("取消") } })
-    }
 }
 
 @Composable
@@ -299,9 +337,9 @@ private fun LaunchMenu(app: CourierApp, pc: Pc) {
         }
         DropdownMenu(expanded, { expanded = false }) {
             val commands = buildList {
-                add("cursor" to "启动 Cursor")
-                if ("launchAgents" in pc.features) add("cursorAgents" to "打开 Cursor Agents")
-                add("codex" to "启动 Codex")
+                add("cursor" to "Cursor")
+                if ("launchAgents" in pc.features) add("cursorAgents" to "Cursor Agents")
+                add("codex" to "Codex")
             }
             for ((ide, label) in commands) {
                 DropdownMenuItem(text = { Text(label) }, onClick = {
@@ -326,11 +364,44 @@ private fun LaunchMenu(app: CourierApp, pc: Pc) {
 }
 
 @Composable
-private fun DeviceCard(app: CourierApp, pc: Pc, hideIp: Boolean, remove: () -> Unit, reconnect: () -> Unit, open: (String) -> Unit) {
-    Column(Modifier.fillMaxWidth().background(Color.White, rounded).padding(16.dp)) {
+private fun RemoveComputerDialog(pc: Pc, dismiss: () -> Unit, onConfirm: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = dismiss,
+        title = { Text("移除「" + pc.endpoint.name + "」？") },
+        text = {
+            Text("将删除手机上这台电脑的配对记录、草稿和会话标记。" +
+                if (pc.online) "同时会尝试撤销电脑端授权。"
+                else "电脑当前离线，请在电脑端手动撤销授权。")
+        },
+        confirmButton = { TextButton(onConfirm) { Text("移除", color = rust) } },
+        dismissButton = { TextButton(dismiss) { Text("取消") } }
+    )
+}
+
+@Composable
+private fun DeviceCard(app: CourierApp, pc: Pc, hideIp: Boolean, onRemoveConfirmed: () -> Unit, reconnect: () -> Unit, open: (String) -> Unit) {
+    var confirming by remember(pc.endpoint.pin) { mutableStateOf(false) }
+    val haptics = LocalHapticFeedback.current
+    val requestRemoval = {
+        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+        confirming = true
+    }
+    if (confirming) {
+        RemoveComputerDialog(pc, dismiss = { confirming = false }) {
+            confirming = false
+            onRemoveConfirmed()
+        }
+    }
+    // Child buttons and window rows handle their own presses. Only listen on the card surface.
+    Column(Modifier.fillMaxWidth().background(Color.White, rounded)
+        .pointerInput(pc.endpoint.pin, haptics) {
+            detectTapGestures(onLongPress = { requestRemoval() })
+        }.padding(16.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Box(Modifier.size(10.dp).background(if (pc.online) pine else Color(0xFFA8B6B3), CircleShape))
-            Column(Modifier.padding(start = 10.dp).weight(1f)) {
+            Column(Modifier.padding(start = 10.dp).weight(1f).semantics(mergeDescendants = true) {
+                onLongClick(label = "移除电脑") { requestRemoval(); true }
+            }) {
                 Text(pc.endpoint.name, fontSize = 19.sp, fontWeight = FontWeight.SemiBold)
                 val address = if (pc.via == "中转") pc.endpoint.relay?.host.orEmpty() else pc.endpoint.host
                 Label(if (hideIp || address.isBlank()) pc.connectionLabel else address + "  ·  " + pc.connectionLabel,
@@ -338,7 +409,6 @@ private fun DeviceCard(app: CourierApp, pc: Pc, hideIp: Boolean, remove: () -> U
             }
             if (pc.online && "launchDesktop" in pc.features) LaunchMenu(app, pc)
             if (!pc.online && pc.code.isEmpty()) IconButton(reconnect) { Icon(Icons.Default.Refresh, "重连") }
-            IconButton(remove) { Icon(Icons.Default.Close, "移除电脑", tint = muted) }
         }
         if (pc.code.isNotBlank()) {
             Label("请在这台电脑的配对终端输入", modifier = Modifier.padding(top = 16.dp))

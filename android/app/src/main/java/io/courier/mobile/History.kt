@@ -8,7 +8,6 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.*
 import java.util.UUID
@@ -92,10 +91,7 @@ internal fun History(app: CourierApp, pc: Pc, turn: Turn, task: Task?, prompt: S
     if (needle.isNotBlank()) Label("匹配 " + filtered.size + " 条历史记录")
     for (row in filtered) key(row.id) {
         Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            Label("我  " + messageTime(row.at), modifier = Modifier.align(Alignment.End))
-            SelectionContainer(Modifier.align(Alignment.End)) {
-                Text(row.prompt, Modifier.background(mint, rounded).padding(14.dp))
-            }
+            OutgoingMessage(row.prompt, row.at)
             Steps(row.steps)
             if (row.text.isNotBlank()) Column(Modifier.fillMaxWidth().background(Color.White, rounded).padding(14.dp)) {
                 Label("最终结果  " + messageTime(row.finishedAt), pine)
