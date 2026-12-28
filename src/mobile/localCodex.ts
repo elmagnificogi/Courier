@@ -393,7 +393,7 @@ export class LocalCodex {
     this.readVersion++;
     this.lastRead = undefined;
     if (project) return "下一条消息将在「" + project.label + "」新建 Codex 会话。";
-    return key ? "已切换本机会话。" : "下一条消息将在当前 Courier 项目中新建 Codex 会话。";
+    return key ? "" : "下一条消息将在当前 Courier 项目中新建 Codex 会话。";
   }
 
   private showQuestion() {

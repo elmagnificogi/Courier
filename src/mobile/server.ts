@@ -238,7 +238,7 @@ export async function serveMobile(store: MobileStore, host: string, port: number
     try {
       if (msg.type === "switch") {
         const text = await agent.switch(msg.revision, msg.key);
-        emit(socket, { type: "notice", text });
+        if (text) emit(socket, { type: "notice", text });
         await refresh(true);
         return;
       }

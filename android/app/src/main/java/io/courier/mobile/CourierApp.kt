@@ -396,7 +396,8 @@ class CourierApp : Application() {
                         }
                         "notice", "error" -> {
                             if (kind == "error") drafts.receipt(id, ticket, false)
-                            note(msg.optString("text"))
+                            val text = msg.optString("text")
+                            if (kind == "error" || showNotice(text)) note(text)
                             return@post
                         }
                     }

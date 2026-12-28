@@ -11,9 +11,11 @@ import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.ui.*
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -25,6 +27,40 @@ import io.noties.markwon.ext.tables.TablePlugin
 import kotlinx.coroutines.launch
 import java.text.DateFormat
 import java.util.*
+
+// A page is inserted above the reader. A streamed reply grows below the reader.
+// Only the latter depends on the auto-follow setting.
+internal class ConversationAnchor {
+    private var prepending = false
+
+    fun onPrepend() { prepending = true }
+
+    fun adjustment(previousMax: Int, max: Int, offset: Int, follow: Boolean): Int {
+        val inserted = prepending
+        prepending = false
+        // The first measure and shrinking ranges are already clamped by ScrollState.
+        if (max <= previousMax) return 0
+        return when {
+            follow -> max - offset
+            inserted -> max - previousMax
+            else -> 0
+        }
+    }
+}
+
+private fun Modifier.conversationScroll(scroll: ScrollState, anchor: ConversationAnchor, follow: Boolean) =
+    layout { measurable, constraints ->
+        val previousMax = Snapshot.withoutReadObservation { scroll.maxValue }
+        val content = measurable.measure(constraints)
+        // verticalScroll has measured the new range. Correct it before placement, so the
+        // previous offset is never drawn against the new history, even for one frame.
+        Snapshot.withoutReadObservation {
+            val delta = anchor.adjustment(previousMax, scroll.maxValue, scroll.value,
+                follow && !scroll.isScrollInProgress)
+            if (delta != 0) scroll.dispatchRawDelta(delta.toFloat())
+        }
+        layout(content.width, content.height) { content.place(0, 0) }
+    }.verticalScroll(scroll)
 
 fun codeBlocks(text: String): List<String> {
     val result = mutableListOf<String>()
@@ -212,7 +248,8 @@ fun Conversation(app: CourierApp, pc: Pc, target: String, back: () -> Unit) {
         val prompt = if (useTask) task!!.prompt else turn?.prompt.orEmpty()
         val answer = if (useTask) task!!.text else turn?.text.orEmpty()
         // Start at the end on the first layout, including when reopening an already loaded conversation.
-        val scroll = remember(turn?.session) { ScrollState(Int.MAX_VALUE) }
+        val scroll = remember(turn?.draftScope) { ScrollState(Int.MAX_VALUE) }
+        val anchor = remember(scroll) { ConversationAnchor() }
         val autoFollow = app.settings.followReplies
         val scope = rememberCoroutineScope()
         var follow by remember(scroll, autoFollow) { mutableStateOf(autoFollow) }
@@ -224,16 +261,12 @@ fun Conversation(app: CourierApp, pc: Pc, target: String, back: () -> Unit) {
                 else if (!moving && !moreBelow) follow = true
             }
         }
-        LaunchedEffect(scroll, scroll.maxValue, follow) {
-            if (follow && !scroll.isScrollInProgress && scroll.maxValue != Int.MAX_VALUE) {
-                scroll.scrollTo(scroll.maxValue)
-            }
-        }
         Box(Modifier.weight(1f)) {
-            Column(Modifier.fillMaxSize().verticalScroll(scroll).padding(16.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+            Column(Modifier.fillMaxSize().conversationScroll(scroll, anchor, follow).padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp, Alignment.Bottom)) {
                 if (!live && turn != null) Label("只读缓存")
                 if (turn != null && turn.session.isNotBlank() && "history" in pc.features) key(turn.session, turn.turnId, prompt) {
-                    History(app, pc, turn, task, prompt, scroll) { follow = false }
+                    History(app, pc, turn, task, prompt, scroll, anchor) { follow = false }
                 }
                 if (prompt.isNotBlank()) Label("我  " + messageTime(turn?.startedAt?.takeIf { it > 0 && !useTask } ?: task?.takeIf { it.prompt.trim() == prompt.trim() }?.startedAt ?: 0),
                     modifier = Modifier.align(Alignment.End))
@@ -292,7 +325,7 @@ fun Conversation(app: CourierApp, pc: Pc, target: String, back: () -> Unit) {
                 }
             }
             if (!follow && scroll.canScrollForward) FilledTonalButton({
-                if (autoFollow) follow = true else scope.launch { scroll.scrollTo(scroll.maxValue) }
+                scope.launch { scroll.scrollTo(scroll.maxValue) }
             }, Modifier.align(Alignment.BottomCenter).padding(6.dp)) { Text("回到最新") }
         }
         if (failure != null && live) {

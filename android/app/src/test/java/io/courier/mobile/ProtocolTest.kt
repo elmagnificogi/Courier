@@ -7,6 +7,14 @@ import org.json.JSONObject
 class ProtocolTest {
     private val pin = "a".repeat(64)
     private val endpoint = Endpoint("10.1.2.3", 8790, pin, "work")
+    @Test fun suppressOnlyLegacySessionSwitchConfirmation() {
+        assertFalse(showNotice("已切换本机会话。"))
+        assertFalse(showNotice("已切换本机会话"))
+        assertFalse(showNotice(""))
+        assertTrue(showNotice("下一条消息将在「Courier」新建 Codex 会话。"))
+        assertTrue(showNotice("会话状态已变化。"))
+    }
+
     @Test fun nativeQuestionAndReceipt() {
         val view = obj("target" to "codex:local", "title" to "test", "session" to "s", "revision" to pin,
             "prompt" to "test", "text" to "", "busy" to true, "stop" to false, "submit" to false,

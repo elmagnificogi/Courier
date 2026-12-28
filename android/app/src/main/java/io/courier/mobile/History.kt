@@ -24,7 +24,8 @@ private fun Steps(steps: String) {
 }
 
 @Composable
-fun History(app: CourierApp, pc: Pc, turn: Turn, task: Task?, prompt: String, scroll: ScrollState, pause: () -> Unit) {
+internal fun History(app: CourierApp, pc: Pc, turn: Turn, task: Task?, prompt: String,
+                     scroll: ScrollState, anchor: ConversationAnchor, pause: () -> Unit) {
     val pin = pc.endpoint.pin
     val live = pc.live(turn.target)
     val scope = rememberCoroutineScope()
@@ -49,19 +50,13 @@ fun History(app: CourierApp, pc: Pc, turn: Turn, task: Task?, prompt: String, sc
                 val page = msg.getJSONArray("rows").mapRows {
                     PastTurn(it.getString("id"), it.optLong("at"), it.getString("prompt"), it.optString("steps"), it.getString("text"), it.optLong("finishedAt"))
                 }
-                val oldHeight = scroll.maxValue
-                val oldOffset = scroll.value
+                val merged = (page.asReversed() + rows).distinctBy { it.id }
+                if (merged.size > rows.size && query.isNullOrBlank()) anchor.onPrepend()
                 source = msg.getString("source")
-                rows = (page.asReversed() + rows).distinctBy { it.id }
+                rows = merged
                 val next = msg.optString("next")
                 more = next.isNotBlank() && next != cursor
                 cursor = next
-                if (!initial && oldHeight != Int.MAX_VALUE && query.isNullOrBlank()) {
-                    withFrameNanos { }
-                    withFrameNanos { }
-                    if (oldOffset < 100 && scroll.maxValue > oldHeight)
-                        scroll.scrollTo(oldOffset + scroll.maxValue - oldHeight)
-                }
             } catch (e: Exception) {
                 currentCoroutineContext().ensureActive()
                 error = if (e is IllegalStateException) e.message.orEmpty() else "读取历史超时，请重试。"
@@ -79,7 +74,8 @@ fun History(app: CourierApp, pc: Pc, turn: Turn, task: Task?, prompt: String, sc
         sameTurn && prompt.isNotBlank() && it.prompt.trim() == prompt.trim()
     }
     val needle = query.orEmpty().trim()
-    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+    if (rows.isNotEmpty() || cursor.isNotEmpty() || error.isNotBlank()) Row(Modifier.fillMaxWidth().heightIn(min = 48.dp),
+        verticalAlignment = Alignment.CenterVertically) {
         if (more && !loading) TextButton({ loadPage() }, enabled = live) { Text(if (error.isBlank()) "加载更早对话" else "重试") }
         else if (loading) Label("正在读取…")
         else if (source == "tasks") Label("仅含任务记录")

@@ -176,7 +176,7 @@ async function testLocalCodex() {
   const blank = await local.view();
   assert.equal((await local.sessions())[0]?.title, thread.name);
   await assert.rejects(local.switch(blank.revision, "unknown"));
-  await local.switch(blank.revision, thread.id);
+  assert.equal(await local.switch(blank.revision, thread.id), "");
   const before = await local.view();
   assert.equal(before.text, "已完成");
   await assert.rejects(local.send(blank.revision, "stale", {}));
