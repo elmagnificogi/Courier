@@ -21,6 +21,8 @@
 
 ## 安卓手机连接多台电脑
 
+在「我的电脑」点在线电脑旁边的「启动」，可正常启动 Cursor、打开独立 Cursor Agents 窗口或启动 Codex。每台电脑都要更新 Courier。详见[从手机启动电脑客户端](docs/mobile.md#从手机启动电脑客户端)。
+
 在 [GitHub Releases](https://github.com/elmagnificogi/Courier/releases/latest) 下载安卓安装包和电脑端压缩包。安卓正式版与调试版签名不同，切换版本需要卸载原应用并重新配对。
 
 手机和每台电脑可以加入同一个 ZeroTier 网络，也可以按 [中转部署与接入](docs/relay.md) 配置独立的出站中转。自动模式优先尝试直连，直连慢时并行尝试中转，选择先接通的线路。可在 APP 设置里按电脑选择线路。电脑端运行 `npm run mobile -- status` 检查两条路径。

@@ -70,6 +70,17 @@ class CursorWindow {
     static string Read(E node){
         return string.Join(" ",Walk(node).Where(x=>x.Cached.ControlType==ControlType.Text).Select(Name).Where(s=>s.Length>0)).Trim();
     }
+    // Agents exposes the send time as a sibling of the message body. Only
+    // exclude that separate UI label, never edit a user's own timestamp text.
+    static string ReadPrompt(E node) {
+        var children=node.CachedChildren;
+        if(children==null||children.Count<2)return Read(node);
+        var last=children[children.Count-1];
+        if(last.Cached.ControlType!=ControlType.Text||
+           !Regex.IsMatch(Name(last),@"^(?:消息发送于|消息已发送于|訊息傳送於|已傳送訊息：|Message sent\b|Message envoyé\b|送信日時：).*\d",RegexOptions.IgnoreCase))return Read(node);
+        var body=string.Join(" ",children.Cast<E>().Take(children.Count-1).Select(Read).Where(s=>s.Length>0)).Trim();
+        return body.Length>0?body:Read(node);
+    }
     static string Draft(string s){return (s??"").Replace("\r\n","\n").Replace('\r','\n').TrimEnd('\n');}
     static T Pattern<T>(E e, AutomationPattern pattern) where T:class {
         object p;
@@ -86,6 +97,7 @@ class CursorWindow {
     }
     class Host {
         public string target,title;
+        public bool agentWindow;
         [ScriptIgnore] public IntPtr handle;
         [ScriptIgnore] public int pid;
     }
@@ -106,8 +118,13 @@ class CursorWindow {
             var s=new StringBuilder(512); GetClassName(w,s,512);
             if(s.ToString()!="Chrome_WidgetWin_1")return true;
             GetWindowText(w,s,512);
-            if(!Regex.IsMatch(s.ToString(),@"(?:^| - )(Cursor|Grok Build)(?: \[.*\])?$",RegexOptions.IgnoreCase))return true;
-            rows.Add(new Host{pid=pid,handle=w,title=s.ToString(),target="cursor:uia-"+Hash(pid,apps[pid],w.ToInt64()).Substring(0,24)});
+            var title=s.ToString().Trim();
+            // The standalone Agents workbench has no project suffix. Debug builds
+            // replace "Agents" with a middle dot and the CDP port.
+            var match=Regex.Match(title,@"(?:^|\s+[-–—]\s+)(?:Cursor|Grok Build)(?<agent> Agents?(?: Window)?| · CDP \d{1,5}| v?\d+\.\d+\.\d+(?:[-+][\w.-]+)?)?(?: \[.*\])?$",RegexOptions.IgnoreCase);
+            if(!match.Success)return true;
+            rows.Add(new Host{pid=pid,handle=w,title=title,agentWindow=match.Groups["agent"].Success,
+                target="cursor:uia-"+Hash(pid,apps[pid],w.ToInt64()).Substring(0,24)});
             return true;
         },IntPtr.Zero);
         return rows;
@@ -122,7 +139,7 @@ class CursorWindow {
         return root.GetUpdatedCache(cache);
     }
     class Frame {
-        public string stamp="",tab="",tabId="",prompt="",question="",hint="",text="";
+        public string stamp="",tab="",tabId="",prompt="",question="",hint="",text="",messageKey="",editorKey="";
         [ScriptIgnore] public string context="";
         public bool busy,stop,submit,freeform,minimized,available;
         public string[] choices=new string[0];
@@ -160,6 +177,62 @@ class CursorWindow {
         f.submit=f.ok!=null;
         f.hint=f.submit?"选择后点「提交选择」，由 Cursor 继续。":"在 Cursor 中选择一项。";
     }
+    // Agents has its own transcript, input and tab strip. Do not collect
+    // arbitrary window text, activity groups, tool output or side panels.
+    static Frame InspectAgents(Host host,List<E> all) {
+        var f=new Frame();
+        var tabs=all.Where(x=>x.Cached.ControlType==ControlType.TabItem&&Has(x,"ui-tab-system-tab")).ToArray();
+        var active=Only(tabs.Where(Selected))??Only(tabs);
+        f.tabNodes=tabs;
+        f.tabs=tabs.Select(x=>(object)new{key=Hash(Id(x),Name(x)),title=Name(x),selected=x==active}).ToArray();
+        f.tab=Name(active);
+        var inputs=all.Where(x=>Has(x,"ui-prompt-input")).ToArray();
+        var input=Only(inputs);
+        var scope=Shown(input).ToList();
+        var logs=all.Where(x=>Has(x,"mg-transcript-scroller")).ToArray();
+        var log=Only(logs);
+        var editor=Only(scope.Where(x=>x.Cached.ControlType==ControlType.Edit&&Has(x,"ui-prompt-input-editor__input")));
+        f.editor=editor;
+        f.tabId=Hash(host.target,Id(active??editor));
+        bool ambiguous=inputs.Length>1||logs.Length>1||(tabs.Length>1&&active==null);
+        var blocked=all.Skip(1).Any(x=>Has(x,"monaco-dialog")||Has(x,"monaco-dialog-box")||x.Cached.ControlType==ControlType.Window);
+        if(ambiguous||blocked||editor==null) {
+            f.hint=ambiguous?"请在 Cursor Agents 中只展开一个聊天。":
+                blocked?"请先处理 Cursor Agents 的弹窗。":
+                all.Any(x=>x.Cached.ControlType==ControlType.Button&&Regex.IsMatch(Name(x),@"^(Log In|Sign In|登录)$",RegexOptions.IgnoreCase))?
+                    "请先在电脑上登录 Cursor Agents。":"请在 Cursor Agents 中打开聊天，等待输入框就绪。";
+            f.stamp=Hash(host.target,f.tabId,f.hint);return f;
+        }
+        f.available=true;
+        f.editorKey=Hash(host.target,Id(editor));
+        f.create=Only(all.Where(x=>x.Cached.ControlType==ControlType.Button&&
+            Regex.IsMatch(Name(x),@"^(New Chat|新建聊天|新对话)(\s*\(.*\))?$",RegexOptions.IgnoreCase)));
+        // The very same button starts a voice call when the prompt is empty.
+        // Check the accessible action again after filling, before invoking.
+        var button=Only(scope.Where(x=>x.Cached.ControlType==ControlType.Button&&Has(x,"ui-prompt-input-submit-button")));
+        if(Regex.IsMatch(Name(button),@"^(Send( message| prompt)?|发送(消息|提示)?)(\s*\(.*\))?$",RegexOptions.IgnoreCase))f.run=button;
+        if(Regex.IsMatch(Name(button),@"^(Stop( generating| agent| response| chat)?|停止(生成|智能体|任务|回复)?|中止对话)(\s*\(.*\))?$",RegexOptions.IgnoreCase))f.halt=button;
+        f.busy=f.stop=f.halt!=null;
+        var forms=all.Where(x=>Has(x,Form)).ToArray();
+        if(forms.Length==1)Questionnaire(f,forms[0]);
+        else if(forms.Length>1||all.Any(x=>Has(x,"has-pending-questionnaire")||Has(x,"glass-questionnaire-tray"))){
+            f.busy=true;f.hint="请在电脑上处理 Cursor Agents 当前提问。";
+        }
+        var nodes=log!=null?Walk(log).ToList():all;
+        var human=nodes.FindLastIndex(x=>Has(x,"agent-transcript-row-human")||
+            (log!=null&&x.Cached.ControlType==ControlType.Group&&Regex.IsMatch(Name(x),@"^(你|用户|You|User)$")));
+        if(human>=0){
+            f.prompt=ReadPrompt(nodes[human]);
+            f.messageKey=Hash(host.target,Id(nodes[human]));
+        }
+        var blocks=nodes.Skip(human+1).Where(x=>Has(x,"agent-transcript-row-markdown")).Select(Read).Where(t=>t.Length>0);
+        f.text=string.Join("\n\n",blocks);
+        if(f.tab.Length==0)f.tab=f.prompt.Length>0?f.prompt.Substring(0,Math.Min(90,f.prompt.Length)):"Cursor Agents";
+        f.context=Hash(host.target,f.tabId,Id(input),Id(editor),Id(log),f.tab,Id(f.halt),f.busy,
+            f.question,f.choices,f.selected,f.submit,tabs.Select(Id).ToArray());
+        f.stamp=Hash(f.context,f.prompt,f.messageKey);
+        return f;
+    }
     static Frame Inspect(Host host) {
         var f=new Frame();
         if(IsIconic(host.handle)){
@@ -167,6 +240,7 @@ class CursorWindow {
         }
         var root=Snapshot(host);
         var all=Shown(root).ToList();
+        if(host.agentWindow&&!all.Any(x=>Has(x,"composer-bar")))return InspectAgents(host,all);
         var bars=all.Where(x=>Has(x,"composer-bar")).ToList();
         var bar=Only(bars);
         var scope=Shown(bar).ToList();
@@ -201,7 +275,7 @@ class CursorWindow {
         }
         var visibleRows=scope.Where(x=>Has(x,"virtualized-composer-messages-row")).ToList();
         var human=visibleRows.FindLastIndex(x=>Walk(x).Any(n=>Has(n,"composer-human-message")));
-        if(human>=0)f.prompt=Read(Walk(visibleRows[human]).First(x=>Has(x,"composer-human-message")));
+        if(human>=0)f.prompt=ReadPrompt(Walk(visibleRows[human]).First(x=>Has(x,"composer-human-message")));
         var blocks=new List<string>();
         foreach(var row in visibleRows.Skip(human+1)) {
             var parts=Walk(row).ToList();
@@ -292,6 +366,28 @@ class CursorWindow {
     static object Dispatch(Request r) {
         var windows=Windows();
         if(r.op=="list")return windows;
+        if(r.op=="openAgents"){
+            var agents=windows.Where(x=>x.agentWindow).ToArray();
+            if(agents.Length>0){
+                if(agents.Length==1&&IsIconic(agents[0].handle)){
+                    var pattern=Pattern<WindowPattern>(E.FromHandle(agents[0].handle),WindowPattern.Pattern);
+                    Require(pattern!=null,"无法还原 Agents 窗口。");
+                    pattern.SetWindowVisualState(WindowVisualState.Normal);
+                }
+                return "existing";
+            }
+            // Only the dedicated title-bar action can open the Agents window.
+            // Never use a chat, account, confirmation or cloud-task action.
+            foreach(var window in windows.Where(x=>!IsIconic(x.handle))){
+                var button=Only(Shown(Snapshot(window)).Where(x=>x.Cached.ControlType==ControlType.Button&&
+                    Has(x,"open-agents-window-button")&&x.Cached.IsEnabled));
+                if(button==null)continue;
+                Require(Valid(window.handle,window.pid),"Cursor 窗口已变化。");
+                Invoke(button);
+                return "requested";
+            }
+            return "waiting";
+        }
         var h=windows.SingleOrDefault(i=>i.target==r.target);
         Require(h!=null,"Cursor 窗口已关闭。");
         var f=Inspect(h);

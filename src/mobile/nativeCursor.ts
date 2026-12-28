@@ -20,6 +20,8 @@ interface CursorOrigin {
   view: View;
   tab: string;
   transcript: Transcript | undefined;
+  messageKey: string | undefined;
+  firstChat: { editor: string; receipt: string | undefined } | undefined;
 }
 
 export class NativeCursor {
@@ -33,7 +35,9 @@ export class NativeCursor {
   private ongoing: Promise<CursorFrame> | undefined;
   constructor(readonly info:WindowInfo, private readonly call:CursorCall, history?:CursorHistory,
     private readonly lastTask?:()=>Task | undefined) {
-    this.history=history ?? new CursorHistory(info.title);
+    // An Agents window can span multiple projects. Its title cannot identify
+    // a project, so never use it to infer an unrelated IDE transcript.
+    this.history=history ?? new CursorHistory(info.agentWindow ? "" : info.title);
   }
 
   close() { this.closed=true; }
@@ -110,7 +114,7 @@ export class NativeCursor {
 
   async sessions() {
     const f=await this.inspect();
-    const project=this.history.project;
+    const project=this.info.agentWindow ? "Cursor Agents" : this.history.project;
     const tabs=f.tabs.map(t=>({...t,selected:!this.archive&&t.selected,title:clean(t.title),project:"已打开 · "+project}));
     if (!tabs.some(t=>t.selected)) tabs.unshift({key:"live",title:"返回当前 Cursor 窗口",project,selected:!this.archive});
     const history=await this.history.list(true).catch(()=>[]);
@@ -196,9 +200,13 @@ export class NativeCursor {
         tab && (last.session===tab.key || last.session===v.session) &&
         start>=last.at && start-last.at<600000 ? last.prompt : undefined;
       options.signal?.throwIfAborted();
-      await this.call("send",f.stamp,undefined,prompt,stopped);
+      // A blank Agents composer has no tab yet. Remember the actual input
+      // and the message element returned by the click, not just its text.
+      const firstEditor = this.info.agentWindow && !f.tabs.length && !f.prompt && !f.text ? f.editorKey : undefined;
+      const sent = await this.call("send",f.stamp,undefined,prompt,stopped);
       this.tracking=tracking;
-      return { view:v, tab:identity, transcript:turn };
+      return { view:v, tab:identity, transcript:turn, messageKey:f.messageKey,
+        firstChat:firstEditor ? { editor:firstEditor, receipt:same(sent.prompt,prompt) ? sent.messageKey : undefined } : undefined };
     });
     try {
       const signal = options.signal ? AbortSignal.any([options.signal, tracking.signal]) : tracking.signal;
@@ -214,6 +222,8 @@ export class NativeCursor {
     let seen=false, previous="",stable=0,misses=0;
     let session=origin.transcript ? before.session : undefined;
     let turnId: string | undefined;
+    let pinnedTab=origin.tab, reportedSession=before.session, reportedTitle=before.title;
+    let first=origin.firstChat;
     while(!this.closed && Date.now()-start<3600000) {
       try {
         await delay(1000,undefined,{signal});
@@ -232,23 +242,41 @@ export class NativeCursor {
       // Verify the original tab before accepting even the first progress event.
       // A repeated prompt ("继续") is not an identity.
       const tab=activeTab(frame);
-      if (tab && tab!==origin.tab) break;
+      if (tab && tab!==pinnedTab) {
+        // Only the initial empty-to-first-tab transition may change identity.
+        // An existing tab switch, even to another identical prompt, ends tracking.
+        if (!first || frame.tabs.length!==1 || !frame.tabs[0]?.selected || !frame.messageKey ||
+            view.readOnly || !same(view.prompt,prompt) ||
+            (first.receipt ? frame.messageKey!==first.receipt : frame.editorKey!==first.editor)) break;
+        pinnedTab=tab;
+        first=undefined;
+      }
       if (turn && session && view.session!==session) break;
       if (turnId && turn?.turnId && turnId!==turn.turnId) break;
       const oldTurn = !!turn?.turnId && turn.turnId===origin.transcript?.turnId;
-      const matches=tab===origin.tab && !view.readOnly && !oldTurn && same(view.prompt,prompt);
-      if(!seen && matches && (view.busy||view.text!==before.text||view.prompt!==before.prompt||!!(turn&&turn.at>=start))) seen=true;
+      const matches=tab===pinnedTab && !view.readOnly && !oldTurn && same(view.prompt,prompt);
+      const newMessage=!!frame.messageKey && frame.messageKey!==origin.messageKey;
+      if(!seen && matches && (newMessage||view.busy||view.text!==before.text||view.prompt!==before.prompt||!!(turn&&turn.at>=start))) seen=true;
       if(!seen) {
         if(Date.now()-start>14000)throw new Error("尚未确认 Cursor 已接收，请先在电脑检查，避免重复发送。");
         continue;
       }
       if(!matches) {
         stable=0;
-        if (view.busy && (!view.prompt || oldTurn) && tab===origin.tab) continue;
+        if (view.busy && (!view.prompt || oldTurn) && tab===pinnedTab) continue;
         if (++misses>=4) break;
         continue;
       }
       misses=0;
+      if (first && frame.messageKey && !first.receipt) first.receipt=frame.messageKey;
+      // Agents renames the tab after the first reply. Keep the task under
+      // the session key shown in the phone, without releasing the tab lock.
+      if (this.info.agentWindow && !turn && view.session &&
+          (reportedSession!==view.session || reportedTitle!==view.title)) {
+        reportedSession=view.session;
+        reportedTitle=view.title;
+        onSelected?.(reportedSession,reportedTitle);
+      }
       // Promote a UIA-only tab to a transcript once. A temporary history read
       // failure must never rebind this task to another conversation.
       if (turn && !session) {

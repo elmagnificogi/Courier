@@ -372,13 +372,14 @@ class CourierApp : Application() {
                     }
                     val ticket = msg.optString("id")
                     val kind = msg.optString("type")
-                    if (kind == "file" || kind == "history" || kind == "error") {
+                    if (kind == "file" || kind == "history" || kind == "error" || kind == "launchResult") {
                         val waiter = requests[id to ticket]
                         if (waiter != null) {
                             if (kind == "error") waiter.completeExceptionally(IllegalStateException(msg.optString("text")))
                             else waiter.complete(msg)
                             return@post
                         }
+                        if (kind == "launchResult") return@post
                     }
                     when (kind) {
                         "receipt" -> {

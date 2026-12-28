@@ -47,7 +47,39 @@ async function testCursorBinding() {
   }
 }
 
+async function testAgentDelivery() {
+  const info={target:"cursor:uia-agent",ide:"cursor" as const,title:"Cursor Agents",agentWindow:true};
+  const empty:CursorFrame={stamp:sha("blank"),tab:"Cursor Agents",tabId:"input",editorKey:"input",tabs:[],
+    prompt:"",text:"",busy:false,stop:false,submit:false,freeform:false,question:"",choices:[],selected:[],
+    hint:"",available:true,minimized:false};
+  const first:CursorFrame={...empty,stamp:sha("first"),prompt:"你好",messageKey:"row-1",busy:true};
+  const renamed:CursorFrame={...first,tab:"General greeting",tabId:"tab",editorKey:"other-input",
+    tabs:[{key:"session",title:"General greeting",selected:true}],text:"你好。有什么我可以帮你的？",busy:false};
+  await Promise.all(["first","repeated","unrelated"].map(async scenario=>{
+    let frame=scenario==="repeated"?renamed:empty;
+    let sends=0;
+    const selected:string[]=[];
+    const agent=new NativeCursor(info,async op=>{
+      if(op==="send"){
+        sends++;
+        if(scenario==="repeated")return frame={...renamed,messageKey:"row-2"};
+        frame=scenario==="unrelated"?{...renamed,messageKey:"foreign",text:"foreign"}:renamed;
+        return first;
+      }
+      return frame;
+    });
+    const result=await agent.send((await agent.view()).revision,"你好",{},key=>selected.push(key));
+    assert.equal(sends,1);
+    assert.equal(result.metadata?.status,scenario==="unrelated"?"interrupted":"delivered");
+    assert.deepEqual(selected,scenario==="first"?["session"]:[]);
+    if(scenario!=="unrelated")assert.equal(result.text,renamed.text);
+    else assert.ok(!result.text.includes("foreign"));
+    agent.close();
+  }));
+}
+
 export async function testNativeCursor() {
+  await testAgentDelivery();
   await testCursorBinding();
   const content = (role:string,text:string) => JSON.stringify({role,message:{content:[{type:"text",text}]}});
   const log = [

@@ -34,7 +34,10 @@ import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.withContext
+import java.util.UUID
 
 val ink = Color(0xFF192D2B)
 val pine = Color(0xFF006B5C)
@@ -211,7 +214,7 @@ fun Home(app: CourierApp) {
                 page = 0; searching = false; query = ""
             }
             if (page == 0) items(pcs, key = { it.endpoint.pin }) { pc ->
-                DeviceCard(pc, app.settings.hideIp, { remove = pc.endpoint.pin }, { app.reconnect(pc.endpoint.pin) }) {
+                DeviceCard(app, pc, app.settings.hideIp, { remove = pc.endpoint.pin }, { app.reconnect(pc.endpoint.pin) }) {
                     selected = pc.endpoint.pin
                     target = it
                 }
@@ -282,7 +285,48 @@ private fun taskResults(pcs: List<Pc>, query: String): List<Pair<Endpoint, Task>
 }
 
 @Composable
-private fun DeviceCard(pc: Pc, hideIp: Boolean, remove: () -> Unit, reconnect: () -> Unit, open: (String) -> Unit) {
+private fun LaunchMenu(app: CourierApp, pc: Pc) {
+    val scope = rememberCoroutineScope()
+    var expanded by remember { mutableStateOf(false) }
+    var busy by remember { mutableStateOf(false) }
+    Box {
+        TextButton({ expanded = true }, enabled = !busy) {
+            if (busy) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+            else {
+                Text("启动")
+                Icon(Icons.Default.ArrowDropDown, null)
+            }
+        }
+        DropdownMenu(expanded, { expanded = false }) {
+            val commands = buildList {
+                add("cursor" to "启动 Cursor")
+                if ("launchAgents" in pc.features) add("cursorAgents" to "打开 Cursor Agents")
+                add("codex" to "启动 Codex")
+            }
+            for ((ide, label) in commands) {
+                DropdownMenuItem(text = { Text(label) }, onClick = {
+                    expanded = false
+                    busy = true
+                    scope.launch {
+                        try {
+                            val result = app.request(pc.endpoint.pin, obj("type" to "launch", "ide" to ide,
+                                "id" to UUID.randomUUID().toString()))
+                            app.note(pc.endpoint.name + " · " + result.getString("text"))
+                        } catch (_: TimeoutCancellationException) {
+                            app.note("未收到启动结果，请刷新电脑列表。")
+                        } catch (e: Exception) {
+                            coroutineContext.ensureActive()
+                            app.note(e.message ?: "无法启动客户端")
+                        } finally { busy = false }
+                    }
+                })
+            }
+        }
+    }
+}
+
+@Composable
+private fun DeviceCard(app: CourierApp, pc: Pc, hideIp: Boolean, remove: () -> Unit, reconnect: () -> Unit, open: (String) -> Unit) {
     Column(Modifier.fillMaxWidth().background(Color.White, rounded).padding(16.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Box(Modifier.size(10.dp).background(if (pc.online) pine else Color(0xFFA8B6B3), CircleShape))
@@ -292,6 +336,7 @@ private fun DeviceCard(pc: Pc, hideIp: Boolean, remove: () -> Unit, reconnect: (
                 Label(if (hideIp || address.isBlank()) pc.connectionLabel else address + "  ·  " + pc.connectionLabel,
                     if (pc.online) pine else muted)
             }
+            if (pc.online && "launchDesktop" in pc.features) LaunchMenu(app, pc)
             if (!pc.online && pc.code.isEmpty()) IconButton(reconnect) { Icon(Icons.Default.Refresh, "重连") }
             IconButton(remove) { Icon(Icons.Default.Close, "移除电脑", tint = muted) }
         }
@@ -308,6 +353,7 @@ private fun DeviceCard(pc: Pc, hideIp: Boolean, remove: () -> Unit, reconnect: (
                 verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f).padding(end = 10.dp)) {
                     Label(when {
+                        w.agentWindow -> "Cursor · Agents"
                         w.target == "codex:local" -> "Codex · 本机会话"
                         w.target.startsWith("cursor:uia-") -> "Cursor · 本机窗口"
                         w.ide == "cursor" -> "Cursor"

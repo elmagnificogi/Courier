@@ -69,7 +69,7 @@ data class Endpoint(val host: String, val port: Int, val pin: String, val name: 
     }
 }
 
-data class Window(val target: String, val ide: String, val title: String)
+data class Window(val target: String, val ide: String, val title: String, val agentWindow: Boolean = false)
 data class Session(val key: String, val title: String, val project: String, val selected: Boolean,
     val projectKey: String = "", val projectLabel: String = "")
 data class Turn(val target: String, val title: String, val session: String, val revision: String, val prompt: String,
@@ -150,7 +150,9 @@ data class Pc(val endpoint: Endpoint, val status: String = "正在连接", val o
         "pending" -> copy(code = m.getString("code"), status = "待电脑确认")
         "controlResult" -> copy(controlId = m.getString("id"), controlOk = m.getBoolean("ok"))
         "windows" -> {
-            val list = m.getJSONArray("windows").mapRows { Window(it.getString("target"), it.getString("ide"), it.getString("title")) }
+            val list = m.getJSONArray("windows").mapRows {
+                Window(it.getString("target"), it.getString("ide"), it.getString("title"), it.optBoolean("agentWindow"))
+            }
             // A freshly started desktop sends an empty snapshot before discovery finishes.
             if (firstSnapshot && list.isEmpty()) copy(firstSnapshot = false)
             else {

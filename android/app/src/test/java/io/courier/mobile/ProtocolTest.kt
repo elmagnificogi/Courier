@@ -7,6 +7,18 @@ import org.json.JSONObject
 class ProtocolTest {
     private val pin = "a".repeat(64)
     private val endpoint = Endpoint("10.1.2.3", 8790, pin, "work")
+    @Test fun agentsAndLaunchArePerComputer() {
+        val ready = obj("type" to "ready", "pin" to pin, "v" to 1, "name" to "work")
+        val old = Pc(endpoint).update(ready)
+        assertFalse("launchDesktop" in old.features)
+        val pc = old.update(ready.put("features", org.json.JSONArray(listOf("launchDesktop", "launchAgents"))))
+        assertTrue("launchDesktop" in pc.features && "launchAgents" in pc.features)
+        val windows = pc.update(obj("type" to "windows", "windows" to org.json.JSONArray(listOf(
+            obj("target" to "cursor:uia-one", "ide" to "cursor", "title" to "project - Cursor"),
+            obj("target" to "cursor:uia-two", "ide" to "cursor", "title" to "Grok Build 3.36.4", "agentWindow" to true)
+        )))).windows
+        assertEquals(listOf(false, true), windows.map { it.agentWindow })
+    }
     @Test fun suppressOnlyLegacySessionSwitchConfirmation() {
         assertFalse(showNotice("已切换本机会话。"))
         assertFalse(showNotice("已切换本机会话"))

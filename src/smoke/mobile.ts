@@ -16,7 +16,7 @@ import { WebSocket } from "ws";
 import { generate } from "selfsigned";
 import { mobileAddress, MobileStore, sha, Task } from "../mobile/store";
 import { serveMobile } from "../mobile/server";
-import type { View } from "../mobile/desktop";
+import { mergeMobileWindows, type View } from "../mobile/desktop";
 import { ActiveWriterError, CodexRpc, LocalCodex, promptDigest } from "../mobile/localCodex";
 import { displayPrompt, encodeAnswers, openQuestions, readAnswers, type QuestionItem } from "../mobile/codexQuestions";
 import { DesktopSessions } from "../cdp/desktopSessions";
@@ -478,10 +478,18 @@ async function test() {
   const token = db.issue();
   const pc = await db.identity();
   const w = { target: "codex:demo", ide: "codex" as const, title: "demo" };
+  const ide = { target:"cursor:debug", ide:"cursor" as const, title:"project - Cursor" };
+  const normal = { ...ide, target:"cursor:uia-one" };
+  const agents = { ...normal, target:"cursor:uia-two", agentWindow:true, title:"Grok Build 3.36.4" };
+  const other = { ...normal, target:"cursor:uia-three" };
+  assert.deepEqual(mergeMobileWindows([w,ide],[normal,agents,other]),[w,ide,agents,other]);
+  assert.deepEqual(mergeMobileWindows([{...ide,title:agents.title}],[agents]),[agents]);
+  assert.deepEqual(mergeMobileWindows([],[agents]),[agents]);
   const revision = sha("a");
   const view = { target: w.target, session: "a", title: "test", revision, prompt: "", text: "",
     busy: false, stop: false, question: "", choices: [], submit: false };
   let sends = 0;
+  const launches: string[] = [];
   const server = await serveMobile(db, "127.0.0.1", 0, async () => [w], () => ({
     view: async () => view, sessions: async () => [], switch: async () => "ok", control: async () => {},
     send: async (_rev, prompt, options) => {
@@ -489,7 +497,7 @@ async function test() {
       await options.onProgress?.({ phase: "working", text: "step" });
       return { text: prompt, metadata: { status: "delivered" } };
     }
-  }));
+  }), async client => { launches.push(client); return "已启动"; });
   const address = server.server.address() as AddressInfo;
   const url = "wss://127.0.0.1:" + address.port + "/mobile/v1";
   const phone = await generate([{ name: "commonName", value: "test" }], { algorithm: "sha256" });
@@ -513,6 +521,12 @@ async function test() {
       };
       return { socket, get, send: (data: object) => socket.send(JSON.stringify(data)) };
     };
+    const unpaired = connect();
+    await unpaired.get("unpaired");
+    const denied = once(unpaired.socket, "close");
+    unpaired.send({type:"launch",ide:"cursor",id:randomUUID()});
+    assert.equal((await denied)[0],4003);
+    assert.deepEqual(launches,[]);
     const first = connect();
     await first.get("unpaired");
     first.send({ type: "pair", token, label: "test" });
@@ -523,9 +537,24 @@ async function test() {
     assert.equal(db.approve(token, "invalid"), false);
     assert.equal(db.approve(token, code!), true);
     assert.equal(db.approve(token, code!), false);
-    assert.deepEqual((await first.get("ready")).features, ["history","receipts","delta","files","codexProjects"]);
+    assert.deepEqual((await first.get("ready")).features, ["history","receipts","delta","files","codexProjects","launchDesktop"]);
     await first.get("view");
     await first.get("synced");
+    for (const client of ["cursor","codex"]) {
+      const message={type:"launch",id:randomUUID(),ide:client};
+      first.send(message);
+      assert.equal((await first.get("launchResult")).id,message.id);
+      first.send(message);
+      assert.equal((await first.get("error")).id,message.id);
+    }
+    for (const bad of [{ide:"unknown"},{ide:"cursor",args:["--test"]}]) {
+      const socket=connect();
+      await socket.get("ready");
+      const closed=once(socket.socket,"close");
+      socket.send({type:"launch",id:randomUUID(),...bad});
+      assert.equal((await closed)[0],4002);
+    }
+    assert.deepEqual(launches,["cursor","codex"]);
     const file = {type:"file",id:randomUUID()};
     const upload = { ...file,op:"upload",name:"demo.png",data:Buffer.from("123").toString("base64") };
     for (const name of ["../bad","C:\\bad",".env","file:stream","dir/file","nul.txt"]) {

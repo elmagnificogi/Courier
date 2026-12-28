@@ -2,7 +2,8 @@ param(
   [Parameter(Mandatory)][ValidateSet("cursor", "codex")][string]$Ide,
   [Parameter(Mandatory)][ValidateRange(1, 65535)][int]$Port,
   [string]$CloseIdentity = "",
-  [switch]$ForceClose
+  [switch]$ForceClose,
+  [switch]$ProcessOnly
 )
 
 $ErrorActionPreference = "Stop"
@@ -32,7 +33,9 @@ $apps = @(foreach ($row in $rows) {
       ($rows.ProcessId -contains $row.ParentProcessId -or $row.CommandLine -match '\.[cm]?js(?:"|\s|$)')) { continue }
   $proc
 })
-$owners = @(Get-NetTCPConnection -State Listen -ErrorAction Stop | Where-Object LocalPort -eq $Port | Select-Object -ExpandProperty OwningProcess -Unique)
+$owners = @(if (!$ProcessOnly) {
+  Get-NetTCPConnection -State Listen -ErrorAction Stop | Where-Object LocalPort -eq $Port | Select-Object -ExpandProperty OwningProcess -Unique
+})
 function Write-State([string]$state, [string]$identity = "", [string]$exe = "") {
   [PSCustomObject]@{ state=$state; identity=$identity; exe=$exe } | ConvertTo-Json -Compress
 }

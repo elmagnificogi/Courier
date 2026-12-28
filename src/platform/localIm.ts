@@ -99,6 +99,7 @@ export function preferredLocal(rows: WindowInfo[], cdp: IdeTarget | null) {
 }
 
 export function localLabel(info: WindowInfo) {
+  if (info.ide === "cursor" && info.agentWindow) return "Cursor · Agents";
   return ideDisplayName(info.ide) + (info.ide === "cursor" ? " · 本机窗口" : " · 本机会话");
 }
 

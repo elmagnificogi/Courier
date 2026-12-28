@@ -3,6 +3,7 @@ import { mkdir, readFile } from "node:fs/promises";
 import { resolve, join } from "node:path";
 import { createInterface } from "node:readline";
 import { promisify } from "node:util";
+import { setTimeout as delay } from "node:timers/promises";
 import { logger } from "../logger";
 import { TextSecurityGuard } from "../security/TextSecurityGuard";
 import { sha, mobileDir } from "./store";
@@ -11,6 +12,7 @@ import type { WindowInfo } from "./desktop";
 export interface NativeTab { key: string; title: string; selected: boolean }
 export interface CursorFrame {
   tabId?: string;
+  messageKey?: string; editorKey?: string;
   stamp: string; tab: string; prompt: string; text: string; question: string; choices: string[];
   busy: boolean; stop: boolean; submit: boolean; freeform: boolean; selected: number[];
   available: boolean; minimized: boolean; hint: string; tabs: NativeTab[];
@@ -49,6 +51,7 @@ export class CursorUIA {
   private tail: Promise<void> = Promise.resolve();
   private disabledUntil = 0;
   private closed = false;
+  private opening = false;
 
   private start(exe: string) {
     const child = spawn(exe, [], { windowsHide: true, stdio: ["pipe", "pipe", "ignore"] });
@@ -85,13 +88,29 @@ export class CursorUIA {
   async windows(): Promise<WindowInfo[]> {
     if (this.closed || Date.now() < this.disabledUntil) return [];
     try {
-      const rows = await this.request<{target: string; title: string}[]>({op:"list"});
-      return rows.map(w => ({ target:w.target, ide:"cursor", title:TextSecurityGuard.sanitizeOutbound(w.title) }));
+      const rows = await this.request<{target: string; title: string; agentWindow?: boolean}[]>({op:"list"});
+      return rows.map(w => ({ target:w.target, ide:"cursor", title:TextSecurityGuard.sanitizeOutbound(w.title).slice(0,180),
+        ...(w.agentWindow ? {agentWindow:true} : {}) }));
     } catch {
       this.disabledUntil = Date.now() + 60000;
       logger.warn("无法启动 Cursor 无障碍接口，请检查 Windows .NET Framework 4.8。");
       return [];
     }
+  }
+
+  async openAgents() {
+    if (this.opening) return "正在打开 Cursor Agents。";
+    this.opening = true;
+    try {
+      const until = Date.now() + 9000;
+      do {
+        const result = await this.request<"existing"|"requested"|"waiting">({op:"openAgents"});
+        if (result === "existing") return "Cursor Agents 已打开。";
+        if (result === "requested") return "已请求打开 Cursor Agents。";
+        await delay(750);
+      } while (Date.now() < until && !this.closed);
+      throw new Error("未找到 Agents 入口，请检查 Cursor 版本和窗口是否已最小化。");
+    } finally { this.opening = false; }
   }
 
   forWindow(target: string): CursorCall {

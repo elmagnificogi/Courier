@@ -5,7 +5,8 @@ import { WebSocket, WebSocketServer } from "ws";
 import { z } from "zod";
 import { logger } from "../logger";
 import { TextSecurityGuard } from "../security/TextSecurityGuard";
-import { Desktop, listWindows, View, WindowInfo } from "./desktop";
+import { Desktop, listWindows, mergeMobileWindows, View, WindowInfo } from "./desktop";
+import { launchDesktop } from "../platform/IdeLauncher";
 import { LocalCodex } from "./localCodex";
 import { claimLocalTask, queueBoundary } from "../tasks/localOwnership";
 import { MobileStore, name, sha, Task } from "./store";
@@ -23,6 +24,7 @@ const command = z.discriminatedUnion("type", [
   fileCommand,
   z.object({ type: z.literal("pair"), token: hex, label: z.string().min(1).max(80) }),
   z.object({ type: z.literal("refresh") }),
+  z.object({ type: z.literal("launch"), ide: z.enum(["cursor", "codex", "cursorAgents"]), id: z.string().uuid() }).strict(),
   z.object({ type: z.literal("ping") }),
   z.object({ type: z.literal("receipt"), id: z.string().uuid() }),
   z.object({ type: z.literal("history"), target, session: z.string().max(2048), id: z.string().uuid(),
@@ -42,7 +44,8 @@ function emit(socket: WebSocket, event: object) {
 }
 
 export async function serveMobile(store: MobileStore, host: string, port: number,
-  discover = listWindows, desktop: (target: string) => Pick<Desktop, "sessions" | "view" | "switch" | "send" | "control"> = t => new Desktop(t)) {
+  discover = listWindows, desktop: (target: string) => Pick<Desktop, "sessions" | "view" | "switch" | "send" | "control"> = t => new Desktop(t),
+  launch = process.platform === "win32" && discover === listWindows ? launchDesktop : undefined) {
   const identity = await store.identity();
   const access = discover === listWindows ? openLocalAccess() : undefined;
   const local = access?.codex();
@@ -66,6 +69,8 @@ export async function serveMobile(store: MobileStore, host: string, port: number
   let windows: WindowInfo[] = [];
   let polling = false;
   let scanned = 0;
+  let scanUntil = 0;
+  const launches = new Map<string, number>();
   const allowed = (socket: WebSocket) => {
     const pin = clients.get(socket);
     return pin && store.authorized(pin);
@@ -110,20 +115,22 @@ export async function serveMobile(store: MobileStore, host: string, port: number
     if (polling || !clients.size) return;
     polling = true;
     try {
-      if (force || Date.now() - scanned > 10000) {
-        windows = await discover();
+      if (force || Date.now() < scanUntil || Date.now() - scanned > 10000) {
+        const debug = await discover();
         if (access?.cursor) {
-          const rows = windows.some(w => w.ide === "cursor") ? [] : await access.cursor.windows();
+          const rows = await access.cursor.windows();
+          windows = mergeMobileWindows(debug, rows);
+          const visible = rows.filter(row => windows.some(w => w.target === row.target));
           for (const [key, agent] of native) {
-            if (!rows.some(w => w.target === key && w.title.split(" - ").at(-2) === agent.info.title.split(" - ").at(-2))) {
+            if (!visible.some(w => w.target === key && w.agentWindow === agent.info.agentWindow &&
+                w.title.split(" - ").at(-2) === agent.info.title.split(" - ").at(-2))) {
               agent.close(); native.delete(key); views.delete(key);
             }
           }
-          for (const w of rows) {
+          for (const w of visible) {
             if (!native.has(w.target)) native.set(w.target, access.window(w, () => store.lastCompleted(w.target)));
           }
-          windows.push(...rows);
-        }
+        } else windows = debug;
         if (local) windows.push(local.info);
         scanned = Date.now();
         for (const id of views.keys()) if (!windows.some(w => w.target === id)) views.delete(id);
@@ -184,6 +191,21 @@ export async function serveMobile(store: MobileStore, host: string, port: number
     if (msg.type === "forget") { store.revoke(pin); socket.close(4003, "revoked"); return; }
     if (msg.type === "ping") return emit(socket, { type: "pong" });
     if (msg.type === "refresh") { await refresh(true); return; }
+    if (msg.type === "launch") {
+      if (!launch) throw new Error("此电脑不支持从手机启动客户端。");
+      const agents = msg.ide === "cursorAgents";
+      if (agents && !access?.cursor) throw new Error("此电脑未启用 Cursor 本机窗口接入。");
+      const ide = msg.ide === "codex" ? "codex" : "cursor";
+      const now = Date.now();
+      if ((launches.get(ide) ?? 0) > now) throw new Error("正在检查客户端，请稍后再试。");
+      launches.set(ide, now + 5000);
+      let text = await launch(ide);
+      if (agents && access?.cursor && allowed(socket)) text = await access.cursor.openAgents();
+      if (allowed(socket)) emit(socket, { type:"launchResult", id:msg.id, ide:msg.ide, text });
+      scanUntil = Date.now() + 20000;
+      await refresh(true);
+      return;
+    }
     if (msg.type === "receipt" || msg.type === "send") {
       const existing = store.task(msg.id);
       if (existing) return emit(socket, { type: "task", task: { ...existing, queue: undefined }, replay: true });
@@ -299,7 +321,9 @@ export async function serveMobile(store: MobileStore, host: string, port: number
     const authorize = () => {
       clearInterval(timer);
       clients.set(socket, pin);
-      emit(socket, { type: "ready", v: 1, name, pin: identity.pin, ...(host ? {} : { routes: paths.routes }), features: ["history", "receipts", "delta", "files", "codexProjects"] });
+      emit(socket, { type: "ready", v: 1, name, pin: identity.pin, ...(host ? {} : { routes: paths.routes }),
+        features: ["history", "receipts", "delta", "files", "codexProjects", ...(launch ? ["launchDesktop"] : []),
+          ...(launch && access?.cursor ? ["launchAgents"] : [])] });
       snapshot(socket);
       void refresh(true);
       void replay(socket, Number.isSafeInteger(offset) && offset > 0 ? offset : 0).catch(() => socket.terminate());

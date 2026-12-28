@@ -12,7 +12,23 @@ import { SendPromptOptions } from "../types";
 import { sha } from "./store";
 
 type Ide = "cursor" | "codex";
-export interface WindowInfo { target: string; ide: Ide; title: string }
+export interface WindowInfo { target: string; ide: Ide; title: string; agentWindow?: boolean }
+
+// Agents uses a separate renderer. Prefer its native adapter while keeping
+// the IDE's CDP target. A running IDE must not hide a second native window.
+export function mergeMobileWindows(debug: WindowInfo[], native: WindowInfo[]) {
+  const merged = [...debug];
+  const matched = new Set<number>();
+  for (const row of native) {
+    const i = debug.findIndex((w, index) => !matched.has(index) && w.ide === "cursor" && w.title.trim() === row.title.trim());
+    if (i === -1) merged.push(row);
+    else {
+      matched.add(i);
+      if (row.agentWindow) merged[i] = row;
+    }
+  }
+  return merged;
+}
 export interface View {
   target: string; session: string; title: string; revision: string; prompt: string; text: string;
   tabKey?: string; turnId?: string; startedAt?: number; finishedAt?: number;

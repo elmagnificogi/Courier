@@ -35,15 +35,15 @@ export function inspectIde(ide: IdeTarget): Promise<IdeSession> {
   return checkSession(ide);
 }
 
-async function checkSession(ide: IdeTarget, request?: CloseRequest): Promise<IdeSession> {
+async function checkSession(ide: IdeTarget, request?: CloseRequest, processOnly = false): Promise<IdeSession> {
   const unknown: IdeSession = { state: "unknown", identity: "", exe: "" };
   if (process.platform !== "win32" || !LAUNCHABLE.has(ide)) return unknown;
   const url = new URL(ideDebugUrl(ide));
-  if (!["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)) return unknown;
+  if (!processOnly && !["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)) return unknown;
   if (request && !/^\d+-\d+$/.test(request.identity)) return unknown;
   const script = path.resolve(__dirname, "../../scripts/windows/ide-session.ps1").replace(/'/g, "''");
   const close = request ? ` -CloseIdentity '${request.identity}'${request.force ? " -ForceClose" : ""}` : "";
-  const result = await runPowerShell(`& '${script}' -Ide ${ide} -Port ${debugPort(url.href, ide)}${close}`, 25000);
+  const result = await runPowerShell(`& '${script}' -Ide ${ide} -Port ${debugPort(url.href, ide)}${close}${processOnly ? " -ProcessOnly" : ""}`, processOnly ? 7000 : 25000);
   if (result.code === 0) {
     try { return JSON.parse(result.stdout) as IdeSession; } catch { return unknown; }
   }
@@ -52,6 +52,26 @@ async function checkSession(ide: IdeTarget, request?: CloseRequest): Promise<Ide
 }
 
 const launching = new Set<IdeTarget>();
+
+// Mobile can only start a known desktop program, never close an existing
+// process, supply arguments or request a debugging port.
+export async function launchDesktop(ide: "cursor" | "codex"): Promise<string> {
+  if (process.platform !== "win32" || !LAUNCHABLE.has(ide)) throw new Error("当前电脑不支持启动此客户端。");
+  const name = ideDisplayName(ide);
+  if (launching.has(ide)) return `${name} 正在启动，请稍候。`;
+  launching.add(ide);
+  try {
+    const inspect = () => checkSession(ide, undefined, true).then(s => s.state);
+    const state = await inspect();
+    if (state === "plain" || state === "ambiguous") return `${name} 已在运行。`;
+    if (state !== "absent") throw new Error(`无法检查 ${name} 的运行状态，未启动。`);
+    const result = await startIde(ide, undefined, "");
+    if (!result.ok) throw new Error(result.message.replace(/，(?:重启 Courier 后)?再发 \/launch(?: codex)?。$/, "。"));
+    const after = await inspect();
+    return after === "plain" || after === "ambiguous"
+      ? `${name} 已启动，正在查找会话。` : `已请求启动 ${name}，暂未检测到进程。`;
+  } finally { launching.delete(ide); }
+}
 
 export function launchIde(ide: IdeTarget): Promise<string>;
 export function launchIde(ide: IdeTarget, request: CloseRequest): Promise<string | { blocked: true }>;
@@ -146,9 +166,9 @@ function delay(ms: number): Promise<void> {
   });
 }
 
-async function startIde(ide: IdeTarget, port: string, previousExe: string): Promise<{ ok: true } | { ok: false; message: string }> {
+async function startIde(ide: IdeTarget, port: string | undefined, previousExe: string): Promise<{ ok: true } | { ok: false; message: string }> {
   const name = ideDisplayName(ide);
-  const args = [`--remote-debugging-port=${port}`, "--remote-debugging-address=127.0.0.1"];
+  const args = port ? [`--remote-debugging-port=${port}`, "--remote-debugging-address=127.0.0.1"] : [];
   if (ide === "codex" && /[\\/]WindowsApps[\\/]/i.test(previousExe)) return startCodexStoreApp(port);
   const exe = previousExe || findExe(ide);
   if (exe) {
@@ -176,6 +196,7 @@ function findExe(ide: IdeTarget): string | null {
       ? [
           configuredCursorExe(),
           "D:\\cursor\\Cursor.exe",
+          path.join(process.env.ProgramFiles ?? "C:\\Program Files", "Cursor", "Cursor.exe"),
           path.join(localAppData, "Programs", "cursor", "Cursor.exe"),
           path.join(localAppData, "Programs", "Cursor", "Cursor.exe")
         ]
@@ -193,13 +214,13 @@ function configuredCursorExe(): string {
   return configured;
 }
 
-async function startCodexStoreApp(port: string): Promise<{ ok: true } | { ok: false; message: string }> {
+async function startCodexStoreApp(port?: string): Promise<{ ok: true } | { ok: false; message: string }> {
   const scriptPath = path.resolve(__dirname, "..", "..", "scripts", "windows", "launch-codex-debug.ps1");
   if (!existsSync(scriptPath)) {
     return { ok: false, message: "没找到 Codex 启动脚本。" };
   }
   const quoted = scriptPath.replace(/'/g, "''");
-  const result = await runPowerShell(`& '${quoted}' -Quiet -Port ${port}`, 30000);
+  const result = await runPowerShell(`& '${quoted}' -Quiet ${port ? "-Port " + port : "-Normal"}`, port ? 30000 : 12000);
   if (result.code === 0) {
     return { ok: true };
   }
