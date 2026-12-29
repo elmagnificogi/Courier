@@ -117,44 +117,96 @@ export function phoneReview({command, cwd, digest}: ReviewDetails): ReviewDetail
   return { command: masked ? "【部分内容已隐藏，执行时仍使用原值】\n" + preview : command, cwd: safeDir, digest };
 }
 
-// Cursor sometimes writes only the prompt to the transcript until the tool
-// finishes. Read public messages strictly between that prompt and its review
-// in the same SQLite snapshot. Never select tool params, previews or results.
-function progressBeforeReview(db: DatabaseSync, prefix: string, start: number, end: number, sent: number, asked: number) {
+function matchesTask(task: Task, latest: Transcript) {
+  return /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(task.session) &&
+    task.target.startsWith("cursor:uia-") && !!task.turnId && !!task.startedAt &&
+    !latest.ended && !latest.failed && !latest.stopped && latest.turnId === task.turnId &&
+    latest.prompt.trim() === task.prompt.trim();
+}
+
+// Search this session's row IDs backwards. A single turn can contain far
+// more than 256 events, so only limit the number of matching user messages.
+function currentUser(db: DatabaseSync, prefix: string, task: Task, latest: Transcript) {
+  const [user, prior] = db.prepare(`SELECT rowid, json_extract(value,'$.createdAt') AS at, json_extract(value,'$.text') AS prompt
+    FROM cursorDiskKV WHERE rowid IN (
+      SELECT rowid FROM cursorDiskKV WHERE key >= ? AND key < ?
+    ) AND json_extract(value,'$.type')=1 ORDER BY rowid DESC LIMIT 2`).all(prefix, prefix+"~");
+  if (!user || !task.startedAt || typeof user.prompt !== "string" || user.prompt.trim() !== task.prompt.trim()) return;
+  const sent = Date.parse(String(user.at));
+  if (!Number.isFinite(sent) || sent < task.startedAt - 2000 || sent > task.startedAt + 30000 ||
+      (latest.startedAt && Math.abs(sent - latest.startedAt) > 60000)) return;
+  if (typeof prior?.prompt === "string" && prior.prompt.trim() === user.prompt.trim() &&
+      Date.parse(String(prior.at)) >= task.startedAt - 2000) return;
+  return { start: Number(user.rowid), sent };
+}
+
+// JSONL may stop advancing midway through a reply. Keep its richer step
+// labels and add only later public messages from this exact turn. Never
+// select tool params, results, terminal previews or hidden messages.
+function publicProgress(db: DatabaseSync, prefix: string, user: {start:number; sent:number}, latest: Transcript,
+  end = Number.MAX_SAFE_INTEGER, until = Date.now()) {
   const rows = db.prepare(`SELECT json_extract(value,'$.createdAt') AS at,
       CASE WHEN json_type(value,'$.toolFormerData') IS NULL AND json_type(value,'$.text')='text'
         THEN json_extract(value,'$.text') END AS reply,
       CASE WHEN json_extract(value,'$.toolFormerData.additionalData.status')='success'
         THEN json_extract(value,'$.toolFormerData.name') END AS tool
     FROM cursorDiskKV WHERE rowid IN (
-      SELECT rowid FROM cursorDiskKV WHERE key>=? AND key<? AND rowid>? AND rowid<? ORDER BY rowid DESC LIMIT 256
+      SELECT rowid FROM cursorDiskKV WHERE key>=? AND key<? AND rowid>? AND rowid<?
     ) AND json_extract(value,'$.type')=2 AND json_type(value,'$.thinking') IS NULL
       AND NOT coalesce(json_extract(value,'$.isHidden'),0)
       AND NOT coalesce(json_extract(value,'$.isThinking'),0)
       AND NOT coalesce(json_extract(value,'$.isInternal'),0)
-    ORDER BY rowid DESC`).iterate(prefix, prefix+"~", start, end);
+    ORDER BY rowid DESC`).iterate(prefix, prefix+"~", user.start, end);
   const lines: string[] = [];
-  let length = 0;
+  let length = 0, hasReply = false;
+  const base = latest.stepsOnly ? "" : latest.text.trimEnd();
+  const transcript = "\n\n" + base + "\n\n";
   for (const row of rows) {
     const at = Date.parse(String(row.at));
-    if (!Number.isFinite(at) || at < sent || at > asked) continue;
+    if (!Number.isFinite(at) || at < user.sent || at > until) continue;
     let text = typeof row.reply === "string" ? row.reply.trim() : "";
+    const reply = !!text;
     if (row.tool === "run_terminal_command_v2") text = "› 执行命令";
     if (row.tool === "read_file_v2" || row.tool === "read_file") text = "› 读取文件";
-    if (row.tool === "rg" || row.tool === "glob_file_search") text = "› 搜索";
+    if (row.tool === "rg" || row.tool === "glob_file_search" || row.tool === "ripgrep_raw_search") text = "› 搜索";
     if (!text || text === lines[lines.length-1]) continue;
+    if (base) {
+      if (reply && transcript.includes("\n\n" + TextSecurityGuard.sanitizeOutbound(text) + "\n\n")) break;
+      if (at <= latest.at) continue;
+    }
+    if (reply) hasReply = true;
     lines.push(text);
     length += text.length;
     if (length >= 120000) break;
   }
-  return TextSecurityGuard.sanitizeOutbound(lines.reverse().join("\n\n")).slice(-120000);
+  if (!lines.length || (latest.stepsOnly && !hasReply)) return latest;
+  const extra = TextSecurityGuard.sanitizeOutbound(lines.reverse().join("\n\n"));
+  if (!hasReply && base.endsWith(extra)) return latest;
+  const text = (base ? base + "\n\n" + extra : extra).slice(-120000);
+  const turn = { ...latest, text };
+  if (hasReply) delete turn.stepsOnly;
+  else if (!base) turn.stepsOnly = true;
+  return turn;
+}
+
+export function cursorLiveTurn(task: Task, latest: Transcript, appData = process.env.APPDATA): Transcript {
+  if (!appData || !matchesTask(task, latest)) return latest;
+  const prefix = "bubbleId:" + task.session + ":";
+  let db: DatabaseSync | undefined;
+  try {
+    db = new DatabaseSync(join(appData, "Cursor", "User", "globalStorage", "state.vscdb"),
+      { readOnly: true, timeout: 75 });
+    db.exec("BEGIN");
+    const user = currentUser(db, prefix, task, latest);
+    return user ? publicProgress(db, prefix, user, latest) : latest;
+  } catch {
+    return latest;
+  } finally { db?.close(); }
 }
 
 function readPending(task: Task, latest: Transcript, appData: string | undefined,
   inspect?: (details: ReviewDetails) => void): CursorPending | undefined {
-  if (!appData || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(task.session) ||
-      !task.target.startsWith("cursor:uia-") || !task.turnId || !task.startedAt ||
-      latest.ended || latest.failed || latest.stopped || latest.turnId !== task.turnId || latest.prompt.trim() !== task.prompt.trim()) return;
+  if (!appData || !matchesTask(task, latest)) return;
   const prefix = "bubbleId:" + task.session + ":";
   let db: DatabaseSync | undefined;
   try {
@@ -175,18 +227,9 @@ function readPending(task: Task, latest: Transcript, appData: string | undefined
             AND json_extract(value,'$.toolFormerData.additionalData.reviewData.autoApproved') IS NOT 1))
         AND json_extract(value,'$.toolFormerData.additionalData.status')='pending'`).get(prefix, prefix+"~");
     if (!form) return;
-    const users = db.prepare(`SELECT rowid, json_extract(value,'$.createdAt') AS at, json_extract(value,'$.text') AS prompt
-      FROM cursorDiskKV WHERE rowid IN (
-        SELECT rowid FROM cursorDiskKV WHERE key >= ? AND key < ? ORDER BY rowid DESC LIMIT 256
-      ) AND json_extract(value,'$.type')=1 ORDER BY rowid DESC LIMIT 2`).all(prefix, prefix+"~");
-    const [user, prior] = users;
-    if (!user || typeof user.prompt !== "string" || user.prompt.trim() !== task.prompt.trim()) return;
-    const sent = Date.parse(String(user.at)), asked = Date.parse(String(form.at));
-    if (!Number.isFinite(sent) || !Number.isFinite(asked) || asked < sent ||
-        sent < task.startedAt - 2000 || sent > task.startedAt + 30000 ||
-        (latest.startedAt && Math.abs(sent - latest.startedAt) > 60000)) return;
-    if (typeof prior?.prompt === "string" && prior.prompt.trim() === user.prompt.trim() &&
-        Date.parse(String(prior.at)) >= task.startedAt - 2000) return;
+    const user = currentUser(db, prefix, task, latest);
+    const asked = Date.parse(String(form.at));
+    if (!user || !Number.isFinite(asked) || asked < user.sent || user.start >= Number(form.rowid)) return;
     if (form.tool === "run_terminal_command_v2") {
       const revision = sha(JSON.stringify(["cursor-approval",task.target,task.session,task.turnId,form.key,asked]));
       if (inspect && task.revision === revision) {
@@ -206,9 +249,9 @@ function readPending(task: Task, latest: Transcript, appData: string | undefined
         inspect({command: args.command, cwd, digest:sha(JSON.stringify([revision,review.callId,review.args,review.review,cwd]))});
       }
       let progress = latest.text;
-      if (!inspect && (!progress.trim() || latest.stepsOnly)) {
+      if (!inspect) {
         try {
-          progress = progressBeforeReview(db, prefix, Number(user.rowid), Number(form.rowid), sent, asked) || progress;
+          progress = publicProgress(db, prefix, user, latest, Number(form.rowid), asked).text;
         } catch { /* A progress read must not hide the approval. */ }
       }
       return { kind: "approval", revision, progress };

@@ -14,7 +14,7 @@ import { openLocalAccess } from "./localAccess";
 import { NativeCursor } from "./nativeCursor";
 import { CursorNotSubmitted } from "./cursorUIA";
 import { CursorHistory, type Transcript } from "./cursorHistory";
-import { approvalNotice, cursorApprovalView, pendingCursorInput, updateCursorApproval, type CursorApproval } from "./cursorPending";
+import { approvalNotice, cursorApprovalView, cursorLiveTurn, pendingCursorInput, updateCursorApproval, type CursorApproval } from "./cursorPending";
 import { cursorReviewCommand, CursorReviews } from "./cursorReview";
 import { MobilePaths } from "./relay";
 import { awaitingReply, missingReply, replyGraceMs, TaskFlow, viewState } from "../tasks/TaskFlow";
@@ -172,10 +172,10 @@ export async function serveMobile(store: MobileStore, host: string, port: number
         t.target === view.target && t.session === view.session && t.turnId === view.turnId);
       if (pending?.cursorApproval || recovered?.cursorApproval) {
         view = cursorApprovalView(view, pending?.cursorApproval ? pending : recovered!);
-      } else if (recovered) {
+      } else if (recovered || (pending?.status === "question" && pending.turnId === view.turnId && pending.liveForm)) {
         // The database can restore the wording, never the desktop button handles.
         view = { ...view, busy: true, stop: false, submit: false, freeform: false, choices: [],
-          questionHint: recovered.text + "\n\n" + (view.questionHint || "暂时没连上这份问卷的选项，正在重新读取。") };
+          questionHint: (recovered ?? pending!).text + "\n\n" + (view.questionHint || "暂时没连上这份问卷的选项，正在重新读取。") };
       }
     }
     if (pending?.waitingForDesktop && pending.revision === view.revision && !view.readOnly &&
@@ -308,6 +308,11 @@ export async function serveMobile(store: MobileStore, host: string, port: number
           for (const w of visible) {
             if (!native.has(w.target)) {
               const cursor = access.window(w, () => store.lastCompleted(w.target));
+              cursor.activeTask = (session, turnId) => {
+                const task = running.get(scopeOf(w.target, session));
+                if (task?.turnId === turnId) return task;
+                return [...cursorWatch.values()].find(t => t.target === w.target && t.session === session && t.turnId === turnId);
+              };
               cursor.onView = next => {
                 if (native.get(w.target) !== cursor) return;
                 const task = running.get(scopeOf(next.target, next.session));
@@ -739,8 +744,21 @@ export async function serveMobile(store: MobileStore, host: string, port: number
               if (closed || !task.cursorProject || !turn.turnId || session !== task.session ||
                   (task.turnId && task.turnId !== turn.turnId)) return false;
               const pending = hasQuestion ? undefined : pendingCursorInput({ ...task, turnId: turn.turnId }, turn);
-              if (pending?.kind === "approval") task.turnId = turn.turnId;
-              return syncApproval(task, pending?.kind === "approval" ? pending : undefined, "running");
+              if (pending) task.turnId = turn.turnId;
+              if (syncApproval(task, pending?.kind === "approval" ? pending : undefined, "running")) return true;
+              // A question may reach SQLite before the desktop exposes the
+              // interactive form. Show its wording, never synthesize buttons.
+              if (pending?.kind !== "question") return false;
+              if (task.status !== "question" || task.text !== pending.text) {
+                task.liveForm = true;
+                task.awaitingReceipt = false;
+                task.status = "question";
+                task.text = pending.text;
+                save(task);
+                const current = views.get(task.target);
+                if (current?.session === session && current.turnId === turn.turnId) publishView(current, true);
+              }
+              return true;
             },
             waitForDesktop: () => {
               const owner = lane?.owner ?? initiator;
@@ -913,7 +931,7 @@ export async function serveMobile(store: MobileStore, host: string, port: number
             else pending = input?.text;
           }
         }
-        return latest;
+        return approval || pending ? latest : cursorLiveTurn(task, latest);
       }).catch(() => undefined);
       if (closed || cursorWatch.get(task.id) !== task) return;
       if (!turn || turn.turnId !== task.turnId) {

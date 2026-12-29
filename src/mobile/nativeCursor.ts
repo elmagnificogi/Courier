@@ -7,7 +7,7 @@ import type { View, WindowInfo } from "./desktop";
 import { sha, type Task } from "./store";
 import { CursorDesktopRequired, CursorNotSubmitted, type CursorCall, type CursorFrame } from "./cursorUIA";
 import { CursorHistory, type Transcript } from "./cursorHistory";
-import { cursorReviewDetails, phoneReview } from "./cursorPending";
+import { cursorLiveTurn, cursorReviewDetails, phoneReview } from "./cursorPending";
 
 const stale = "Cursor 窗口、会话或提问已变化，请核对后再操作。";
 const clean = (s:string) => TextSecurityGuard.sanitizeOutbound(s);
@@ -36,6 +36,7 @@ interface CursorOrigin {
 
 export class NativeCursor {
   onView?: (view: View) => void;
+  activeTask?: (session: string, turnId: string) => Task | undefined;
   private readonly history: CursorHistory;
   private archive = "";
   private pending = false;
@@ -51,6 +52,13 @@ export class NativeCursor {
   }
 
   close() { this.closed=true; }
+
+  private withProgress(session: string, turn: Transcript) {
+    if (!turn.turnId || turn.ended) return turn;
+    const task = this.activeTask?.(session, turn.turnId);
+    if (!task || task.session !== session || task.target !== this.info.target) return turn;
+    return cursorLiveTurn(task, turn);
+  }
 
   private async inspect() {
     if (this.closed) throw new Error(stale);
@@ -87,7 +95,7 @@ export class NativeCursor {
     if (f.minimized || !f.available) return {view:{ ...base,readOnly:true,minimized:f.minimized,
       questionHint:f.minimized?"Cursor 已最小化，还原窗口后即可继续同步。":f.hint }};
     const match=await this.match(f);
-    const turn=match?.turn;
+    const turn=match && this.withProgress(match.record.id, match.turn);
     const tab=f.tabs.find(t=>t.selected);
     const session=match?.record.id ?? tab?.key ?? sha(target+f.tab);
     const prompt=clean(f.prompt||turn?.prompt||"").slice(0,16000);
@@ -411,7 +419,8 @@ export class NativeCursor {
             if (current === snapshot && options.waitingForApproval?.(session,snapshot,false)) {
               stable=0;emptySince=undefined;continue;
             }
-            await progress(snapshot.text, !!snapshot.text.trim() && !snapshot.stepsOnly);
+            const live = current === snapshot ? this.withProgress(session, snapshot) : snapshot;
+            await progress(live.text, !!live.text.trim() && !live.stepsOnly);
             if (snapshot.ended) {
               const result=finish(snapshot);
               if (result) return result;

@@ -5,7 +5,7 @@ import { CursorReviews, cursorReviewCommand } from "../mobile/cursorReview";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { approvalNotice, cursorApprovalView, pendingCursorInput, phoneReview, updateCursorApproval } from "../mobile/cursorPending";
+import { approvalNotice, cursorApprovalView, cursorLiveTurn, pendingCursorInput, phoneReview, updateCursorApproval } from "../mobile/cursorPending";
 import { NativeCursor } from "../mobile/nativeCursor";
 import { CursorHistory, readTranscript } from "../mobile/cursorHistory";
 import { CursorDesktopRequired, CursorNotSubmitted, type CursorCall, type CursorFrame } from "../mobile/cursorUIA";
@@ -178,6 +178,86 @@ async function testLockedCursor() {
     } finally {cursor.close();}
   }));
   console.log("mobile: locked Cursor direct delivery, verified unlock, stale window, cancellation and no replay passed");
+}
+
+async function testStalledCursorTurn() {
+  const dir = mkdtempSync(join(tmpdir(), "courier-live-"));
+  const folder = join(dir, "Cursor", "User", "globalStorage");
+  mkdirSync(folder, {recursive:true});
+  const db = new DatabaseSync(join(folder, "state.vscdb"));
+  const before = process.env.APPDATA;
+  process.env.APPDATA = dir;
+  try {
+    db.exec("CREATE TABLE cursorDiskKV(key TEXT PRIMARY KEY,value TEXT)");
+    const session = randomUUID(), now = Date.now() - 10000;
+    const task: Task = { id:"live", session, turnId:"this", target:"cursor:uia-test", startedAt:now,
+      at:now, status:"running", text:"", title:"demo", prompt:"继续", cursorProject:"demo", awaitingReceipt:false };
+    const turn = {turnId:"this",prompt:task.prompt,text:"开始检查。\n\n› 执行 git status",
+      ended:false,failed:false,at:now+2000,startedAt:now};
+    const insert=db.prepare("INSERT INTO cursorDiskKV VALUES (?,?)");
+    const put = (offset:number, value:object, key=session) => insert.run("bubbleId:"+key+":"+randomUUID(),
+      JSON.stringify({type:2,createdAt:new Date(now+offset).toISOString(),...value}));
+    put(-60000,{type:1,text:"继续"});
+    put(-50000,{text:"private previous"});
+    put(0,{type:1,text:task.prompt});
+    put(400,{text:"开始检查。"});
+    put(1000,{toolFormerData:{name:"run_terminal_command_v2",additionalData:{status:"success"}}});
+    put(3000,{text:"有新进度。"});
+    db.exec("BEGIN");
+    for(let n=0;n<270;n++) put(3200+n,{text:"private",isHidden:true});
+    db.exec("COMMIT");
+    put(3600,{text:"private",thinking:{text:"private"}});
+    put(3700,{text:"private",isThinking:true});
+    put(3800,{text:"private",isInternal:true});
+    put(3900,{text:"private",toolFormerData:{name:"ripgrep_raw_search",params:"private",additionalData:{status:"success"}}});
+    put(4000,{text:"private other chat"},randomUUID());
+    put(4100,{text:"完成搜索。"});
+    const expected=turn.text+"\n\n有新进度。\n\n› 搜索\n\n完成搜索。";
+    const merged=cursorLiveTurn(task,turn);
+    assert.equal(merged.text,expected);
+    assert.equal(cursorLiveTurn(task,merged).text,expected);
+    assert.equal(cursorLiveTurn(recoveryTask(task)!,turn).text,expected);
+    assert.equal(cursorLiveTurn(task,{...turn,text:"› 搜索",stepsOnly:true}).stepsOnly,undefined);
+    assert.equal(cursorLiveTurn(task,{...turn,at:now+5000,text:expected}).text,expected);
+    for (const other of [{prompt:"other"},{turnId:"old"},{session:randomUUID()},{startedAt:now-70000}])
+      assert.equal(cursorLiveTurn({...task,...other},turn),turn);
+    for (const other of [{ended:true},{failed:true},{stopped:true}]) {
+      const final={...turn,...other};
+      assert.equal(cursorLiveTurn(task,final),final);
+    }
+    const history=new CursorHistory("demo - Cursor");
+    history.list=async()=>[{id:session,title:"demo",file:"",time:1}];
+    history.read=async()=>turn;
+    const frame:CursorFrame={stamp:sha("same"),tab:"demo",tabs:[],prompt:task.prompt,text:"完成搜索。",
+      question:"",choices:[],selected:[],busy:true,stop:true,submit:false,freeform:false,hint:"",available:true,minimized:false};
+    const agent=new NativeCursor({target:task.target,title:"demo - Cursor",ide:"cursor"},async()=>frame,history);
+    assert.equal((await agent.view()).text,turn.text);
+    agent.activeTask=(id,tid)=>id===session && tid===task.turnId ? task : undefined;
+    assert.equal((await agent.view()).text,expected);
+    put(5000,{text:"补充进度。"});
+    const newest=expected+"\n\n补充进度。";
+    assert.equal((await agent.view()).text,newest);
+    put(6000,{toolFormerData:{name:"ask_question",params:JSON.stringify({questions:[{prompt:"继续吗？"}]}),
+      additionalData:{status:"pending"}}});
+    assert.equal(pendingCursorInput(task,turn)?.kind,"question");
+    frame.question="继续吗？";
+    assert.equal((await agent.view()).question,frame.question);
+    agent.close();
+    put(7000,{toolFormerData:{name:"run_terminal_command_v2",status:"loading",params:"private",
+      additionalData:{status:"pending",reviewData:{status:"Requested"}}}});
+    const approval=pendingCursorInput(task,turn);
+    assert.ok(approval?.kind==="approval" && approval.progress===newest);
+    assert.deepEqual(pendingCursorInput(task,cursorLiveTurn(task,turn)),approval);
+    put(8000,{type:1,text:"继续"});
+    put(8100,{text:"private next"});
+    assert.equal(cursorLiveTurn(task,turn),turn);
+    console.log("mobile: stalled Cursor transcript, long turn, review, restart and session isolation passed");
+  } finally {
+    if (before===undefined) delete process.env.APPDATA;
+    else process.env.APPDATA=before;
+    db.close();
+    rmSync(dir,{recursive:true,force:true});
+  }
 }
 
 async function testPendingQuestion() {
@@ -440,6 +520,7 @@ async function testPendingQuestion() {
 }
 
 export async function testNativeCursor() {
+  await testStalledCursorTurn();
   await testPendingQuestion();
   await Promise.all([testAgentDelivery(), testCursorBinding(), testCursorReceipt(), testLockedCursor()]);
   const content = (role:string,text:string) => JSON.stringify({role,message:{content:[{type:"text",text}]}});
