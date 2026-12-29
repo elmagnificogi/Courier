@@ -82,7 +82,7 @@ export class CursorUIA {
       try {
         worker.child.stdin.write(JSON.stringify(command) + "\n");
         const response = await worker.responses.next();
-        if (response.done) throw new Error("Cursor 无障碍服务未响应，请核对桌面状态。");
+        if (response.done) throw new Error("Cursor 无障碍服务未响应，请检查电脑是否已解锁、Cursor 窗口是否可用。");
         const row = JSON.parse(response.value);
         if (!row.ok && row.notSubmitted === true && row.needsDesktop === true)
           throw new CursorDesktopRequired(row.error);

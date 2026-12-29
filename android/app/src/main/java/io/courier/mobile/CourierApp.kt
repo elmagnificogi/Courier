@@ -23,6 +23,7 @@ class CourierApp : Application() {
     internal val transferScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.Main.immediate)
     internal val importing = mutableStateMapOf<String, Boolean>()
     internal val transfers = mutableStateMapOf<String, TransferProgress>()
+    internal val downloadedFiles by lazy { DownloadedFiles(this) }
     val pcs = mutableStateMapOf<String, Pc>()
     var settings by mutableStateOf(AppSettings())
         private set
@@ -210,6 +211,7 @@ class CourierApp : Application() {
         pcs.remove(id)
         clearAlerts(id)
         transfers.values.filter { it.pin == id }.forEach { it.job.cancel() }
+        downloadedFiles.forget(id)
         drafts.forget(id)
         forgetSessions(id)
         thumbnails.evictAll()
@@ -478,7 +480,7 @@ class CourierApp : Application() {
                     if (kind == "outboxResult" || kind == "trackingResult" || kind == "maintenanceResult" || kind == "file" || kind == "history" || kind == "error" || kind == "launchResult") {
                         val waiter = requests[id to ticket]
                         if (waiter != null) {
-                            if (kind == "error") waiter.completeExceptionally(IllegalStateException(msg.optString("text")))
+                            if (kind == "error") waiter.completeExceptionally(IllegalStateException(serviceNotice(msg.optString("text"))))
                             else waiter.complete(msg)
                             return@post
                         }
@@ -508,7 +510,7 @@ class CourierApp : Application() {
                         }
                         "notice", "error" -> {
                             if (kind == "error") drafts.receipt(id, ticket, false)
-                            val text = msg.optString("text")
+                            val text = serviceNotice(msg.optString("text"))
                             if (kind == "error" || showNotice(text)) note(text)
                             return@post
                         }
@@ -579,19 +581,6 @@ class CourierApp : Application() {
             }
         }
     }
-}
-
-fun statusText(status: String) = when (status) {
-    "queued" -> "桌面排队中"
-    "running", "tracking" -> "执行中"
-    "done" -> "已完成"
-    "question" -> "待回复"
-    "stopped" -> "已停止"
-    "sending" -> "等待接收确认"
-    "unconfirmed" -> "接收情况待核对"
-    "executionFailed" -> "执行失败"
-    "failed" -> "发送失败"
-    else -> "同步中断"
 }
 
 class ConnectionService : Service() {

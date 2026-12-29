@@ -422,6 +422,41 @@ export async function testMobileFlow(root: string, pin: string, tls: { ca: strin
     assert.ok(!current!.questionHint);
     assert.equal(runs.length, 5);
     assert.equal(errors.length, 0, errors.join(", "));
+    // Another client owns this turn. Steering has its own capability, never stop permission.
+    const desktop = {id: randomUUID(), status: "inProgress", items: []};
+    const more = {id: randomUUID(), text:"直接补充", session:"b", turnId: desktop.id};
+    let sharedCalls = 0;
+    let sharedActive = true;
+    reader.shared.canSteer = async (session, turn) => sharedActive && session === "b" && turn === desktop.id;
+    reader.shared.steer = async (session, turn, text, id, permitted) => {
+      assert.ok(permitted());
+      assert.deepEqual({session,turnId:turn,text,id},more);
+      sharedCalls++;
+    };
+    turns.set("b",desktop);
+    send("switch", {key:"b"});
+    await wait(() => current?.turnId === desktop.id && !!current.canSteer);
+    assert.equal(current!.stop,false);
+    const writable = current!.revision;
+    turns.set("b",{...desktop,items:[{id:"progress",type:"agentMessage",text:"进行中"}]});
+    send("switch", {key:"b"});
+    await wait(() => current?.text === "进行中");
+    assert.equal(current!.revision,writable);
+    send("steer",more);
+    await wait(() => receipts.includes(more.id));
+    send("steer",more);
+    await wait(() => receipts.filter(id => id === more.id).length === 2);
+    assert.equal(sharedCalls,1);
+    assert.equal(store.task(more.id),undefined);
+    assert.equal(runs.length,5);
+    sharedActive = false;
+    send("switch", {key:"b"});
+    await wait(() => current?.turnId === desktop.id && !current.canSteer);
+    send("steer",{...more,id:randomUUID()});
+    await wait(() => errors.length === 1);
+    assert.match(errors.pop()!,/无法追加/);
+    assert.equal(sharedCalls,1);
+    turns.set("b",empty);
     // The first entry has a durable receipt. Replaying the database state
     // between receipt commit and outbox advance must never execute it twice.
     store.db.prepare("INSERT OR REPLACE INTO outbox VALUES(?,?)").run(JSON.stringify([target,"a"]), JSON.stringify(saved));

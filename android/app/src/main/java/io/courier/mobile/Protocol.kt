@@ -85,7 +85,8 @@ data class Turn(val target: String, val title: String, val session: String, val 
     val readOnly: Boolean = false, val minimized: Boolean = false,
     val turnId: String = "", val startedAt: Long = 0, val finishedAt: Long = 0,
     val projectKey: String = "", val state: String = "", val workspace: String = "",
-    val images: List<String> = emptyList()) {
+    val images: List<String> = emptyList(), val canSteer: Boolean? = null,
+    val steers: List<String> = emptyList()) {
     val draftScope get() = session.ifEmpty { projectKey }
     val cursorWindow get() = target.startsWith("cursor:uia-")
     val canAnswer get() = !readOnly && question.isNotBlank() && (cursorWindow || target == "codex:local" || choices.isNotEmpty())
@@ -96,10 +97,12 @@ data class Turn(val target: String, val title: String, val session: String, val 
             return Turn(o.getString("target"), o.getString("title"), o.getString("session"), o.getString("revision"),
                 o.getString("prompt"), o.getString("text"), o.getBoolean("busy"), o.getBoolean("stop"),
                 o.getString("question"), List(choices.length()) { choices.getString(it) }, o.getBoolean("submit"),
-                o.optBoolean("asyncQuestion"), o.optString("questionHint"), o.optBoolean("questionHidden"),
+                o.optBoolean("asyncQuestion"), serviceNotice(o.optString("questionHint")), o.optBoolean("questionHidden"),
                 o.optBoolean("freeform"), o.optJSONArray("selected")?.let { a -> List(a.length()) { a.getInt(it) } }.orEmpty(),
                 o.optBoolean("readOnly"), o.optBoolean("minimized"), o.optString("turnId"),
-                o.optLong("startedAt"), o.optLong("finishedAt"), o.optString("projectKey"), o.optString("state"), o.optString("workspace"), o.imageKeys())
+                o.optLong("startedAt"), o.optLong("finishedAt"), o.optString("projectKey"), o.optString("state"), o.optString("workspace"), o.imageKeys(),
+                if (o.has("canSteer")) o.optBoolean("canSteer") else null,
+                o.optJSONArray("steers")?.let { a -> List(a.length()) { a.getString(it) } }.orEmpty())
         }
     }
 }
@@ -111,6 +114,40 @@ data class PendingJob(val id: String, val text: String)
 data class JobLane(val target: String, val session: String, val version: String, val items: List<PendingJob>, val title: String = "", val reason: String = "")
 data class Artifact(val key: String, val name: String, val size: Long, val at: Long)
 internal val issueStates = setOf("failed", "executionFailed", "unconfirmed", "interrupted")
+fun statusText(status: String) = when (status) {
+    "queued" -> "排队中"
+    "running", "tracking" -> "执行中"
+    "done" -> "已完成"
+    "question" -> "待回答"
+    "stopped" -> "已停止"
+    "sending" -> "等待接收确认"
+    "unconfirmed" -> "接收情况待核对"
+    "executionFailed" -> "执行失败"
+    "failed" -> "发送失败"
+    "interrupted" -> "跟踪中断"
+    "ended" -> "任务已结束"
+    else -> "同步中断"
+}
+
+// Older PCs and cached receipts can still contain the old wording. Only
+// translate known service messages, never rewrite prompts or AI replies.
+internal fun serviceNotice(text: String) = when (text) {
+    "答案已加入桌面队列，当前轮结束后可能才会收到。" -> "答案已加入 Codex 队列，可能要等本轮任务结束后才会处理。"
+    "答案已加入桌面 Codex 队列。" -> "答案已加入 Codex 队列。"
+    "桌面已变化，请刷新后重试。" -> "会话已更新，请刷新后重试。"
+    "桌面会话已变化，请重新确认。" -> "会话已更新，请重新确认。"
+    "桌面会话已更新，请核对后再发送。" -> "会话已更新，请核对后再发送。"
+    else -> text
+}
+
+internal fun Task.recordText() = when {
+    target == "codex:local" && status == "queued" && text == "已加入桌面 Codex 队列，等待原会话接收。请勿重复发送。" ->
+        "任务已加入 Codex 队列，请勿重复发送。"
+    target == "codex:local" && text == "本轮没有返回正文，请查看桌面 Codex。" -> "本轮没有返回正文，请查看 Codex。"
+    status == "failed" -> serviceNotice(text)
+    else -> text
+}
+
 internal fun taskStatus(o: JSONObject): String {
     val state = o.getString("status")
     if (state == "running" && o.optBoolean("awaitingReceipt")) return "sending"
@@ -152,15 +189,20 @@ data class Task(val id: String, val target: String, val session: String, val tit
             (turn.startedAt <= 0 || turn.startedAt >= startedAt - 2000)
     }
 
+    // The receipt and the native chat arrive independently. Keep a new send
+    // below the last confirmed answer until the desktop shows this turn.
+    internal fun awaitingView(turn: Turn): Boolean {
+        if (!inFlight || !matches(turn) || (target != "codex:local" && !turn.cursorWindow)) return false
+        if (waitingForDesktop) return true
+        if (turnId.isNotBlank() && turn.turnId.isNotBlank()) return turnId != turn.turnId
+        if (revision.isNotBlank() && revision == turn.revision) return true
+        return !turn.busy && turn.question.isBlank() && prompt.trim() != turn.prompt.trim()
+    }
+
     fun showsCurrentTurn(turn: Turn?): Boolean {
         if (turn == null || target != turn.target || session != turn.session) return false
-        if (turn.cursorWindow) return false
-        // Local Codex publishes one coherent view for chat. Only the initial queue
-        // receipt may precede it. Task history can contain a text copy of a card.
-        if (target == "codex:local") {
-            return status == "queued" && turn.question.isBlank() &&
-                (prompt.trim() != turn.prompt.trim() || revision.isNotBlank() && revision == turn.revision)
-        }
+        // Native clients render the transcript, never queue notices or task copies of question cards.
+        if (turn.cursorWindow || target == "codex:local") return false
         if (inFlight) return true
         return prompt.trim() == turn.prompt.trim() && turn.text.isNotBlank() && text.trimEnd().endsWith(turn.text.trim())
     }
@@ -319,7 +361,6 @@ internal data class ActivityState(val task: Task?, val state: String, val issueK
     val busy get() = state == "sending" || state == "running" || state == "queued" || state == "tracking"
     val problem get() = state in issueStates
     val label get() = when (state) {
-        "question" -> "待回答"
         "queued" -> task?.statusLabel ?: statusText(state)
         "cached" -> "只读缓存"
         "readonly" -> "只读"
@@ -327,7 +368,7 @@ internal data class ActivityState(val task: Task?, val state: String, val issueK
         "received" -> "已接收"
         "answered" -> "已回复"
         "handled" -> "已处理"
-        "failed" -> if (task?.status == "failed") "发送失败" else "执行失败"
+        "failed" -> statusText(if (task?.status == "failed") "failed" else "executionFailed")
         else -> statusText(state)
     }
 }

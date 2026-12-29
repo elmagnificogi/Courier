@@ -227,7 +227,7 @@ async function startCodexStoreApp(port?: string): Promise<{ ok: true } | { ok: f
   const detail = `${result.stdout}\n${result.stderr}`;
   logger.warn({ code: result.code, detail: detail.slice(0, 500) }, "Codex store launch failed");
   if (/not installed/i.test(detail)) {
-    return { ok: false, message: "没找到 Codex。请先安装 Codex 桌面版，再发 /launch codex。" };
+    return { ok: false, message: "没找到 Codex。请先在电脑上安装 Codex，再发 /launch codex。" };
   }
   return { ok: false, message: "Codex 启动失败。请先完全退出已打开的 Codex，再发 /launch codex。" };
 }

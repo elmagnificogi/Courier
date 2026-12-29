@@ -55,7 +55,7 @@ partial class CursorWindow {
     }
     class Fault:Exception { public Fault(string text):base(text){} }
     class DesktopRequired:Fault {
-        public DesktopRequired():base("Windows 桌面当前无法接收键盘输入，Cursor 尚未提交。"){}
+        public DesktopRequired():base("当前无法输入，消息尚未发送到 Cursor。请检查电脑是否已解锁。"){}
     }
     static void Require(bool value, string msg) { if(!value) throw new Fault(msg); }
     static string Hash(params object[] values) {

@@ -1,6 +1,7 @@
 package io.courier.mobile
 
 import android.content.ContentResolver
+import android.content.Intent
 import android.content.ContentValues
 import android.net.Uri
 import android.os.Build
@@ -9,7 +10,6 @@ import android.os.Environment
 import android.os.SystemClock
 import android.provider.MediaStore
 import android.provider.OpenableColumns
-import android.webkit.MimeTypeMap
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.RequiresApi
@@ -70,7 +70,7 @@ private fun CourierApp.startDownload(pin: String, file: Artifact, destination: U
         val id = UUID.randomUUID().toString()
         var requested = false
         val message = try {
-            transfer(pin, id, "下载 · " + file.name, file.key) { item ->
+            val saved = transfer(pin, id, "下载 · " + file.name, file.key) { item ->
                 if (pcs[pin]?.online != true) {
                     item.status = "等待电脑重新连接…"
                     withTimeout(30_000) { snapshotFlow { pcs[pin] }.first { it == null || it.online } }
@@ -106,14 +106,19 @@ private fun CourierApp.startDownload(pin: String, file: Artifact, destination: U
                         }
                     }
                     if (destination != null) {
+                        check(destination.scheme == ContentResolver.SCHEME_CONTENT) { "请使用系统文件选择器选择保存位置。" }
                         write(destination)
-                        "已保存到所选位置。"
+                        val retained = runCatching {
+                            contentResolver.takePersistableUriPermission(destination, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        }.isSuccess
+                        SavedDownload(destination, "已保存到所选位置。", retained)
                     } else if (Build.VERSION.SDK_INT >= 29) {
-                        val name = contentResolver.saveToDownloads(file.name, ::write)
-                        "已保存到「下载/Courier/$name」"
+                        contentResolver.saveToDownloads(file.name, ::write)
                     } else error("请先选择保存位置。")
                 }
             }
+            downloadedFiles.record(DownloadLink(pin, file.key, saved.uri.toString(), destination != null, saved.retained))
+            saved.message
         } catch (e: Exception) {
             if (requested) cancelFile(pin, id)
             currentCoroutineContext().ensureActive()
@@ -128,17 +133,19 @@ private fun CourierApp.startDownload(pin: String, file: Artifact, destination: U
     }
 }
 
+private data class SavedDownload(val uri: Uri, val message: String, val retained: Boolean = true)
+
 // Called on Dispatchers.IO. Only publish our own new row after verification and close.
 // A user-chosen document may belong to another provider and must never be deleted here.
 @RequiresApi(29)
-internal suspend fun ContentResolver.saveToDownloads(name: String, write: suspend (Uri) -> Unit): String {
+private suspend fun ContentResolver.saveToDownloads(name: String, write: suspend (Uri) -> Unit): SavedDownload {
     check(name.isNotBlank() && name != "." && name != ".." && name.none { it == '/' || it == '\\' || it.isISOControl() }) {
         "文件名无效。"
     }
-    val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(name.substringAfterLast('.', "").lowercase())
+    val mime = downloadMime(name)
     val fields = ContentValues().apply {
         put(MediaStore.MediaColumns.DISPLAY_NAME, name)
-        put(MediaStore.MediaColumns.MIME_TYPE, mime ?: "application/octet-stream")
+        put(MediaStore.MediaColumns.MIME_TYPE, mime)
         put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/Courier")
         put(MediaStore.MediaColumns.IS_PENDING, 1)
     }
@@ -151,11 +158,12 @@ internal suspend fun ContentResolver.saveToDownloads(name: String, write: suspen
         check(update(uri, ready, null, null) == 1) { "无法保存下载文件。" }
         published = true
         // MediaStore adds a suffix if the original name is already taken.
-        return runCatching {
+        val actual = runCatching {
             query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
                 if (it.moveToFirst()) it.getString(0) else null
             }
         }.getOrNull() ?: name
+        return SavedDownload(uri, "已保存到「下载/Courier/$actual」")
     } finally {
         if (!published) runCatching { delete(uri, null, null) }
     }

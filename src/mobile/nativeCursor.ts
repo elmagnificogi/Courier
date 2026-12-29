@@ -172,7 +172,7 @@ export class NativeCursor {
         if(index<0)throw new Error(stale);
         if(!f.tabs[index]!.selected) {
           const after=await this.call("switch",f.stamp,index,key);
-          if(!after.tabs.some(t=>t.selected&&t.key===key))throw new Error("无法确认标签已切换，请查看桌面。");
+          if(!after.tabs.some(t=>t.selected&&t.key===key))throw new Error("无法确认标签是否已切换，请检查 Cursor 窗口。");
         }
       }
       this.archive="";
@@ -188,7 +188,7 @@ export class NativeCursor {
         const after=await this.call("stop",f.stamp);
         if(after.stop || !after.available || after.minimized) throw new Error("未确认任务已停止，请核对 Cursor。");
         this.tracking?.abort();
-        return "已停止任务。";
+        return "任务已停止。";
       }
       if(!v.question)throw new Error(stale);
       if(index===-2 && v.submit) {
@@ -210,7 +210,7 @@ export class NativeCursor {
 
   private async waitForInput(view:View, stamp:string, options:CursorSendOptions) {
     const { signal, waitForDesktop } = options;
-    if (!signal || !waitForDesktop) throw new CursorDesktopRequired("Windows 桌面不可用，Cursor 尚未发送。请解锁或重新连接桌面后再试。");
+    if (!signal || !waitForDesktop) throw new CursorDesktopRequired("消息尚未发送到 Cursor。请解锁电脑或重连远程桌面后再试。");
     const check = () => {
       if (signal.aborted || this.closed || !waitForDesktop())
         throw new CursorNotSubmitted("已取消等待，Cursor 未发送。");
@@ -403,7 +403,7 @@ export class NativeCursor {
       const result=finish(turn);
       if (result) return result;
     }
-    if (options.signal?.aborted) return {text:"已取消等待，桌面任务可能仍在执行。",metadata:{turnId:turnId ?? "",status:"interrupted"}};
+    if (options.signal?.aborted) return {text:"已取消等待，任务可能仍在执行。",metadata:{turnId:turnId ?? "",status:"interrupted"}};
     if (signal.aborted) return {text:previous+"\n任务已停止。",metadata:{turnId:turnId ?? "",status:"delivered",stopped:true}};
     const notice=seen ? missingReply("Cursor",endedSeen) : "尚未确认 Cursor 已接收，请先核对原会话，避免重复发送。";
     return {text:[previous,notice].filter(Boolean).join("\n\n"),metadata:{turnId:turnId ?? "",status:"interrupted"}};

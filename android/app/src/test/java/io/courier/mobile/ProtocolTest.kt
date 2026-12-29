@@ -86,14 +86,16 @@ class ProtocolTest {
         assertTrue(SnapshotCodec.decode(Pc(endpoint), snapshot, 1010, 1).tasks.single().waitingForDesktop)
         assertFalse(wait.copy(status = "running").waitingForDesktop)
         assertFalse(wait.copy(turnId = "accepted").waitingForDesktop)
-        assertEquals("桌面排队中", wait.copy(target = "codex:local").statusLabel)
+        assertEquals("排队中", wait.copy(target = "codex:local").statusLabel)
         assertFalse(Task.read(row.put("awaitingReceipt", true).put("waitingForDesktop", false)).waitingForDesktop)
     }
-    @Test fun queuedTaskOverridesOldReplyOnlyInItsSession() {
+    @Test fun queuedTaskFollowsOldReplyOnlyInItsSession() {
         val old = Turn("codex:local", "test", "s", pin, "old", "previous", false, false, "", emptyList(), false)
         val queued = Task("t", "codex:local", "s", "test", "new", "waiting", "queued", 42)
         assertTrue(queued.inFlight)
-        assertTrue(queued.showsCurrentTurn(old))
+        assertFalse(queued.showsCurrentTurn(old))
+        assertTrue(queued.awaitingView(old))
+        assertFalse(queued.awaitingView(old.copy(session = "other")))
         assertFalse(queued.copy(status = "tracking").showsCurrentTurn(old))
         assertFalse(queued.showsCurrentTurn(old.copy(session = "other")))
         assertFalse(queued.copy(status = "failed").inFlight)

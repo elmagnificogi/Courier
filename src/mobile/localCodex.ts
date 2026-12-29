@@ -13,6 +13,7 @@ import { sha, type MobileStore, type Task } from "./store";
 
 import { activityLabel, type StepDetails } from "./steps";
 import { legacyAnswers } from "./codexHistory";
+import { SharedCodex } from "./sharedCodex";
 import { awaitingReply, missingReply, replyGraceMs, resultStatus } from "../tasks/TaskFlow";
 import { promptDigest } from "../tasks/localOwnership";
 export { promptDigest };
@@ -72,7 +73,7 @@ function codexEnvironment() {
 }
 
 export class ActiveWriterError extends Error {
-  constructor() { super("该会话由桌面 Codex 管理。"); }
+  constructor() { super("该会话由另一个 Codex 进程管理。"); }
 }
 
 export class CodexRpc {
@@ -82,7 +83,8 @@ export class CodexRpc {
   private ready: Promise<unknown> | undefined;
   onEvent?: (event: Event) => void;
   onExit?: () => void;
-  constructor(private readonly exe: string) {}
+  readonly shared: SharedCodex;
+  constructor(private readonly exe: string) { this.shared = new SharedCodex(exe, codexEnvironment); }
 
   private start() {
     const args = ["app-server", "--stdio", "-c", "features.default_mode_request_user_input=true"];
@@ -151,9 +153,9 @@ export class CodexRpc {
     } catch (error) {
       const details = error as { stderr?: string };
       if (/unrecognized subcommand|unexpected argument/i.test(details.stderr ?? "")) {
-        throw new Error("桌面正在使用此会话，当前 Codex CLI 不支持排队，请更新 CLI。");
+        throw new Error("此会话已被占用。当前版本的 Codex CLI 不支持排队，请更新后重试。");
       }
-      throw new Error("无法确认桌面 Codex 是否收到任务。请核对电脑端队列后再决定是否重发。");
+      throw new Error("无法确认 Codex 是否收到任务。请先检查 Codex 队列，避免重复发送。");
     }
   }
   // A writer can hold Codex's exclusive lock even after turn/completed.
@@ -161,7 +163,7 @@ export class CodexRpc {
   // submitted turn its own stdio process. Never terminate the user's desktop.
   openWriter() { return new CodexRpc(this.exe); }
 
-  close() { this.child?.kill(); }
+  close() { this.shared.close(); this.child?.kill(); }
 
   async finishWriter() {
     const child = this.child;
@@ -208,6 +210,23 @@ function codexFailure(turn: Turn, progress: string) {
 function turnPrompt(turn?: Turn) {
   const user = turn?.items.find(i => i.type === "userMessage");
   return user ? itemPrompt(user) : "";
+}
+
+// Desktop turns can have no Courier task. Surface their additional user messages
+// directly, excluding structured question replies already rendered by the form.
+function turnSteers(turn?: Turn) {
+  const extra = turn?.items.filter(i => i.type === "userMessage").slice(1) ?? [];
+  const rows: string[] = [];
+  let remaining = 48000;
+  for (const item of extra.reverse()) {
+    const raw = itemPrompt(item);
+    if (!raw.trim() || displayPrompt(raw) !== raw) continue;
+    const text = sanitize(raw).slice(0, 16000);
+    if (text.length > remaining) break;
+    remaining -= text.length;
+    rows.unshift(text);
+  }
+  return rows;
 }
 
 function unfinished(turn: Turn) {
@@ -397,7 +416,8 @@ export class LocalCodex {
     const project = !thread ? this.newProject : undefined;
     const workspace = project?.key ?? (!thread ? "project:" + sha(process.cwd()) :
       thread.cwd && isAbsolute(thread.cwd) ? "project:" + sha(thread.cwd) : "");
-    const view = { target, ...this.store?.images.collect(session, turn?.items ?? []), turnId: turn?.id ?? "", startedAt: timestamp(turn?.startedAt), finishedAt: timestamp(turn?.completedAt),
+    const steers = turnSteers(turn);
+    const view = { target, ...(steers.length ? { steers } : {}), ...this.store?.images.collect(session, turn?.items ?? []), turnId: turn?.id ?? "", startedAt: timestamp(turn?.startedAt), finishedAt: timestamp(turn?.completedAt),
       ...(project ? { projectKey: project.key } : {}), ...(workspace ? { workspace } : {}),
       title: thread ? sanitize((thread.name || thread.preview || "本机会话").slice(0, 160)) :
       "新任务 · " + (project?.label ?? basename(process.cwd())), session, prompt: sanitize(displayPrompt(prompt)).slice(0, 16000), text: sanitize(text).slice(-120000),
@@ -476,7 +496,7 @@ export class LocalCodex {
       if (!queue.missingSince) return { ...task, queue: { ...queue, missingSince: Date.now() } };
       if (Date.now() - queue.missingSince < 30000) return;
       const lost: Task = { ...task, status: "interrupted",
-        text: task.text + "\n无法在桌面历史中定位原任务，已结束跟踪。请先在电脑核对执行结果。" };
+        text: task.text + "\n在会话记录中找不到原任务，请先核对执行结果。" };
       delete lost.queue;
       return lost;
     }
@@ -602,7 +622,7 @@ export class LocalCodex {
     this.busy = true;
     try {
       const before = await this.view(true);
-      if (before.busy || before.question || before.revision !== revision) throw new Error("桌面会话已变化，请重新确认。");
+      if (before.busy || before.question || before.revision !== revision) throw new Error("会话已更新，请重新确认。");
       options.signal?.throwIfAborted();
       const previous = this.selected;
       let cwd = process.cwd();
@@ -621,11 +641,11 @@ export class LocalCodex {
           : await writer.call<{thread: Thread}>("thread/start", { cwd }));
       } catch (error) {
         if (!(error instanceof ActiveWriterError) || !previous) throw error;
-        if ((await this.view(true)).revision !== revision) throw new Error("桌面会话已更新，请核对后再发送。");
+        if ((await this.view(true)).revision !== revision) throw new Error("会话已更新，请核对后再发送。");
         options.signal?.throwIfAborted();
         options.onSubmitting?.();
         await this.rpc.enqueue(previous.id, prompt);
-        return { text: "已加入桌面 Codex 队列，等待原会话接收。请勿重复发送。", metadata: { status: "queued", after } };
+        return { text: "任务已加入 Codex 队列，请勿重复发送。", metadata: { status: "queued", after } };
       }
       if ((previous && previous.id !== thread.id) || thread.status?.type === "active") throw new Error("会话正在运行或已变化。");
       if (!previous && this.newProject && resolve(thread.cwd) !== resolve(cwd)) throw new Error("Codex 返回的目录与所选项目不一致，未发送任务。");
@@ -638,6 +658,7 @@ export class LocalCodex {
         prompt: sanitize(prompt), turnId: "", stopped: false, failed: false, startedAt: Date.now(), finishedAt: 0, text: "", busy: true, stop: false };
       if (thread.cwd && isAbsolute(thread.cwd)) this.active.workspace = "project:" + sha(thread.cwd);
       delete this.active.images;
+      delete this.active.steers;
       delete this.active.projectKey;
       onSelected?.(thread.id, this.active.title);
       this.turnId = "";

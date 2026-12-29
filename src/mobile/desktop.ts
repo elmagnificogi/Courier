@@ -34,6 +34,8 @@ export interface View {
   target: string; session: string; title: string; revision: string; prompt: string; text: string;
   tabKey?: string; turnId?: string; startedAt?: number; finishedAt?: number;
   workspace?: string;
+  canSteer?: boolean;
+  steers?: string[];
   projectKey?: string;
   busy: boolean; stop: boolean; stopped?: boolean; failed?: boolean; question: string; choices: string[]; submit: boolean;
   asyncQuestion?: boolean; questionHidden?: boolean; questionHint?: string;

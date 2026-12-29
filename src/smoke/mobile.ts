@@ -68,7 +68,7 @@ async function testQuestions(store: MobileStore) {
   fail = true;
   await assert.rejects(local.control(second.revision, -3, custom), /offline/);
   fail = false;
-  await local.control(second.revision, -3, custom);
+  assert.equal(await local.control(second.revision, -3, custom), "答案已加入 Codex 队列。");
   const replies = readAnswers(sent[0]!);
   assert.equal(replies.length, 2);
   assert.equal(replies[0]!.answer, "乙");
@@ -79,7 +79,7 @@ async function testQuestions(store: MobileStore) {
   assert.equal(sent.length, 1);
   const restored = await (await connect()).view();
   assert.equal(restored.question, "");
-  assert.match(restored.questionHint!, /队列/);
+  assert.match(restored.questionHint!, /^答案已加入 Codex 队列/);
   const answered = { type: "userMessage", id: "reply", content: [{ type: "text", text: sent[0]! }] };
   assert.equal(openQuestions([ask, answered]).length, 0);
   assert.equal(openQuestions([{ ...ask, delivery: null }]).length, 0);
@@ -292,6 +292,7 @@ async function testLocalCodex() {
   });
   const receipt = await local.send((await local.view(true)).revision, "again", {});
   assert.equal(receipt.metadata?.status, "queued");
+  assert.equal(receipt.text, "任务已加入 Codex 队列，请勿重复发送。");
   assert.equal(released, 5);
   assert.equal(receipt.metadata?.after, previous.id);
   const waiting: Task = { id: "task", target: "codex:local", session: thread.id, title: thread.name, prompt: "again",
@@ -305,7 +306,7 @@ async function testLocalCodex() {
   const executing = await local.view(true);
   assert.equal(executing.busy, true, "desktop writer still running");
   assert.equal(executing.stop, false, "a reader cannot interrupt the desktop writer");
-  await assert.rejects(local.send(executing.revision, "again", {}), /桌面会话已变化/);
+  await assert.rejects(local.send(executing.revision, "again", {}), /会话已更新/);
   const tracking = (await local.follow(waiting))!;
   assert.equal(tracking.status, "tracking");
   // Same ID, text and status. Only the completion timestamp changes.

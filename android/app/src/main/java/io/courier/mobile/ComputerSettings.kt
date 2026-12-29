@@ -92,7 +92,7 @@ internal fun ComputerSettings(app: CourierApp, back: () -> Unit) {
                         AlertDialog(onDismissRequest = { dialog = "" },
                             title = { Text(pc.endpoint.name + if (update) " · 升级至 " + release?.version else " · 重启 Courier") },
                             text = { Text((if (update) "将从 GitHub 下载正式版。启动检查失败时自动回滚。" else "") +
-                                "连接将短暂断开，可能中断任务跟踪，桌面客户端会保持打开。") },
+                                "连接会短暂断开，可能中断任务跟踪。已打开的应用会保持运行。") },
                             confirmButton = { TextButton({
                                 dialog = ""
                                 busy = true

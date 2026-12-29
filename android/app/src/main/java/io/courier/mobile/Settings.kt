@@ -90,11 +90,7 @@ data class AppSettings(
     fun alert(computer: String, title: String, status: String): TaskAlert? {
         val question = status == "question"
         if (question && !questionAlerts || !question && !resultAlerts) return null
-        val label = when (status) {
-            "question" -> "等待回答"
-            "ended" -> "任务已结束"
-            else -> statusText(status)
-        }
+        val label = statusText(status)
         return if (hideDetails) TaskAlert("Courier", label) else TaskAlert(computer, "$title · $label")
     }
 }

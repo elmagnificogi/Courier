@@ -15,7 +15,64 @@ import kotlinx.coroutines.*
 import java.util.UUID
 
 data class PastTurn(val id: String, val at: Long, val prompt: String, val steps: String, val text: String, val finishedAt: Long,
-    val images: List<String> = emptyList())
+    val images: List<String> = emptyList(), val steers: List<String> = emptyList())
+
+// ID-less windows can only re-read history using the current snapshot.
+internal fun Turn.historyScope(prompt: String) =
+    if (target == "codex:local" || cursorWindow && turnId.isNotBlank()) null else turnId to prompt
+
+internal fun Turn.additions(confirmed: Task?): List<String> =
+    confirmed?.steers?.takeIf { it.size > steers.size } ?: steers
+
+internal fun splitAnswer(answer: String): Pair<String, String> {
+    val parts = answer.split("\n\n")
+    val index = parts.indexOfLast { it.startsWith("› ") } + 1
+    return parts.take(index).joinToString("\n\n") to parts.drop(index).joinToString("\n\n")
+}
+
+// Keep the completed live reply available when the next turn starts, even
+// if the first history request only saw a partial answer or is still in flight.
+internal fun Turn.finishedRow(task: Task?): PastTurn? {
+    if (historyScope(prompt) != null || turnId.isBlank() || busy || question.isNotBlank() ||
+        questionHidden || readOnly || minimized || state in setOf("failed", "stopped")) return null
+    val confirmed = task?.takeIf { it.turnId == turnId && it.matches(this) }
+    val answer = text.ifBlank { savedCodexReply(confirmed).orEmpty() }
+    if (answer.isBlank() && images.isEmpty()) return null
+    val (steps, body) = splitAnswer(answer)
+    return PastTurn(turnId, startedAt, prompt.ifBlank { confirmed?.prompt.orEmpty() }, steps, body,
+        finishedAt, images, additions(confirmed))
+}
+
+// Both lists are oldest first. Overlapping rows retain their position, even
+// if the desktop is still writing the last turn. Do not lose a visible answer
+// or the user's follow-ups to a shorter snapshot of the same ID.
+internal fun mergeRecent(rows: List<PastTurn>, recent: List<PastTurn>): List<PastTurn> {
+    if (recent.isEmpty()) return rows
+    val result = rows.toMutableList()
+    var insertAt = result.size
+    // Insert missing turns before the next known ID. A complete live snapshot
+    // can arrive before the page containing its immediate predecessors.
+    for (row in recent.asReversed()) {
+        val index = result.indexOfLast { it.id == row.id }
+        if (index < 0) {
+            result.add(insertAt, row)
+            continue
+        }
+        insertAt = index
+        val old = result[index]
+        result[index] = row.copy(
+            prompt = row.prompt.ifBlank { old.prompt },
+            steps = row.steps.ifBlank { old.steps },
+            text = if (old.finishedAt > 0 && row.finishedAt == 0L && old.text.isNotBlank()) old.text
+                else row.text.ifBlank { old.text },
+            at = row.at.takeIf { it > 0 } ?: old.at,
+            finishedAt = row.finishedAt.takeIf { it > 0 } ?: old.finishedAt,
+            images = (row.images + old.images).distinct(),
+            steers = if (row.steers.size >= old.steers.size) row.steers else old.steers
+        )
+    }
+    return result
+}
 
 // Codex may list a new turn before its first userMessage is persisted.
 // A live turn can therefore have a prompt even when the history page does not.
@@ -38,7 +95,16 @@ internal fun Turn.historyReply(source: String, row: PastTurn?): PastTurn? {
     return row
 }
 
-internal data class HistoryCheck(val reply: PastTurn?, val loading: Boolean, val reload: () -> Unit)
+// History can be a turn ahead of the live stream. Only render rows up to
+// the selected turn, and never duplicate its pending receipt.
+internal fun visibleHistory(rows: List<PastTurn>, source: String, current: PastTurn?, archived: Boolean,
+                           arriving: Task?): List<PastTurn> {
+    if (source == "tasks") return rows.filterNot { it == current || it.id == arriving?.id }
+    if (current == null) return rows.filterNot { it.id == arriving?.turnId }
+    return rows.takeWhile { it.id != current.id }.let { if (archived) it + current else it }
+}
+
+internal data class HistoryCheck(val reply: PastTurn?, val archived: Boolean, val loading: Boolean, val reload: () -> Unit)
 
 @Composable
 private fun Steps(steps: String) {
@@ -72,7 +138,7 @@ internal fun TaskFallback(pc: Pc, ticket: String, target: String, session: Strin
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-internal fun conversationHistory(app: CourierApp, pc: Pc, turn: Turn, task: Task?, prompt: String,
+internal fun conversationHistory(app: CourierApp, pc: Pc, turn: Turn, task: Task?, arriving: Task?, prompt: String,
                      scroll: ScrollState, anchor: ConversationAnchor, ticket: String, consumed: () -> Unit, pause: () -> Unit): HistoryCheck {
     val pin = pc.endpoint.pin
     val live = pc.live(turn.target)
@@ -81,12 +147,16 @@ internal fun conversationHistory(app: CourierApp, pc: Pc, turn: Turn, task: Task
     var cursor by remember { mutableStateOf("") }
     var more by remember { mutableStateOf(true) }
     var loading by remember { mutableStateOf(false) }
+    var requestedHead by remember { mutableStateOf<String?>(null) }
+    var updatingHead by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf("") }
     var source by remember { mutableStateOf("") }
     var query by remember { mutableStateOf<String?>(null) }
     val onPause by rememberUpdatedState(pause)
     fun loadPage(initial: Boolean = false, refresh: Boolean = false) {
-        if (loading || (!more && !refresh) || !live) return
+        if (loading || (!more && !refresh && !initial) || !live) return
+        if (initial) requestedHead = turn.turnId
+        updatingHead = initial && source.isNotBlank()
         loading = true
         error = ""
         if (!initial && !refresh) onPause()
@@ -102,7 +172,7 @@ internal fun conversationHistory(app: CourierApp, pc: Pc, turn: Turn, task: Task
                     }
                 }
                 val msg = app.request(pin, obj("type" to "history", "id" to UUID.randomUUID().toString(),
-                    "target" to turn.target, "session" to turn.session, "cursor" to if (refresh) "" else cursor))
+                    "target" to turn.target, "session" to turn.session, "cursor" to if (refresh || initial) "" else cursor))
                 check(msg.getString("target") == turn.target && msg.getString("session") == turn.session)
                 val page = msg.getJSONArray("rows").mapRows {
                     PastTurn(it.getString("id"), it.optLong("at"), it.getString("prompt"), it.optString("steps"), it.getString("text"), it.optLong("finishedAt"), it.imageKeys())
@@ -117,9 +187,21 @@ internal fun conversationHistory(app: CourierApp, pc: Pc, turn: Turn, task: Task
                     }
                     return@launch
                 }
-                val merged = (page.asReversed().filter { it.hasContent() } + rows).distinctBy { it.id }
+                val origin = msg.getString("source")
+                val recent = page.asReversed().filter { it.hasContent() }
+                if (initial && source.isNotBlank() && source == origin) {
+                    // Refresh only the newest page. The cursor still belongs to
+                    // the oldest page the user has loaded.
+                    rows = mergeRecent(rows, recent)
+                    return@launch
+                }
+                val merged = when {
+                    source == origin -> (recent + rows).distinctBy { it.id }
+                    source.isBlank() && origin != "tasks" -> mergeRecent(recent, rows)
+                    else -> recent
+                }
                 if (merged.size > rows.size && query.isNullOrBlank()) anchor.onPrepend()
-                source = msg.getString("source")
+                source = origin
                 rows = merged
                 val next = msg.optString("next")
                 more = next.isNotBlank() && next != cursor
@@ -127,10 +209,21 @@ internal fun conversationHistory(app: CourierApp, pc: Pc, turn: Turn, task: Task
             } catch (e: Exception) {
                 currentCoroutineContext().ensureActive()
                 error = if (e is IllegalStateException) e.message.orEmpty() else "读取历史超时，请重试。"
-            } finally { loading = false }
+            } finally { loading = false; updatingHead = false }
         }
     }
-    LaunchedEffect(live) { if (live && rows.isEmpty() && more) loadPage(true) }
+    LaunchedEffect(live, turn.turnId, loading) {
+        // A turn can change during pagination. Coalesce changes until the
+        // outstanding request finishes, skipping the provisional empty ID.
+        if (!live) requestedHead = null
+        else if (!loading && (requestedHead == null || turn.turnId.isNotBlank() && requestedHead != turn.turnId))
+            loadPage(initial = true)
+    }
+    val finished = if (live && source != "tasks" && !turn.busy)
+        remember(turn, task) { turn.finishedRow(task) } else null
+    LaunchedEffect(finished) {
+        if (finished != null) rows = mergeRecent(rows, listOf(finished))
+    }
     LaunchedEffect(live, scroll) {
         snapshotFlow { scroll.value == 0 && scroll.maxValue > 0 && scroll.isScrollInProgress }
             .collect { top -> if (top && rows.isNotEmpty() && error.isEmpty()) loadPage() }
@@ -146,8 +239,16 @@ internal fun conversationHistory(app: CourierApp, pc: Pc, turn: Turn, task: Task
         }
     }
     val currentId = if (source == "tasks") task?.id.orEmpty() else turn.turnId
-    val current = rows.lastOrNull()?.takeIf { it.isCurrent(currentId, prompt, turn.text, turn.images) }
+    val current = when {
+        currentId.isNotBlank() -> rows.findLast { it.isCurrent(currentId, prompt, turn.text, turn.images) }
+        turn.target == "codex:local" -> null // Provisional turn, possibly repeating the previous prompt.
+        else -> rows.lastOrNull()?.takeIf { it.isCurrent("", prompt, turn.text, turn.images) }
+    }
     val recovered = turn.historyReply(source, current)
+    // Move the divider just once, when the phone gets its receipt. Before
+    // history is available, keep showing the original live answer in place.
+    val archived = arriving != null && current != null && source != "tasks" && !turn.busy &&
+        turn.question.isBlank() && !turn.questionHidden && (finished != null || recovered != null)
     // The first page is often fetched before the desktop has written the final answer.
     // On completion, recheck an empty turn once. Never poll repeatedly or resend.
     val needsRead = live && turn.turnId.isNotBlank() && turn.prompt.isNotBlank() &&
@@ -155,7 +256,7 @@ internal fun conversationHistory(app: CourierApp, pc: Pc, turn: Turn, task: Task
         !turn.readOnly && !turn.questionHidden && turn.question.isBlank() &&
         turn.text.isBlank() && turn.images.isEmpty() && task?.turnId == turn.turnId &&
         (task.status == "done" || task.status == "interrupted") && recovered == null
-    LaunchedEffect(needsRead) {
+    LaunchedEffect(needsRead, turn.turnId) {
         if (needsRead) {
             delay(1500)
             if (!loading && error.isBlank()) loadPage(refresh = true)
@@ -193,8 +294,8 @@ internal fun conversationHistory(app: CourierApp, pc: Pc, turn: Turn, task: Task
     val needle = query.orEmpty().trim()
     if (rows.isNotEmpty() || cursor.isNotEmpty() || error.isNotBlank()) Row(Modifier.fillMaxWidth().heightIn(min = 48.dp),
         verticalAlignment = Alignment.CenterVertically) {
-        if (more && !loading) TextButton({ loadPage() }, enabled = live) { Text(if (error.isBlank()) "加载更早对话" else "重试") }
-        else if (loading) Label("正在读取…")
+        if (more && (!loading || updatingHead)) TextButton({ loadPage() }, enabled = live && !loading) { Text(if (error.isBlank()) "加载更早对话" else "重试") }
+        else if (loading && !updatingHead) Label("正在读取…")
         else if (source == "tasks") Label("仅含任务记录")
         Spacer(Modifier.weight(1f))
         if (rows.isNotEmpty()) TextButton({ onPause(); query = if (query == null) "" else null }) {
@@ -204,8 +305,9 @@ internal fun conversationHistory(app: CourierApp, pc: Pc, turn: Turn, task: Task
     if (error.isNotBlank()) Label(error, rust)
     query?.let { OutlinedTextField(it, { value -> query = value }, Modifier.fillMaxWidth(), singleLine = true,
         placeholder = { Text("搜索已加载的提问、步骤和回答") }) }
-    val filtered = rows.filter { it != current && (needle.isBlank() ||
-        it.prompt.contains(needle, true) || it.text.contains(needle, true) || it.steps.contains(needle, true)) }
+    val earlier = visibleHistory(rows, source, current, archived, arriving)
+    val filtered = earlier.filter { needle.isBlank() ||
+        it.prompt.contains(needle, true) || it.text.contains(needle, true) || it.steps.contains(needle, true) }
     if (needle.isNotBlank()) Label("匹配 " + filtered.size + " 条历史记录")
     val attachments = remember(pc.tasks, turn.target, turn.session, rows, source) {
         buildMap<String, Task> {
@@ -222,7 +324,8 @@ internal fun conversationHistory(app: CourierApp, pc: Pc, turn: Turn, task: Task
             verticalArrangement = Arrangement.spacedBy(6.dp)) {
             if (row.prompt.isNotBlank()) OutgoingMessage(row.prompt, row.at)
             val attachment = attachments[row.id]
-            attachment?.steers?.forEach { OutgoingMessage(it, 0L) }
+            val additions = attachment?.steers?.takeIf { it.size > row.steers.size } ?: row.steers
+            additions.forEach { OutgoingMessage(it, 0L) }
             var collapsed by remember(reading?.collapse, focus) { mutableStateOf(reading?.collapse == true && !focus) }
             val pictures = (row.images + attachment?.images.orEmpty() + attachment?.imageArtifacts().orEmpty()).distinct()
             if (row.steps.isNotBlank() || row.text.isNotBlank() || pictures.isNotEmpty()) {
@@ -248,5 +351,5 @@ internal fun conversationHistory(app: CourierApp, pc: Pc, turn: Turn, task: Task
         }
     }
     if (filtered.isNotEmpty()) Label("当前对话", pine)
-    return HistoryCheck(recovered, loading) { loadPage(refresh = true) }
+    return HistoryCheck(recovered, archived, loading) { loadPage(refresh = true) }
 }

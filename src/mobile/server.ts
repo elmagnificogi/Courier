@@ -67,6 +67,7 @@ export async function serveMobile(store: MobileStore, host: string, port: number
   const access = discover === listWindows ? openLocalAccess() : undefined;
   const local = reader ?? access?.codex(store);
   const writers = new Map<string, LocalCodex>();
+  const steering = new Set<string>();
   const outbox = new Outbox(store);
   const running = new Map<string, Task>();
   const probes = new Set<string>();
@@ -131,7 +132,9 @@ export async function serveMobile(store: MobileStore, host: string, port: number
     reasons.set(lane.version, reason);
     lanesChanged();
   };
-  const viewMessage = (view: View) => ({ type: "view", view: { ...view, state: viewState(view) } });
+  const viewMessage = (view: View) => ({ type: "view", view: { ...view, state: viewState(view),
+    ...(view.target === "codex:local" ? { canSteer: !!(view.busy && view.turnId && !view.question &&
+      !view.questionHidden && !view.readOnly && (view.stop || view.canSteer)) } : {}) } });
   // A device owns its browsing position. Writers remain exclusive per real
   // session, regardless of how many phones are reading the same conversation.
   type Browser = {
@@ -211,7 +214,14 @@ export async function serveMobile(store: MobileStore, host: string, port: number
       if (reader && isCodex) {
         const selected = reader.selectedSession;
         const agent = writers.get(selected ?? "") ?? reader;
-        const next = await agent.view(force);
+        let next = await agent.view(force);
+        if (agent === reader && next.busy && next.turnId && next.session === selected &&
+            !next.readOnly && !next.question && !next.questionHidden &&
+            await reader.rpc.shared.canSteer(next.session, next.turnId)) {
+          // Streaming text changes the reader's revision on every update. Bind
+          // drafts to this writable turn, never to a transient partial answer.
+          next = { ...next, canSteer: true, revision: sha(JSON.stringify(["steer", selected, next.turnId])) };
+        }
         if (reader.selectedSession === selected && (writers.get(selected ?? "") ?? reader) === agent &&
             b.views.get(target) === before) show(pin, b, next, force);
       } else {
@@ -360,6 +370,8 @@ export async function serveMobile(store: MobileStore, host: string, port: number
       if (closed || queued.get(scope) !== task) return;
       if (next) {
         queued.delete(scope);
+        // The poll may have started before a concurrent steer was acknowledged.
+        if (task.steers && task.turnId === next.turnId) next.steers = task.steers;
         save(next);
         if (!next.queue) {
           reservations.get(task.session)?.();
@@ -535,22 +547,38 @@ export async function serveMobile(store: MobileStore, host: string, port: number
       lanesChanged();
       return emit(socket, { type: "outboxResult", id: msg.id });
     }
-    if (!view || view.revision !== msg.revision) throw new Error("桌面已变化，请刷新后重试。");
+    if (!view || view.revision !== msg.revision) throw new Error("会话已更新，请刷新后重试。");
     if (msg.type === "steer") {
       const writer = writers.get(msg.session);
-      const task = running.get(scopeOf(msg.target, msg.session));
-      if (!writer || !(agent instanceof LocalCodex) || agent.selectedSession !== msg.session ||
-          !task || task.turnId !== msg.turnId || view.session !== msg.session || view.turnId !== msg.turnId ||
-          !view.busy || !view.stop || view.readOnly || view.question || view.questionHidden ||
-          active.has(selectionLock(pin, msg.target))) throw new Error("当前任务无法追加，请核对会话和轮次。");
+      const scope = scopeOf(msg.target, msg.session);
+      const task = writer ? running.get(scope) : queued.get(scope);
+      const selected = () => allowed(socket) && browser.views.get(msg.target)?.revision === msg.revision &&
+        !active.has(selectionLock(pin, msg.target)) && writers.get(msg.session) === writer;
+      if (!(agent instanceof LocalCodex) || agent.selectedSession !== msg.session ||
+          view.session !== msg.session || view.turnId !== msg.turnId ||
+          !view.busy || view.readOnly || view.question || view.questionHidden || !selected() ||
+          (writer ? !view.stop || task?.turnId !== msg.turnId : !view.canSteer))
+        throw new Error("当前任务无法追加，请核对会话和轮次。");
+      if (steering.has(scope)) throw new Error("上一条追加指令仍在确认中。");
       const policy = TextSecurityGuard.evaluatePrompt(msg.text);
       if (!policy.allowed) throw new Error(policy.reason);
       if (store.accepted(msg.id)) throw new Error("该编号已用于其他任务。");
       const key = "steer:" + pin + ":" + msg.id;
       store.markReceipt(key, "pending");
-      await writer.steer(msg.session, msg.turnId, msg.text, msg.id);
+      steering.add(scope);
+      try {
+        if (writer) await writer.steer(msg.session, msg.turnId, msg.text, msg.id);
+        else {
+          const fresh = await agent.view(true);
+          if (fresh.session !== msg.session || fresh.turnId !== msg.turnId || !fresh.busy ||
+              fresh.readOnly || fresh.question || fresh.questionHidden) throw new Error("任务已变化，未追加。");
+          await agent.rpc.shared.steer(msg.session, msg.turnId, msg.text, msg.id,
+            () => !!selected() && agent.selectedSession === msg.session && !closed);
+        }
+      } finally { steering.delete(scope); }
       store.markReceipt(key, sha(JSON.stringify([msg.session, msg.turnId, msg.text])));
-      const original = running.get(scopeOf(msg.target, msg.session)) === task ? task : store.task(task.id);
+      const current = running.get(scope) ?? queued.get(scope);
+      const original = task && (current?.id === task.id ? current : store.task(task.id));
       if (original?.turnId === msg.turnId) {
         original.steers = [...(original.steers ?? []), TextSecurityGuard.sanitizeOutbound(msg.text)];
         while (original.steers.length > 1 && original.steers.join("").length > 48000) original.steers.shift();
@@ -658,7 +686,7 @@ export async function serveMobile(store: MobileStore, host: string, port: number
               submitted = false;
               task.status = "queued";
               task.waitingForDesktop = true;
-              task.text = "消息还没发给 Cursor。解锁电脑或重连远程桌面后，Courier 会核对会话再发送。";
+              task.text = "消息尚未发送到 Cursor。解锁电脑或重连远程桌面后，Courier 会核对会话再发送。";
               save(task);
             }
             return true;

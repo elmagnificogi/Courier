@@ -15,6 +15,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -63,6 +64,36 @@ internal suspend fun CourierApp.upload(pin: String, uri: Uri, id: String, progre
 }
 
 @Composable
+private fun DownloadActions(app: CourierApp, pc: Pc, file: Artifact, download: (Artifact) -> Unit,
+                            panel: Boolean = false, enabled: Boolean = true) {
+    val pin = pc.endpoint.pin
+    val active = app.downloading(pin, file.key)
+    val link = app.downloadedFiles[pin, file.key]
+    val canDownload = enabled && pc.online && !active
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var opening by remember(link) { mutableStateOf(false) }
+    if (link != null && !active) {
+        TextButton({ download(file) }, enabled = canDownload && !opening) { Text("重新下载") }
+        FilledTonalButton({
+            if (!opening) {
+                opening = true
+                scope.launch {
+                    try { app.openDownload(context, link, file.name) }
+                    finally { opening = false }
+                }
+            }
+        }, enabled = !opening, contentPadding = PaddingValues(horizontal = 12.dp)) {
+            Text(if (opening) "打开中" else "打开")
+        }
+    } else {
+        val label = if (active) "下载中" else "下载"
+        if (panel) OutlinedButton({ download(file) }, enabled = canDownload) { Text(label) }
+        else TextButton({ download(file) }, enabled = canDownload) { Text(label) }
+    }
+}
+
+@Composable
 internal fun ArtifactCards(app: CourierApp, pc: Pc, task: Task) {
     if (task.artifacts.isEmpty()) return
     val pin = pc.endpoint.pin
@@ -75,8 +106,7 @@ internal fun ArtifactCards(app: CourierApp, pc: Pc, task: Task) {
                 Text(file.name)
                 Label(fileSizeLabel(file.size))
             }
-            val active = app.downloading(pin, file.key)
-            TextButton({ download(file) }, enabled = pc.online && !active) { Text(if (active) "下载中" else "下载") }
+            key(file.key) { DownloadActions(app, pc, file, download) }
         }
         if (status.isNotBlank()) Label(status)
     }
@@ -169,10 +199,7 @@ fun FilePanel(app: CourierApp, pc: Pc, attach: Boolean, close: () -> Unit, inser
                                 Text(file.name)
                                 Label(fileSizeLabel(file.size) + " · " + messageTime(file.at))
                             }
-                            val active = app.downloading(pin, file.key)
-                            OutlinedButton({ download(file) }, enabled = !working && pc.online && !channelBusy && !active) {
-                                Text(if (active) "下载中" else "下载")
-                            }
+                            DownloadActions(app, pc, file, download, panel = true, enabled = !working && !channelBusy)
                         }
                     }
                 }

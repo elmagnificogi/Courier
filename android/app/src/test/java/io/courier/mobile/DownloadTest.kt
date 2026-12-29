@@ -97,6 +97,31 @@ class DownloadTest {
         }
     }
 
+    @Test fun downloadedVersionUsesTheExactUriAndComputer() {
+        val first = DownloadLink("pc1", "v1", "content://downloads/12", picked = false)
+        val other = first.copy(pin = "pc2", uri = "content://downloads/13")
+        val next = first.copy(key = "v2", uri = "content://downloads/14")
+        val list = listOf(first).withDownload(other).withDownload(next)
+        assertEquals(listOf(next, other, first), list)
+        val picked = first.copy(uri = "content://documents/123", picked = true)
+        assertEquals(listOf(picked, next, other), list.withDownload(picked))
+        val replaced = next.copy(uri = picked.uri)
+        assertEquals(listOf(replaced, other), list.withDownload(picked).withDownload(replaced))
+        val many = (1..150).fold(emptyList<DownloadLink>()) { links, i ->
+            links.withDownload(first.copy(uri = "content://downloads/$i", key = i.toString()))
+        }
+        assertEquals(128, many.size)
+        assertEquals("150", many.first().key)
+    }
+
+    @Test fun nativeViewerUsesTheFileTypeWhenThePickerReturnsAGenericType() {
+        assertEquals("application/vnd.android.package-archive", downloadMime("build.APK", "application/octet-stream"))
+        assertEquals("image/png", downloadMime("sample.PNG", "application/octet-stream") { if (it == "png") "image/png" else null })
+        assertEquals("application/pdf", downloadMime("guide", "application/pdf"))
+        assertEquals("text/plain", downloadMime("README.md"))
+        assertEquals("application/octet-stream", downloadMime("binary.unknown") { null })
+    }
+
     @Test fun defaultUsesDownloadsFolderOnSupportedPhones() {
         assertFalse(AppSettings().chooseDownloadLocation)
     }

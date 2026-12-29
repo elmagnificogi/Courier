@@ -119,7 +119,7 @@ export class CodexQuestions {
     if (!rows.length || view.question) return view;
     const { current, group, hidden, queued } = this.form(view.session, turn, rows);
     if (!current && hidden.length) return { ...view, questionHidden: true, questionHint: "已收起未回答的提问。" };
-    if (!current) return queued ? { ...view, questionHint: "答案已加入桌面队列，当前轮结束后可能才会收到。" } : view;
+    if (!current) return queued ? { ...view, questionHint: "答案已加入 Codex 队列，可能要等本轮任务结束后才会处理。" } : view;
     const count = group.length > 1 ? "第 " + (group.indexOf(current) + 1) + " / " + group.length + " 题 · " : "";
     return { ...view, revision: current.key, question: current.q.title, choices: current.q.choices,
       asyncQuestion: true, questionHint: count + "选择一项或输入回答，最后一题答完后提交。" };
@@ -161,7 +161,7 @@ export class CodexQuestions {
     try {
       const result = await deliver(payload);
       finish(result);
-      return result === "queued" ? "答案已加入桌面 Codex 队列。" : "答案已提交给当前任务。";
+      return result === "queued" ? "答案已加入 Codex 队列。" : "答案已提交给当前任务。";
     } finally { this.delivery.sending.delete(first); this.sending = false; }
   }
 }

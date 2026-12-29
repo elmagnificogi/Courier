@@ -212,7 +212,7 @@ export class LocalChat {
     if (command === "/last") return [view.text, question].filter(Boolean).join("\n\n") || unavailableOrEmpty(view);
     if (command === "/question") return question || (view.readOnly ? unavailable(view) : "当前没有待回答的提问。");
     const state = viewState(view);
-    const status = state === "readonly" ? unavailable(view) : state === "question" ? "等待回答" :
+    const status = state === "readonly" ? unavailable(view) : state === "question" ? "待回答" :
       state === "running" || this.running ? "执行中" : state === "failed" ? "执行失败" :
       state === "stopped" ? "已停止" : "空闲";
     const hint = !view.session && this.info.ide === "codex"
@@ -271,7 +271,7 @@ export class LocalChat {
   async send(prompt: string, options: SendPromptOptions): Promise<BridgeResponse> {
     const signal = options.signal;
     if (!signal) return this.track(prompt, options);
-    const cancelled = { text: "已取消等待，电脑上的任务可能仍在执行。", metadata: { status: "interrupted" } };
+    const cancelled = { text: "已取消等待，任务可能仍在执行。", metadata: { status: "interrupted" } };
     if (signal.aborted) return cancelled;
     // Releasing an IM reply must not kill an app-server turn. The RPC keeps
     // its ownership and can still accept /stop until it actually finishes.
@@ -325,7 +325,7 @@ export class LocalChat {
             readFailures = 0;
             return result;
           }).catch(() => {
-            if (++readFailures >= 20) throw new Error("连续无法读取桌面队列，跟踪已中断。请核对原会话，避免重复发送。");
+            if (++readFailures >= 20) throw new Error("多次读取 Codex 队列失败，跟踪已中断。请核对原会话，避免重复发送。");
             return undefined;
           });
           if (!next) continue;

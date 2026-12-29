@@ -83,7 +83,43 @@ class MobileFlowTest {
             assertEquals("执行中", statusText(status))
             assertEquals("执行中", ActivityState(null, status).label)
         }
-        assertNotEquals("执行中", statusText("queued"))
+        assertEquals("排队中", statusText("queued"))
+    }
+
+    @Test fun activeTasksSyncWithoutOfferingToDetach() {
+        val task = Task("t", "codex:local", "s", "test", "prompt", "", "queued", 100)
+        for (target in listOf("codex:local", "cursor:uia-one", "cursor:cdp")) {
+            for (status in listOf("sending", "queued", "running", "tracking", "question", "done", "stopped"))
+                assertNull(task.copy(target = target, status = status).trackingOption())
+        }
+        val waiting = task.copy(target = "cursor:uia-one", desktopWait = true)
+        assertEquals(TrackingOption.CancelWait, waiting.trackingOption())
+        assertNull(waiting.copy(turnId = "accepted").trackingOption())
+        val lost = task.copy(status = "interrupted")
+        assertNull(lost.trackingOption())
+        assertEquals(TrackingOption.Resume, lost.copy(turnId = "turn").trackingOption())
+        assertEquals(TrackingOption.Resume, lost.copy(target = waiting.target, turnId = "turn").trackingOption())
+        assertNull(lost.copy(target = "cursor:cdp", turnId = "turn").trackingOption())
+    }
+
+    @Test fun chatTaskAndNotificationUseTheSameStatus() {
+        for ((status, expected) in mapOf("queued" to "排队中", "running" to "执行中",
+            "tracking" to "执行中", "question" to "待回答", "stopped" to "已停止", "interrupted" to "跟踪中断")) {
+            val task = Task("t", "codex:local", "s", "test", "prompt", "", status, 100)
+            assertEquals(expected, task.statusLabel)
+            assertEquals(expected, ActivityState(task, status).label)
+            assertEquals("test · $expected", AppSettings().alert("PC", "test", status)?.text)
+        }
+    }
+
+    @Test fun legacyQueueTextIsOnlyTranslatedOnReceipts() {
+        val old = "已加入桌面 Codex 队列，等待原会话接收。请勿重复发送。"
+        val task = Task("t", "codex:local", "s", "test", "prompt", old, "queued", 100)
+        assertEquals("任务已加入 Codex 队列，请勿重复发送。", task.recordText())
+        assertEquals(old, task.copy(status = "done").recordText())
+        assertEquals(old, task.copy(target = "cursor:uia-one").recordText())
+        assertEquals("答案已加入 Codex 队列。", serviceNotice("答案已加入桌面 Codex 队列。"))
+        assertEquals("请检查远程桌面。", serviceNotice("请检查远程桌面。"))
     }
 
     @Test fun distinguishDeliveryFromExecutionAndLegacyMessages() {
@@ -161,6 +197,17 @@ class MobileFlowTest {
         assertFalse(ComposerAction.Queue.enabled(draft,turn,full))
         assertFalse(ComposerAction.Steer.enabled(draft,turn.copy(revision = "changed"),null))
         assertEquals(ComposerAction.Queue,pc.composerAction(turn.copy(stop = false),false,null))
+        assertEquals(ComposerAction.Queue,pc.composerAction(turn.copy(canSteer = false),false,null))
+        val shared = Turn.read(obj("target" to turn.target, "title" to "Codex", "session" to "a", "turnId" to "one",
+            "revision" to "r", "prompt" to "", "text" to "", "busy" to true, "stop" to false,
+            "question" to "", "choices" to JSONArray(), "submit" to false, "canSteer" to true, "steers" to JSONArray().put(draft.text)))
+        assertEquals(listOf(draft.text), shared.steers)
+        assertFalse(shared.stop)
+        assertEquals(ComposerAction.Steer, pc.composerAction(shared,false,full))
+        assertEquals(ComposerAction.Answer, pc.composerAction(shared.copy(question = "继续？"),false,null))
+        assertNull(pc.composerAction(shared.copy(readOnly = true),false,null))
+        assertNull(pc.composerAction(shared.copy(questionHidden = true),false,null))
+        assertNull(pc.copy(online = false).composerAction(shared,false,null))
         assertEquals(ComposerAction.Queue,pc.composerAction(turn.copy(turnId = ""),false,null))
         assertEquals(ComposerAction.Queue,pc.copy(features=setOf("outbox")).composerAction(turn,false,null))
         assertEquals(ComposerAction.Answer,pc.composerAction(turn.copy(question = "继续？"),false,full))
@@ -173,11 +220,57 @@ class MobileFlowTest {
         assertEquals(listOf(draft.text),task.steers)
     }
 
+    @Test fun oneSendButtonOffersOnlyAvailableActions() {
+        val turn = Turn("codex:local","project","s","rev","task","",true,false,"",emptyList(),false,
+            turnId = "turn", canSteer = true)
+        val pc = Pc(Endpoint("localhost",8790,"a".repeat(64),"PC"), online = true,
+            windows = listOf(Window(turn.target,"codex","Codex")), synced = setOf(turn.target),
+            turns = mapOf(turn.target to turn), features = setOf("outbox","steer"))
+        val choice = pc.composerAction(turn,false,null)
+        assertEquals(ComposerAction.Choose, choice)
+        assertEquals("发送", choice?.label)
+        assertEquals("排队", pc.composerAction(turn.copy(canSteer = false),false,null)?.label)
+        assertEquals("立即追加", pc.copy(features = setOf("steer")).composerAction(turn,false,null)?.label)
+        val draft = Draft("测试","rev")
+        val request = SendChoice(draft,turn.turnId,null,offerSteer = true)
+        assertTrue(request.canSteer(turn,draft,choice))
+        assertTrue(request.matches(turn,null,draft))
+        assertFalse(request.canSteer(turn,draft,ComposerAction.Queue))
+        assertFalse(request.canSteer(turn,draft,ComposerAction.Answer))
+        assertFalse(request.canSteer(turn.copy(turnId = "other"),draft,choice))
+        assertFalse(request.canSteer(turn.copy(revision = "changed"),draft,choice))
+        assertFalse(request.canSteer(turn,draft.copy(text = "新消息"),choice))
+        assertFalse(request.canSteer(turn,draft.copy(ticket = "sent"),choice))
+        assertFalse(request.copy(offerSteer = false).canSteer(turn,draft,choice))
+    }
+
+    @Test fun queueDestructiveActionsStayBoundToTheSelectedJobAndVersion() {
+        val first = PendingJob("one", "first")
+        val second = PendingJob("two", "second")
+        val lane = JobLane("codex:local", "s", "v1", listOf(first, second))
+        val remove = QueueConfirmation(QueueAction.Remove, second, lane.version, "rev")
+        assertTrue(remove.matches(lane, "stream"))
+        assertEquals("cancel", remove.action.op)
+        assertEquals(second.id, remove.itemId)
+        assertFalse(remove.matches(null, "rev"))
+        assertFalse(remove.matches(lane.copy(version = "v2"), "rev"))
+        assertFalse(remove.matches(lane.copy(items = listOf(first)), "rev"))
+        val skip = remove.copy(action = QueueAction.Skip, job = first)
+        assertTrue(skip.matches(lane, "rev"))
+        assertFalse(skip.matches(lane.copy(items = lane.items.reversed()), "rev"))
+        assertEquals("skip", skip.action.op)
+        assertEquals(first.id, skip.itemId)
+        val resume = skip.copy(action = QueueAction.Resume)
+        assertNull(resume.itemId)
+        assertFalse(resume.matches(lane, "changed"))
+        assertNull(skip.copy(action = QueueAction.Clear).itemId)
+    }
+
     @Test fun queueConfirmationOnlyAcceptsTheOriginalDraftTurnAndQueue() {
         val turn = Turn("codex:local","t","a","r","","",true,false,"",emptyList(),false,turnId = "one")
         val lane = JobLane(turn.target,"a","v",listOf(PendingJob("id","one")))
         val draft = Draft("新任务","old")
-        val request = QueueRequest(draft,turn.turnId,lane.version)
+        val request = SendChoice(draft,turn.turnId,lane.version,offerSteer = false)
         assertTrue(request.matches(turn.copy(revision = "streaming"),lane,draft))
         assertFalse(request.matches(turn.copy(turnId = "two"),lane,draft))
         assertFalse(request.matches(turn,lane.copy(version = "next"),draft))

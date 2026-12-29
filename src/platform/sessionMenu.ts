@@ -61,7 +61,7 @@ export class SessionMenu {
     const local = this.local?.(channel);
     const source = local ?? this.bridge.desktopSessions(ide);
     if (!source) return notice(ide, config.bridgeBackendMode === "api"
-      ? "API 模式下无法查看桌面会话。" : "请先选择 Cursor 或 Codex 窗口。");
+      ? "API 模式下无法查看 IDE 会话。" : "请先选择 Cursor 或 Codex 窗口。");
     let list = this.current(channel, ide, args[2]);
     if (!args[1]) {
       this.clear(channel);

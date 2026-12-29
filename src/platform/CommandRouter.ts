@@ -167,7 +167,7 @@ export class CommandRouter {
       return chat.questionMenu().catch(() => menu(chat.label, "无法读取当前提问，请重新选择窗口。", ["切换已有窗口", "返回菜单"]));
     }
     if (chat && text.trim() === "更多操作") {
-      return menu(chat.label, "取消等待不会终止桌面任务。需要切换模型或发送附件时请先选择 CDP 窗口。",
+      return menu(chat.label, "取消等待不会停止任务。需要切换模型或发送附件时请先选择 CDP 窗口。",
         ["上条回复", "当前提问", chat.info.ide === "cursor" ? "还原窗口" : "当前窗口", "取消等待", "停止任务", "返回菜单"]);
     }
     const value = await prepareImInput(current, { routedTargets: () => this.targets(channelId) }, text);
@@ -642,7 +642,7 @@ export class CommandRouter {
       ...(local ? [
         "本机入口无需调试。用 /sessions 选择已有项目，/targets 可选择 CDP 调试窗口。",
         "/question  查看提问，/pick 1  选择，/answer 内容  自填，/submit  提交选择",
-        "/stop  停止可控任务，/restore  还原 Cursor 窗口",
+        "/stop  停止任务，/restore  还原 Cursor 窗口",
         "模式、模型、用量和附件需要 CDP 窗口。"
       ] : []),
       ...(/^(?:qq|wecom|wechat|feishu|discord)[:-]/.test(channelId) ? ["发送「菜单」打开快捷操作。「重开 Cursor」和「重开 Codex」可将普通窗口改为调试启动。"] : []),
