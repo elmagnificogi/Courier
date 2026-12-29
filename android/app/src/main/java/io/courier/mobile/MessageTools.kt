@@ -10,7 +10,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import org.json.JSONArray
 
-internal val LocalChatSize = compositionLocalOf { 16 }
 internal data class Shortcut(val name: String, val text: String)
 
 internal val standardCommands = listOf("提交代码", "提交并推送", "检查改动", "编译运行", "更新文档", "发布 Release")

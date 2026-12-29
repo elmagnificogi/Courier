@@ -14,17 +14,19 @@ import java.util.UUID
 
 internal class LinkLost : IllegalStateException("电脑已断开，请重新尝试。")
 
-internal class TransferProgress(val pin: String, val name: String, val job: Job) {
+internal class TransferProgress(val pin: String, val name: String, val job: Job, val fileKey: String? = null) {
     var status by mutableStateOf("正在连接…")
     var paused by mutableStateOf(false)
+    var fraction by mutableStateOf<Float?>(null)
 }
 
 internal fun MessageDigest.hexDigest() = digest().joinToString("") { "%02x".format(it) }
 
-internal suspend fun <T> CourierApp.transfer(pin: String, id: String, name: String, block: suspend () -> T): T {
-    val item = TransferProgress(pin, name, currentCoroutineContext().job)
+internal suspend fun <T> CourierApp.transfer(pin: String, id: String, name: String, fileKey: String? = null,
+    block: suspend (TransferProgress) -> T): T {
+    val item = TransferProgress(pin, name, currentCoroutineContext().job, fileKey)
     transfers[id] = item
-    try { return block() }
+    try { return block(item) }
     finally { transfers.remove(id) }
 }
 
@@ -71,6 +73,9 @@ internal fun Transfers(app: CourierApp, pin: String? = null) {
             Column(Modifier.weight(1f)) {
                 Text(item.name, maxLines = 1)
                 Label(if (item.paused) "已暂停，请在 4 分钟内继续" else item.status)
+                item.fraction?.let { fraction ->
+                    LinearProgressIndicator(progress = { fraction }, modifier = Modifier.fillMaxWidth())
+                }
             }
             if ("fileResume" in app.pcs[item.pin]?.features.orEmpty())
                 TextButton({ item.paused = !item.paused }) { Text(if (item.paused) "继续" else "暂停") }

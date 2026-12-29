@@ -20,12 +20,7 @@ internal class Reading(val scroll: ScrollState, app: CourierApp, key: String, re
     val points = mutableStateMapOf<String, Int>()
     var collapse by mutableStateOf(false)
     var earlier by mutableIntStateOf(0)
-    var font by mutableIntStateOf(prefs.getInt("font",16).coerceIn(12,24))
 
-    fun resize(delta: Int) {
-        font = (font + delta).coerceIn(12,24)
-        prefs.edit().putInt("font",font).apply()
-    }
     fun save() {
         if (restoreId != null || scroll.maxValue == Int.MAX_VALUE) return
         val at = scroll.value

@@ -12,7 +12,6 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -27,9 +26,8 @@ import kotlinx.coroutines.flow.first
 import java.util.UUID
 import java.security.MessageDigest
 
-private data class SharedFile(val key: String, val name: String, val size: Long, val at: Long)
-private fun fileMessage(op: String, id: String = UUID.randomUUID().toString()) = obj("type" to "file", "id" to id, "op" to op)
-private fun size(bytes: Long) = when {
+internal fun fileMessage(op: String, id: String = UUID.randomUUID().toString()) = obj("type" to "file", "id" to id, "op" to op)
+internal fun fileSizeLabel(bytes: Long) = when {
     bytes < 1024 -> "$bytes B"
     bytes < 1048576 -> (bytes / 1024).toString() + " KiB"
     else -> "%.1f MiB".format(bytes / 1048576.0)
@@ -57,7 +55,7 @@ internal suspend fun CourierApp.upload(pin: String, uri: Uri, id: String, progre
                 if (resume && n < 0) check(response.getString("checksum") == message.getString("checksum")) { "上传校验失败" }
                 offset += maxOf(n, 0)
                 check(response.getLong("offset") == offset) { "上传位置不一致，请重试。" }
-                withContext(Dispatchers.Main.immediate) { val label = "已上传 " + size(offset); transfers[id]?.status = label; progress(label) }
+                withContext(Dispatchers.Main.immediate) { val label = "已上传 " + fileSizeLabel(offset); transfers[id]?.status = label; progress(label) }
             } while (n >= 0)
             response.getString("path")
         }
@@ -68,60 +66,19 @@ internal suspend fun CourierApp.upload(pin: String, uri: Uri, id: String, progre
 internal fun ArtifactCards(app: CourierApp, pc: Pc, task: Task) {
     if (task.artifacts.isEmpty()) return
     val pin = pc.endpoint.pin
-    val scope = app.transferScope
-    var selected by rememberSaveable(task.id) { mutableStateOf("") }
-    var status by remember { mutableStateOf("") }
-    var busy by remember { mutableStateOf(false) }
-    val save = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
-        val file = task.artifacts.find { it.key == selected }
-        if (uri != null && file != null && !busy) {
-            busy = true
-            scope.launch {
-                val id = UUID.randomUUID().toString()
-                try {
-                    withTimeout(30000) { snapshotFlow { app.pcs[pin] }.first { it?.online == true } }
-                    app.download(pin, uri, file.key, file.size, id) { status = it }
-                    status = "已保存 " + file.name
-                } catch (e: Exception) {
-                    app.cancelFile(pin, id)
-                    currentCoroutineContext().ensureActive()
-                    status = "下载未完成，请检查连接或共享文件是否变化。"
-                } finally { busy = false }
-            }
-        }
-    }
+    var status by remember(pin, task.id) { mutableStateOf("") }
+    val download = rememberDownload(app, pin) { status = it }
     Column(Modifier.fillMaxWidth().background(mint, rounded).padding(14.dp)) {
         Label("任务产物", pine)
         for (file in task.artifacts) Row(verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
                 Text(file.name)
-                Label(size(file.size))
+                Label(fileSizeLabel(file.size))
             }
-            TextButton({ selected = file.key; save.launch(file.name) }, enabled = pc.online && !busy) { Text("下载") }
+            val active = app.downloading(pin, file.key)
+            TextButton({ download(file) }, enabled = pc.online && !active) { Text(if (active) "下载中" else "下载") }
         }
         if (status.isNotBlank()) Label(status)
-    }
-}
-
-private suspend fun CourierApp.download(pin: String, uri: Uri, key: String, length: Long, id: String, progress: (String) -> Unit) = transfer(pin, id, "下载文件") {
-    val resume = "fileResume" in pcs[pin]?.features.orEmpty()
-    val digest = MessageDigest.getInstance("SHA-256")
-    withContext(Dispatchers.IO) {
-        val out = contentResolver.openOutputStream(uri, "wt") ?: error("无法保存文件。")
-        out.use {
-            var offset = 0L
-            do {
-                val response = fileBlock(pin, id, fileMessage("download", id).put("key", key).put("offset", offset), resume)
-                val bytes = Base64.decode(response.getString("data"), Base64.NO_WRAP)
-                offset += bytes.size
-                check(response.getLong("offset") == offset && offset <= length) { "下载位置不一致，请重试。" }
-                digest.update(bytes)
-                if (resume && response.getBoolean("done")) check(digest.hexDigest() == response.getString("checksum")) { "下载校验失败" }
-                out.write(bytes)
-                withContext(Dispatchers.Main.immediate) { val label = "已下载 " + size(offset) + " / " + size(length); transfers[id]?.status = label; progress(label) }
-            } while (!response.getBoolean("done"))
-            check(offset == length) { "文件不完整，请重试。" }
-        }
     }
 }
 
@@ -129,14 +86,14 @@ private suspend fun CourierApp.download(pin: String, uri: Uri, key: String, leng
 fun FilePanel(app: CourierApp, pc: Pc, attach: Boolean, close: () -> Unit, insert: (String) -> Unit) {
     val pin = pc.endpoint.pin
     val scope = rememberCoroutineScope()
-    var files by remember { mutableStateOf(emptyList<SharedFile>()) }
+    var files by remember { mutableStateOf(emptyList<Artifact>()) }
     var folder by remember { mutableStateOf("") }
     var diffEnabled by remember { mutableStateOf(false) }
     var diff by remember { mutableStateOf<String?>(null) }
     var status by remember { mutableStateOf("") }
     var working by remember { mutableStateOf(false) }
-    var downloadKey by rememberSaveable { mutableStateOf("") }
-    var length by rememberSaveable { mutableLongStateOf(0L) }
+    val download = rememberDownload(app, pin)
+    val channelBusy = "fileResume" !in pc.features && app.transfers.values.any { it.pin == pin }
     val onInsert by rememberUpdatedState(insert)
     val canAttach by rememberUpdatedState(attach)
     fun run(transfer: Boolean = false, action: suspend (String) -> Unit) {
@@ -165,21 +122,15 @@ fun FilePanel(app: CourierApp, pc: Pc, attach: Boolean, close: () -> Unit, inser
         folder = result.optString("folder")
         diffEnabled = result.optBoolean("diffEnabled")
         files = result.getJSONArray("files").mapRows {
-            SharedFile(it.getString("key"), it.getString("name"), it.getLong("size"), it.getLong("at"))
+            Artifact(it.getString("key"), it.getString("name"), it.getLong("size"), it.getLong("at"))
         }
     }
     val pick = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) run(true) { id ->
-            val image = app.contentResolver.getType(uri)?.startsWith("image/") == true
+            val image = withContext(Dispatchers.IO) { app.contentResolver.getType(uri)?.startsWith("image/") == true }
             val path = app.upload(pin, uri, id) { status = it }
             if (canAttach) onInsert((if (image) "请分析图片" else "请查看文件") + "「" + path + "」")
             else app.note("已上传到电脑收件箱，请在原会话核对后引用。")
-        }
-    }
-    val save = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
-        if (uri != null && downloadKey.isNotBlank()) run(true) { id ->
-            app.download(pin, uri, downloadKey, length, id) { status = it }
-            app.note("已保存到所选位置。")
         }
     }
     LaunchedEffect(pin) { refresh() }
@@ -196,7 +147,7 @@ fun FilePanel(app: CourierApp, pc: Pc, attach: Boolean, close: () -> Unit, inser
             if (working) LinearProgressIndicator(Modifier.fillMaxWidth())
             if (status.isNotEmpty()) Label(status, if (working) pine else rust)
             if (diff == null) {
-                Button({ pick.launch(arrayOf("*/*")) }, Modifier.fillMaxWidth(), enabled = attach && !working && pc.online) {
+                Button({ pick.launch(arrayOf("*/*")) }, Modifier.fillMaxWidth(), enabled = attach && !working && pc.online && !channelBusy) {
                     Text("上传图片或文件到草稿")
                 }
                 Label("单个文件上限 128 MiB")
@@ -216,13 +167,12 @@ fun FilePanel(app: CourierApp, pc: Pc, attach: Boolean, close: () -> Unit, inser
                         Row(Modifier.fillMaxWidth().padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                             Column(Modifier.weight(1f)) {
                                 Text(file.name)
-                                Label(size(file.size) + " · " + messageTime(file.at))
+                                Label(fileSizeLabel(file.size) + " · " + messageTime(file.at))
                             }
-                            OutlinedButton({
-                                downloadKey = file.key
-                                length = file.size
-                                save.launch(file.name)
-                            }, enabled = !working && pc.online) { Text("下载") }
+                            val active = app.downloading(pin, file.key)
+                            OutlinedButton({ download(file) }, enabled = !working && pc.online && !channelBusy && !active) {
+                                Text(if (active) "下载中" else "下载")
+                            }
                         }
                     }
                 }

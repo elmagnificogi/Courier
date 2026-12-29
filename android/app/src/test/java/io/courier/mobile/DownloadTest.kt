@@ -1,0 +1,103 @@
+package io.courier.mobile
+
+import kotlinx.coroutines.*
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Request
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
+import java.io.File
+import java.io.IOException
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import org.junit.Assert.*
+import org.junit.Test
+import java.io.ByteArrayOutputStream
+import java.security.MessageDigest
+import java.util.Base64
+
+class DownloadTest {
+    private fun block(text: String, offset: Long, done: Boolean, full: String? = null) =
+        obj("data" to Base64.getEncoder().encodeToString(text.toByteArray()), "offset" to offset, "done" to done)
+            .apply { if (full != null) put("checksum", MessageDigest.getInstance("SHA-256").apply { update(full.toByteArray()) }.hexDigest()) }
+
+    @Test fun verifiedDownloadUsesByteOffsets() = runBlocking {
+        val result = ByteArrayOutputStream()
+        val progress = mutableListOf<Long>()
+        receiveDownload(result, 5, true, { offset ->
+            when (offset) {
+                0L -> block("测", 3, false)
+                3L -> block("ok", 5, true, "测ok")
+                else -> error("unexpected offset")
+            }
+        }) { progress.add(it) }
+        assertEquals("测ok", result.toString("UTF-8"))
+        assertEquals(listOf(3L, 5L), progress)
+    }
+
+    @Test fun emptyFileAndLegacyPc() = runBlocking {
+        val result = ByteArrayOutputStream()
+        receiveDownload(result, 0, true, { block("", 0, true, "") }) {}
+        receiveDownload(result, 3, false, { block("abc", 3, true) }) {}
+        assertEquals("abc", result.toString("UTF-8"))
+    }
+
+    @Test fun corruptOrStalledBlocksCannotFinish() = runBlocking {
+        for (bad in listOf(block("", 0, false), block("abc", 2, true), block("abc", 3, true, "xyz"),
+                block("a", 1, true, "a"), block("abcd", 4, true, "abcd"))) {
+            val result = ByteArrayOutputStream()
+            var requested = false
+            val error = runCatching {
+                receiveDownload(result, 3, true, {
+                    if (requested) fail("retried an invalid block")
+                    requested = true
+                    bad
+                }) { fail("reported success on invalid data") }
+            }.exceptionOrNull()
+            assertTrue(error is IllegalStateException)
+            assertEquals(0, result.size())
+        }
+    }
+
+    @Test fun appUpdateReportsProgressAndHashesTheFile() = runBlocking {
+        val bytes = ByteArray(150000) { it.toByte() }
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1).code(200).message("OK")
+                .body(bytes.toResponseBody()).build()
+        }.build()
+        val call = client.newCall(Request.Builder().url("https://localhost/update").build())
+        val temp = File.createTempFile("courier-test", ".apk")
+        try {
+            val updates = mutableListOf<String>()
+            val digest = MessageDigest.getInstance("SHA-256")
+            receiveUpdate(call, temp, digest) { updates.add(it) }
+            assertTrue(updates.first().startsWith("已下载 "))
+            assertArrayEquals(bytes, temp.readBytes())
+            assertArrayEquals(MessageDigest.getInstance("SHA-256").digest(bytes), digest.digest())
+        } finally { temp.delete() }
+    }
+
+    @Test fun cancellingUpdateInterruptsAStalledCall() = runBlocking {
+        val started = CompletableDeferred<Unit>()
+        val release = CountDownLatch(1)
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            started.complete(Unit)
+            while (!chain.call().isCanceled() && !release.await(10, TimeUnit.MILLISECONDS)) { /* delayed response */ }
+            throw IOException("cancelled")
+        }.build()
+        val call = client.newCall(Request.Builder().url("https://localhost/update").build())
+        val temp = File.createTempFile("courier-test", ".apk")
+        try {
+            val work = launch { receiveUpdate(call, temp, MessageDigest.getInstance("SHA-256")) {} }
+            withTimeout(3000) { started.await(); work.cancelAndJoin() }
+            assertTrue(call.isCanceled())
+        } finally {
+            release.countDown()
+            temp.delete()
+        }
+    }
+
+    @Test fun defaultUsesDownloadsFolderOnSupportedPhones() {
+        assertFalse(AppSettings().chooseDownloadLocation)
+    }
+}

@@ -13,6 +13,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
 import kotlinx.coroutines.*
+import okhttp3.Call
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
@@ -114,8 +115,49 @@ private suspend fun latest() = withContext(Dispatchers.IO) {
     }
 }
 
+internal suspend fun receiveUpdate(call: Call, partial: File, digest: MessageDigest, progress: suspend (String) -> Unit) =
+    withContext(Dispatchers.IO) {
+        // A blocked OkHttp read does not see coroutine cancellation until the socket closes.
+        val abort = launch(start = CoroutineStart.UNDISPATCHED) {
+            try { awaitCancellation() }
+            finally { if (!this@withContext.isActive) call.cancel() }
+        }
+        try {
+            call.execute().use { response ->
+                check(response.isSuccessful) { "下载失败，请稍后重试。" }
+                val body = checkNotNull(response.body)
+                val total = body.contentLength().takeIf { it > 0 }?.let { " / " + fileSizeLabel(it) }.orEmpty()
+                val buffer = ByteArray(65536)
+                val input = body.byteStream()
+                var size = 0L
+                var last = 0L
+                partial.outputStream().use { out ->
+                    while (true) {
+                        ensureActive()
+                        val n = input.read(buffer)
+                        if (n < 0) break
+                        size += n
+                        check(size <= 150 * 1024 * 1024) { "安装包过大。" }
+                        digest.update(buffer, 0, n)
+                        out.write(buffer, 0, n)
+                        val now = System.nanoTime() / 1_000_000
+                        if (last == 0L || now - last >= 200) {
+                            last = now
+                            val label = "已下载 " + fileSizeLabel(size) + total
+                            progress(label)
+                        }
+                    }
+                }
+            }
+        } catch (e: java.io.IOException) {
+            // Closing a blocked call throws IOException. Preserve a user cancellation.
+            ensureActive()
+            throw e
+        } finally { abort.cancel() }
+    }
+
 @Suppress("DEPRECATION")
-private suspend fun download(app: CourierApp, release: Release) = withContext(Dispatchers.IO) {
+private suspend fun download(app: CourierApp, release: Release, progress: (String) -> Unit) = withContext(Dispatchers.IO) {
     val version = release.version
     val url = "https://github.com/$repo/releases/download/v$version/Courier-Android-v$version.apk"
     val dir = File(app.cacheDir, "releases").apply { mkdirs() }
@@ -123,24 +165,12 @@ private suspend fun download(app: CourierApp, release: Release) = withContext(Di
     val partial = File.createTempFile("incoming", ".apk", dir)
     try {
         val digest = MessageDigest.getInstance("SHA-256")
-        http.newCall(Request.Builder().url(url).build()).execute().use { response ->
-            check(response.isSuccessful) { "下载失败，请稍后重试。" }
-            val buffer = ByteArray(65536)
-            val input = response.body!!.byteStream()
-            var size = 0
-            partial.outputStream().use { out ->
-                while (true) {
-                    ensureActive()
-                    val n = input.read(buffer)
-                    if (n < 0) break
-                    size += n
-                    check(size <= 150 * 1024 * 1024)
-                    digest.update(buffer, 0, n)
-                    out.write(buffer, 0, n)
-                }
-            }
+        val call = http.newCall(Request.Builder().url(url).build())
+        receiveUpdate(call, partial, digest) { label ->
+            withContext(Dispatchers.Main.immediate) { progress(label) }
         }
-        check(digest.digest().joinToString("") { "%02x".format(it) } == release.apkHash) { "安装包校验失败。" }
+        withContext(Dispatchers.Main.immediate) { progress("正在校验安装包…") }
+        check(digest.hexDigest() == release.apkHash) { "安装包校验失败。" }
         val pm = app.packageManager
         val info = pm.getPackageArchiveInfo(partial.path, PackageManager.GET_SIGNATURES)
         check(info != null && info.packageName == app.packageName && info.versionName == version &&
@@ -149,6 +179,7 @@ private suspend fun download(app: CourierApp, release: Release) = withContext(Di
         check(!current.isNullOrEmpty() && current.contentEquals(info.signatures)) {
             "正式版与本机安装签名不同，已保留当前应用和配对。"
         }
+        ensureActive()
         check(partial.renameTo(file))
         file
     } finally { partial.delete() }
@@ -159,6 +190,7 @@ internal fun UpdateSettings(app: CourierApp) {
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
     var busy by remember { mutableStateOf("") }
+    var job by remember { mutableStateOf<Job?>(null) }
     var problem by remember { mutableStateOf("") }
     val checks = app.updates
     val release = checks.release
@@ -167,12 +199,12 @@ internal fun UpdateSettings(app: CourierApp) {
         if (busy.isNotEmpty()) return
         busy = label
         problem = ""
-        scope.launch {
+        job = scope.launch {
             try { block() }
             catch (e: Exception) {
                 coroutineContext.ensureActive()
                 problem = if (e is IllegalStateException) e.message.orEmpty() else "无法连接 GitHub 或读取安装包，请稍后再试。"
-            } finally { busy = "" }
+            } finally { busy = ""; job = null }
         }
     }
     Column(Modifier.padding(horizontal = 18.dp, vertical = 10.dp)) {
@@ -186,15 +218,20 @@ internal fun UpdateSettings(app: CourierApp) {
                 UpdateDot()
                 Spacer(Modifier.width(8.dp))
             }
-            Text(if (checks.checking) "检查中…" else busy.ifEmpty { "检查手机和电脑更新" })
+            Text(if (checks.checking) "检查中…" else "检查手机和电脑更新")
         }
         if (checks.problem.isNotBlank()) Label(checks.problem, rust)
         if (release != null) {
             if (newer(release.version, BuildConfig.VERSION_NAME)) {
                 if (release.apkHash == null) Label("此版本没有可校验的 APK。")
-                else TextButton({
-                    action("正在校验安装包…") {
-                        val file = ready?.takeIf { it.exists() } ?: download(app, release).also { ready = it }
+                else if (busy.isNotEmpty()) Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                    Label(busy, modifier = Modifier.weight(1f))
+                    TextButton({ job?.cancel() }) { Text("取消") }
+                } else TextButton({
+                    action(if (ready == null) "正在连接 GitHub…" else "准备安装…") {
+                        val cached = ready
+                        val file = if (cached != null && withContext(Dispatchers.IO) { cached.exists() }) cached
+                            else download(app, release) { busy = it }.also { ready = it }
                         if (!context.packageManager.canRequestPackageInstalls()) {
                             context.startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
                                 Uri.parse("package:" + context.packageName)))

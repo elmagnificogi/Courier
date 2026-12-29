@@ -110,13 +110,14 @@ private class CopyActions(private val selecting: (Boolean) -> Unit) : ActionMode
     override fun onDestroyActionMode(mode: ActionMode) = selecting(false)
 }
 
+private const val CHAT_TEXT_SIZE_SP = 16
+
 @Composable
 internal fun Body(text: String) {
     // Replacing a TextView's spans clears its selection. Hold the displayed
     // Markdown until the user finishes selecting, then render the latest text.
     var selectedBody by remember { mutableStateOf<String?>(null) }
     val shown = selectedBody ?: text
-    val size = LocalChatSize.current
     val context = LocalContext.current
     val markdown = remember(context) { Markwon.builder(context).usePlugin(TablePlugin.create(context)).build() }
     AndroidView(factory = { ctx -> object : TextView(ctx) {
@@ -150,11 +151,11 @@ internal fun Body(text: String) {
         }
     }.apply {
         setTextColor(ink.toArgb())
+        textSize = CHAT_TEXT_SIZE_SP.toFloat()
         setLineSpacing(4f, 1.1f)
         setTextIsSelectable(true)
         setTextClassifier(TextClassifier.NO_OP)
     } }, modifier = Modifier.fillMaxWidth(), update = { view ->
-        view.textSize = size.toFloat()
         if (view.tag != shown) {
             view.tag = shown
             runCatching { markdown.setMarkdown(view, shown) }.onFailure { view.text = shown }
@@ -179,7 +180,7 @@ internal fun OutgoingMessage(prompt: String, at: Long) {
         verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Label(if (at > 0) "我  " + messageTime(at) else "我")
         SelectionContainer {
-            Text(prompt, Modifier.background(mint, rounded).padding(15.dp), color = ink, fontSize = LocalChatSize.current.sp)
+            Text(prompt, Modifier.background(mint, rounded).padding(15.dp), color = ink, fontSize = CHAT_TEXT_SIZE_SP.sp)
         }
     }
 }
@@ -412,8 +413,7 @@ fun Conversation(app: CourierApp, pc: Pc, target: String, back: () -> Unit, tick
             }
         }
         DisposableEffect(reading) { onDispose { reading.save() } }
-        CompositionLocalProvider(LocalReading provides reading,
-            LocalChatSize provides reading.font) {
+        CompositionLocalProvider(LocalReading provides reading) {
         Box(Modifier.weight(1f).onGloballyPositioned { reading.viewport = it.positionInRoot().y.toInt() }) {
             Column(Modifier.fillMaxSize().conversationScroll(scroll, anchor, follow).padding(16.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp, Alignment.Bottom)) {
@@ -570,14 +570,10 @@ fun Conversation(app: CourierApp, pc: Pc, target: String, back: () -> Unit, tick
                     if (canEdit) DropdownMenuItem({ Text(if (commands) "隐藏快捷指令" else "快捷指令") }, {
                         commands = !commands; options = false
                     })
-                    if (app.drafts.favorites(id).isNotEmpty())
+                    val hasFavorites = app.drafts.favorites(id).isNotEmpty()
+                    if (hasFavorites)
                         DropdownMenuItem({ Text("消息收藏") }, { favorites = true; options = false })
-                    HorizontalDivider()
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        TextButton({ reading.resize(-1) }) { Text("A−") }
-                        Text("字号 " + reading.font)
-                        TextButton({ reading.resize(1) }) { Text("A＋") }
-                    }
+                    if (canEdit || hasFavorites) HorizontalDivider()
                     DropdownMenuItem({ Text(if (reading.collapse) "展开历史回答" else "折叠历史回答") }, {
                         reading.collapse = !reading.collapse; options = false
                     })

@@ -42,7 +42,8 @@ data class AppSettings(
     val hideDetails: Boolean = false,
     val hiddenTabs: Set<HomeTab> = emptySet(),
     val cacheEnabled: Boolean = false, val cacheDays: Int = 7, val cacheMb: Int = 16,
-    val defaultPc: String = "", val pcOrder: List<String> = emptyList()
+    val defaultPc: String = "", val pcOrder: List<String> = emptyList(),
+    val chooseDownloadLocation: Boolean = false
 ) {
     val visibleTabs get() = HomeTab.entries.filterNot { it in hiddenTabs }
 
@@ -58,6 +59,7 @@ data class AppSettings(
 
     fun save(prefs: SharedPreferences) {
         prefs.edit().putBoolean("hideIp", hideIp).putBoolean("followReplies", followReplies)
+            .putBoolean("chooseDownloadLocation", chooseDownloadLocation)
             .putBoolean("background", background).putBoolean("questionAlerts", questionAlerts)
             .putBoolean("resultAlerts", resultAlerts).putBoolean("hideDetails", hideDetails)
             .putBoolean("cacheEnabled", cacheEnabled).putInt("cacheDays", cacheDays).putInt("cacheMb", cacheMb)
@@ -70,6 +72,7 @@ data class AppSettings(
             hideIp = prefs.getBoolean("hideIp", false),
             followReplies = prefs.getBoolean("followReplies", true),
             background = prefs.getBoolean("background", false),
+            chooseDownloadLocation = prefs.getBoolean("chooseDownloadLocation", false),
             questionAlerts = prefs.getBoolean("questionAlerts", true),
             resultAlerts = prefs.getBoolean("resultAlerts", true),
             hideDetails = prefs.getBoolean("hideDetails", false),
@@ -190,6 +193,11 @@ fun SettingsScreen(app: CourierApp, back: () -> Unit) {
                                 .onFailure { app.note("请在系统设置中打开 Courier 的应用详情。") }
                         }) { Text("应用详情") }
                     }
+                }
+            }
+            if (Build.VERSION.SDK_INT >= 29) SettingsGroup("文件下载") {
+                Option("每次选择保存位置", "关闭时直接保存到「下载/Courier」", settings.chooseDownloadLocation) {
+                    app.updateSettings(settings.copy(chooseDownloadLocation = it))
                 }
             }
             SettingsGroup("离线阅读") {
