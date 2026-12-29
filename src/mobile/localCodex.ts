@@ -38,7 +38,7 @@ function projectsOf(threads: Thread[]) {
   }
   return projects;
 }
-type Item = QuestionItem & StepDetails & { phase?: string; text?: string; completedAtMs?: number | null };
+type Item = QuestionItem & StepDetails & { result?: unknown; status?: string; phase?: string; text?: string; completedAtMs?: number | null };
 type Turn = { id: string; status: string; items: Item[]; startedAt?: number | null; completedAt?: number | null };
 type Question = { id: string; question: string; isSecret?: boolean; options?: Array<{ label: string }> };
 type RequestId = number | string;
@@ -222,7 +222,11 @@ export class LocalCodex {
     const run = new LocalCodex(this.rpc, this.store, this.delivery);
     run.selected = session ? this.threads.get(session) ?? (this.selected?.id === session ? this.selected : undefined) : this.selected;
     if (session && !run.selected) throw new Error("请先刷新会话列表。");
-    if (!session) run.newProject = this.newProject;
+    if (!session) {
+      run.newProject = this.newProject;
+      run.threads = new Map(this.threads);
+      run.projects = this.projects;
+    }
     return run;
   }
 
@@ -247,10 +251,20 @@ export class LocalCodex {
   }
 
   async sessions(): Promise<Session[]> {
-    const { data } = await this.rpc.call<{data: Thread[]}>("thread/list", {
-      currentAccountOnly: true, limit: 100, sortKey: "updated_at", archived: false
-    });
-    this.threads = new Map(data.map(t => [t.id, t]));
+    const found = new Map<string, Thread>();
+    const seen = new Set<string>();
+    let cursor: string | undefined;
+    do {
+      const page: {data: Thread[]; nextCursor?: string | null} = await this.rpc.call("thread/list", {
+        currentAccountOnly: true, limit: 100, sortKey: "updated_at", archived: false, ...(cursor ? {cursor} : {})
+      });
+      for (const thread of page.data) if (!found.has(thread.id)) found.set(thread.id, thread);
+      cursor = page.nextCursor || undefined;
+      if (cursor && seen.has(cursor)) throw new Error("Codex 会话分页游标重复，请刷新。");
+      if (cursor) seen.add(cursor);
+    } while (cursor);
+    const data = [...found.values()];
+    this.threads = found;
     this.projects = projectsOf(data);
     return data.map(t => {
       const project = this.projects.get(t.cwd);
@@ -293,8 +307,9 @@ export class LocalCodex {
       const visible = turn.items.filter(i => !i.questions?.some(q => q.isSecret) && itemText(i));
       const last = visible.at(-1);
       const final = last?.type === "agentMessage" && last.phase !== "commentary" ? visible.pop() : undefined;
-      return historyRow(turn.id, timestamp(turn.startedAt ?? turn.completedAt), displayPrompt(turnPrompt(turn)),
-        final ? itemText(final) : "", visible.map(itemText).join("\n\n"), timestamp(turn.completedAt));
+      return { ...historyRow(turn.id, timestamp(turn.startedAt ?? turn.completedAt), displayPrompt(turnPrompt(turn)),
+        final ? itemText(final) : "", visible.map(itemText).join("\n\n"), timestamp(turn.completedAt)),
+        ...this.store?.images.collect(session, turn.items) };
     });
     return { source: "codex", rows, next: page.nextCursor ?? "" };
   }
@@ -326,8 +341,10 @@ export class LocalCodex {
       .map(itemText).filter(Boolean).join("\n\n") ?? "";
     const session = thread?.id ?? "";
     const project = !thread ? this.newProject : undefined;
-    const view = { target, turnId: turn?.id ?? "", startedAt: timestamp(turn?.startedAt), finishedAt: timestamp(turn?.completedAt),
-      ...(project ? { projectKey: project.key } : {}),
+    const workspace = project?.key ?? (!thread ? "project:" + sha(process.cwd()) :
+      thread.cwd && isAbsolute(thread.cwd) ? "project:" + sha(thread.cwd) : "");
+    const view = { target, ...this.store?.images.collect(session, turn?.items ?? []), turnId: turn?.id ?? "", startedAt: timestamp(turn?.startedAt), finishedAt: timestamp(turn?.completedAt),
+      ...(project ? { projectKey: project.key } : {}), ...(workspace ? { workspace } : {}),
       title: thread ? sanitize((thread.name || thread.preview || "本机会话").slice(0, 160)) :
       "新任务 · " + (project?.label ?? basename(process.cwd())), session, prompt: sanitize(displayPrompt(prompt)).slice(0, 16000), text: sanitize(text).slice(-120000),
       busy: pending, stop: false, stopped: !pending && turn?.status === "interrupted",
@@ -389,15 +406,17 @@ export class LocalCodex {
     delete recovered.missingSince;
     if (!turn) return queue.missingSince ? { ...task, queue: recovered } : undefined;
     const text = sanitize(turn.items.map(itemText).filter(Boolean).join("\n\n")).slice(-160000);
+    const pictures = this.store?.images.collect(task.session, turn.items, task.images);
     const waiting = this.forms.pending(task.session, turn.id, openQuestions(turn.items));
     if (unfinished(turn)) {
       const status = waiting ? "question" : "tracking";
       const display = text || "桌面 Codex 正在执行，等待回复…";
-      if (!queue.missingSince && task.status === status && task.text === display && queue.turn === turn.id) return;
-      return { ...task, turnId: turn.id, status, text: display, queue: { ...recovered, turn: turn.id } };
+      if (!queue.missingSince && task.status === status && task.text === display && queue.turn === turn.id &&
+          pictures?.images?.length === task.images?.length) return;
+      return { ...task, ...pictures, turnId: turn.id, status, text: display, queue: { ...recovered, turn: turn.id } };
     }
-    const done: Task = { ...task, turnId: turn.id, status: turn.status === "failed" ? "failed" : turn.status === "interrupted" ? "stopped" :
-      resultStatus(text, { status: waiting ? "question" : "done" }), text: text || "本轮没有返回正文，请查看桌面 Codex。" };
+    const done: Task = { ...task, ...pictures, turnId: turn.id, status: turn.status === "failed" ? "failed" : turn.status === "interrupted" ? "stopped" :
+      resultStatus(text, { status: waiting ? "question" : "done" }), text: text || (pictures?.images ? "图片已生成" : "本轮没有返回正文，请查看桌面 Codex。") };
     delete done.queue;
     return done;
   }
@@ -503,6 +522,8 @@ export class LocalCodex {
       this.active = { ...before, session: thread.id, title: before.session ? before.title : sanitize(prompt.slice(0, 64)),
         revision: sha(JSON.stringify([thread.id, before.revision, prompt, Date.now()])),
         prompt: sanitize(prompt), turnId: "", stopped: false, failed: false, startedAt: Date.now(), finishedAt: 0, text: "", busy: true, stop: false };
+      if (thread.cwd && isAbsolute(thread.cwd)) this.active.workspace = "project:" + sha(thread.cwd);
+      delete this.active.images;
       delete this.active.projectKey;
       onSelected?.(thread.id, this.active.title);
       this.turnId = "";
@@ -548,6 +569,14 @@ export class LocalCodex {
             lastUpdate = 0;
             return;
           }
+          if (method === "item/completed" && p.item?.type === "imageGeneration" || method === "turn/completed") {
+            const items = method === "turn/completed" ? p.turn?.items ?? [] : [p.item!];
+            const images = this.store?.images.collect(thread.id, items, this.active.images).images;
+            if (images && images.length !== this.active.images?.length) {
+              this.active = { ...this.active, images };
+              this.onView?.(this.activeView());
+            }
+          }
           const asyncItem = p.item?.delivery === "async" && (method === "item/started" || method === "item/completed");
           if ((method === "item/started" || method === "item/completed") && p.item &&
               (p.item.delivery === "async" || p.item.type === "userMessage")) {
@@ -569,7 +598,7 @@ export class LocalCodex {
             const result = sanitize([...entries.values()].join("\n\n"));
             const stopped = p.turn.status === "interrupted";
             const waiting = this.forms.pending(thread.id, p.turn.id, openQuestions(p.turn.items ?? this.liveItems));
-            finish({ text: stopped ? result + "\n任务已停止。" : result || "本轮没有返回正文，请查看 Codex。",
+            finish({ text: stopped ? result + "\n任务已停止。" : result || (this.active.images ? "图片已生成" : "本轮没有返回正文，请查看 Codex。"),
               metadata: { turnId: p.turn.id, stopped, status: p.turn.status === "failed" ? "failed" : waiting ? "question" : "delivered" } });
             return;
           } else return;

@@ -35,7 +35,8 @@ internal fun storageKey(alias: String): SecretKey {
     }
 }
 
-// Only user drafts and outstanding request IDs are stored, never received conversation bodies.
+// This encrypted store also holds explicitly starred messages and command templates.
+// Only records with a ticket participate in receipt replay.
 class DraftBook(private val app: CourierApp) {
     private val prefs = app.getSharedPreferences("drafts", Context.MODE_PRIVATE)
     private val handler = Handler(Looper.getMainLooper())
@@ -89,6 +90,8 @@ class DraftBook(private val app: CourierApp) {
         (prefs.all.keys + values.keys).filter { it.startsWith(pin + ".") }.forEach { put(it, Draft()) }
         save()
     }
+
+    fun favorites(pin: String) = values.filterKeys { it.startsWith(pin + ".star.") }.values.map { it.text }
 
     fun outstanding(pin: String) = values.filterKeys { it.startsWith(pin + ".") }.values
         .map { it.ticket }.filter(String::isNotEmpty)

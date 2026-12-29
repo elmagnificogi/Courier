@@ -9,7 +9,7 @@ export interface Lane {
   after: string; turn: string; revision: string; items: Pending[];
 }
 export interface Edit {
-  op: "add" | "edit" | "up" | "down" | "cancel" | "resume";
+  op: "add" | "edit" | "up" | "down" | "cancel" | "resume" | "clear" | "skip";
   version: string; item?: string | undefined; text?: string | undefined;
 }
 
@@ -65,6 +65,11 @@ export class Outbox {
         items.push({ id: randomUUID(), text });
       } else if (index >= 0) items[index] = { id: items[index]!.id, text };
       else throw new Error("任务已开始或已移除。");
+    } else if (edit.op === "clear") {
+      items.length = 0;
+    } else if (edit.op === "skip") {
+      if (!previous || index !== 0) throw new Error("队首已变化，请重新核对。");
+      items.shift();
     } else if (edit.op === "resume") {
       if (!previous || active || view.busy || view.question) throw new Error("请等待当前任务结束。");
     } else {
@@ -90,4 +95,24 @@ export function readyForNext(lane: Lane, view: View, previous?: Task) {
       previous.target !== lane.target || previous.at < (view.startedAt ?? 0)) return false;
   if (previous.turnId || view.turnId) return !!previous.turnId && previous.turnId === view.turnId;
   return previous.prompt === view.prompt && !!view.text && previous.text.endsWith(view.text);
+}
+
+export function queueReason(lane: Lane, previous?: Task, view?: View): string {
+  if (lane.after) {
+    if (!previous) return "上一项记录已过期";
+    switch (previous.status) {
+      case "stopped": return "上一项已停止";
+      case "failed": return previous.failure === "unconfirmed" ? "上一项接收情况未确认" : "上一项失败";
+      case "question": return "等待回答上一项提问";
+      case "interrupted": return "上一项跟踪中断";
+      case "done": break;
+      default: return "等待上一项完成";
+    }
+  }
+  if (!view) return "等待原窗口上线";
+  if (view.session !== lane.session) return "当前窗口已切换会话";
+  if (view.readOnly) return "原会话当前只读";
+  if (view.question || view.questionHidden) return "等待回答提问";
+  if (view.busy) return "等待当前任务完成";
+  return readyForNext(lane,view,previous) ? "" : "会话已变化，请核对后继续";
 }

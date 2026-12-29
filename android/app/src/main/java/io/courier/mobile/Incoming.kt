@@ -63,8 +63,7 @@ internal fun ShareTarget(app: CourierApp, share: Incoming) {
 
 @Composable
 internal fun ImportShare(app: CourierApp, pc: Pc, turn: Turn, share: Incoming, draftId: String, enabled: Boolean) {
-    val scope = rememberCoroutineScope()
-    var uploading by remember { mutableStateOf(false) }
+    val uploading = share.id in app.importing
     var progress by remember { mutableStateOf("") }
     val pin = pc.endpoint.pin
     val available = enabled && (share.files.isEmpty() || "files" in pc.features)
@@ -73,8 +72,9 @@ internal fun ImportShare(app: CourierApp, pc: Pc, turn: Turn, share: Incoming, d
         if (share.text.isNotEmpty()) Text(share.text.take(100), maxLines = 2)
         Row(Modifier.horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) {
             TextButton({
-                uploading = true
-                scope.launch {
+                if (share.id in app.importing) return@TextButton
+                app.importing[share.id] = true
+                app.transferScope.launch {
                     try {
                         val pieces = mutableListOf(share.text)
                         for (uri in share.files) {
@@ -84,19 +84,22 @@ internal fun ImportShare(app: CourierApp, pc: Pc, turn: Turn, share: Incoming, d
                                 val image = app.contentResolver.getType(uri)?.startsWith("image/") == true
                                 pieces.add((if (image) "请分析图片" else "请查看文件") + "「" + path + "」")
                             } catch (e: Exception) {
-                                if (app.pcs[pin]?.online == true) app.send(pin, obj("type" to "file", "op" to "cancel", "id" to id))
+                                app.cancelFile(pin, id)
                                 throw e
                             }
                         }
+                        if (pin !in app.pcs) return@launch
                         val prior = app.drafts[draftId]
                         val result = (listOf(prior.text) + pieces).filter { it.isNotBlank() }.joinToString("\n")
                         check(prior.ticket.isEmpty() && result.length <= 16000)
                         check(app.drafts.put(draftId, Draft(result, if (prior.text.isBlank()) turn.revision else prior.revision), true))
                         if (app.incoming == share) app.incoming = null
+                        if (share.files.isNotEmpty()) app.note("附件已加入原会话草稿。")
                     } catch (e: Exception) {
                         currentCoroutineContext().ensureActive()
                         progress = "导入未完成，请检查文件权限、连接或草稿长度。"
-                    } finally { uploading = false }
+                        app.note(progress)
+                    } finally { app.importing.remove(share.id) }
                 }
             }, enabled = available && !uploading) { Text(if (share.files.isEmpty()) "加入草稿" else "上传并加入草稿") }
             TextButton({ app.incoming = share.copy(choose = true) }, enabled = !uploading) { Text("换电脑") }

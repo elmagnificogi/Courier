@@ -24,6 +24,26 @@ class MobileFlowTest {
         assertFalse(earlier.isCurrent("", "其他任务", "完成"))
     }
 
+    @Test fun pictureOnlyRepliesKeepSafeReferencesAcrossScreens() {
+        val id = "a".repeat(64)
+        val payload = obj("id" to "t", "target" to "codex:local", "session" to "s", "title" to "test",
+            "revision" to "rev", "prompt" to "", "text" to "", "status" to "done", "at" to 1L,
+            "busy" to false, "stop" to false, "question" to "", "choices" to JSONArray(), "submit" to false,
+            "images" to JSONArray(listOf(id, id, "https://example.com/pic", "../file", "")))
+        val turn = Turn.read(payload)
+        val task = Task.read(payload)
+        assertEquals(listOf(id), turn.images)
+        assertEquals(turn.images, task.images)
+        val history = PastTurn("t", 1L, "", "", "", 0L, payload.imageKeys())
+        assertTrue(history.hasContent())
+        assertTrue(history.isCurrent("t", "", "", turn.images))
+        assertFalse(history.isCurrent("t", "", ""))
+        assertEquals(listOf(id), task.copy(artifacts = listOf(Artifact(id,"result.PNG",512L,1L),
+            Artifact("b","other.svg",100L,1L), Artifact("c","big.png",17L*1024*1024,1L))).imageArtifacts())
+        payload.remove("images")
+        assertTrue(Turn.read(payload).images.isEmpty())
+    }
+
     @Test fun interleavedStreamsAndReset() {
         val stream = StreamFrames()
         val long = "快🌙".repeat(100)
@@ -35,6 +55,14 @@ class MobileFlowTest {
         assertThrows(IllegalArgumentException::class.java) { StreamFrames().decode(frame(6, "b", "lost", 4)) }
     }
 
+    @Test fun activeTasksShareOneLabelButQueuedTasksStayDistinct() {
+        for (status in listOf("running", "tracking")) {
+            assertEquals("执行中", statusText(status))
+            assertEquals("执行中", ActivityState(null, status).label)
+        }
+        assertNotEquals("执行中", statusText("queued"))
+    }
+
     @Test fun distinguishDeliveryFromExecutionAndLegacyMessages() {
         val o = obj("status" to "failed")
         assertEquals("failed", taskStatus(o))
@@ -44,11 +72,77 @@ class MobileFlowTest {
         assertNotEquals(statusText("failed"),statusText("executionFailed"))
     }
 
+    @Test fun readingStopsAtAdjacentQuestionsAndSkipsCurrentLine() {
+        val marks = listOf(600,30,800,240)
+        assertEquals(240, readingTarget(marks,598,false))
+        assertEquals(800, readingTarget(marks,602,true))
+        assertNull(readingTarget(marks,30,false))
+        assertNull(readingTarget(marks,800,true))
+    }
+
+    @Test fun projectShortcutsAndQuotedMessages() {
+        val turn = Turn("codex:local","t","a","r","","",false,false,"",emptyList(),false,workspace="project:x")
+        assertEquals(commandKey("pc",turn),commandKey("pc",turn.copy(session="b")))
+        assertEquals(commandKey("pc",turn),commandKey("pc",turn.copy(session="",workspace="",projectKey="project:x")))
+        assertNotEquals(commandKey("pc",turn),commandKey("pc",turn.copy(workspace="project:y")))
+        assertNotEquals(commandKey("pc",turn),commandKey("other",turn))
+        assertEquals(standardCommands,readCommands("invalid"))
+        assertEquals(emptyList<Shortcut>(),readCommands("[]"))
+        assertEquals(listOf(Shortcut("测试","执行单测")), readCommands("""[{"name":"测试","text":"执行单测"}]"""))
+        assertEquals("> 一\n> 二\n\n",quoteMessage("一\n二"))
+    }
+
+    @Test fun chunkDigestIsLowercaseAndZeroPadded() {
+        val hash = java.security.MessageDigest.getInstance("SHA-256")
+        hash.update("ab".toByteArray())
+        hash.update("c".toByteArray())
+        assertEquals("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",hash.hexDigest())
+    }
+
+    @Test fun oneComposerFollowsTheCurrentSessionAndPrioritizesAnswers() {
+        val turn = Turn("codex:local","t","a","r","","",false,false,"",emptyList(),false)
+        val pc = Pc(Endpoint("10.1.2.3",8790,"a".repeat(64),"PC"), online = true,
+            windows = listOf(Window(turn.target,"codex","Codex")), synced = setOf(turn.target),
+            turns = mapOf(turn.target to turn), features = setOf("outbox"))
+        val lane = JobLane(turn.target,"a","v",listOf(PendingJob("id","one")))
+        assertEquals(ComposerAction.Send,pc.composerAction(turn,true,null))
+        assertEquals(ComposerAction.Queue,pc.composerAction(turn.copy(busy = true),false,null))
+        assertEquals(ComposerAction.Queue,pc.composerAction(turn,false,null))
+        assertEquals(ComposerAction.Queue,pc.composerAction(turn,true,lane))
+        assertEquals(ComposerAction.Answer,pc.composerAction(turn.copy(question = "继续？"),false,lane))
+        assertNull(pc.composerAction(turn.copy(readOnly = true),false,lane))
+        assertNull(pc.composerAction(turn.copy(questionHidden = true),false,lane))
+        assertNull(pc.composerAction(turn.copy(session = ""),false,null))
+        assertNull(pc.copy(online = false).composerAction(turn,true,null))
+        assertNull(pc.copy(features = emptySet()).composerAction(turn,false,null))
+    }
+
+    @Test fun queueConfirmationOnlyAcceptsTheOriginalDraftTurnAndQueue() {
+        val turn = Turn("codex:local","t","a","r","","",true,false,"",emptyList(),false,turnId = "one")
+        val lane = JobLane(turn.target,"a","v",listOf(PendingJob("id","one")))
+        val draft = Draft("新任务","old")
+        val request = QueueRequest(draft,turn.turnId,lane.version)
+        assertTrue(request.matches(turn.copy(revision = "streaming"),lane,draft))
+        assertFalse(request.matches(turn.copy(turnId = "two"),lane,draft))
+        assertFalse(request.matches(turn,lane.copy(version = "next"),draft))
+        assertFalse(request.matches(turn,null,draft))
+        assertFalse(request.matches(turn,lane,draft.copy(text = "其他内容")))
+        assertFalse(request.matches(turn,lane.copy(items = List(20) { lane.items.single() }),draft))
+        for (mode in ComposerAction.entries) {
+            assertFalse(mode.enabled(Draft(" ","r"),turn,lane))
+            assertFalse(mode.enabled(Draft("one","r",ticket = "pending"),turn,lane))
+        }
+        assertFalse(ComposerAction.Send.enabled(draft,turn,null))
+        assertFalse(ComposerAction.Answer.enabled(draft,turn,lane))
+        assertTrue(ComposerAction.Send.enabled(draft.copy(revision = "r"),turn,null))
+    }
+
     @Test fun separateQueuesBySession() {
         val pc = Pc(Endpoint("10.1.2.3", 8790, "a".repeat(64), "PC"))
         fun lane(session: String) = obj("target" to "codex:local", "session" to session, "version" to "v",
             "items" to JSONArray().put(obj("id" to "id", "text" to session)))
-        val updated = pc.update(obj("type" to "outbox", "lanes" to JSONArray().put(lane("a")).put(lane("b"))))
+        val updated = pc.update(obj("type" to "outbox", "lanes" to JSONArray().put(lane("a").put("reason","上一项已停止")).put(lane("b"))))
+        assertEquals(listOf("上一项已停止",""),updated.lanes.map { it.reason })
         assertEquals(listOf("a","b"), updated.lanes.map { it.items.single().text })
         assertTrue(updated.update(obj("type" to "outbox", "lanes" to JSONArray())).lanes.isEmpty())
     }

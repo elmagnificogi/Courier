@@ -556,7 +556,7 @@ async function test() {
     assert.equal(db.approve(token, code!), true);
     assert.equal(db.approve(token, code!), false);
     assert.deepEqual((await first.get("ready")).features,
-      ["history","receipts","delta","files","codexProjects","launchDesktop","restart","upgrade"]);
+      ["history","receipts","delta","files","imagePreview","codexProjects","launchDesktop","restart","upgrade"]);
     await first.get("view");
     await first.get("synced");
     await testMobileFlow(tmp, pin, { ...tls, cert: phone.cert, key: phone.private });

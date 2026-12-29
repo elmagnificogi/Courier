@@ -19,6 +19,22 @@ import java.text.DateFormat
 import java.util.Date
 
 private val CourierApp.bookmarks get() = getSharedPreferences("sessions", Context.MODE_PRIVATE)
+internal fun readClearedIssues(value: String?): Set<String> =
+    value?.split(',')?.filter { it.isFingerprint() }?.toSet().orEmpty()
+
+internal fun CourierApp.clearedIssues(pin: String): Set<String> =
+    readClearedIssues(bookmarks.getString("$pin.issues", null))
+
+internal fun CourierApp.clearIssue(dest: Destination, key: String) {
+    val pc = pcs[dest.pin] ?: return
+    val next = pc.clearIssue(key)
+    if (next === pc) return
+    pcs[dest.pin] = next
+    bookmarks.edit().putString("${dest.pin}.issues", next.clearedIssues.joinToString(",")).apply()
+    val notice = unread[dest.tag]
+    if (notice != null && notice.status in issueStates && notice.dest.task == dest.task) markRead(dest.tag)
+}
+
 fun CourierApp.lastOpened() = runCatching {
     val saved = JSONObject(bookmarks.getString("last", null) ?: return@runCatching null)
     Destination(saved.getString("pin"), saved.getString("target"), saved.getString("session"))
@@ -56,7 +72,7 @@ private fun elapsed(from: Long, now: Long): String {
 }
 
 data class DeskRow(val dest: Destination, val title: String, val preview: String, val status: String,
-    val rank: Int, val at: Long, val since: Long = 0, val problem: Boolean = false)
+    val rank: Int, val at: Long, val since: Long = 0, val problem: Boolean = false, val issueKey: String? = null)
 
 fun dashboard(pc: Pc): List<DeskRow> {
     val pin = pc.endpoint.pin
@@ -74,18 +90,21 @@ fun dashboard(pc: Pc): List<DeskRow> {
         val busy = activity.busy
         val status = activity.label
         rows.add(DeskRow(Destination(pin, w.target, v.draftScope, t?.id.orEmpty()), v.title.ifBlank { w.title },
-            v.question.ifBlank { t?.prompt ?: v.prompt.ifBlank { w.title } }, status,
+            v.question.ifBlank { if (activity.state == "handled") v.prompt else t?.prompt ?: v.prompt.ifBlank { w.title } }, status,
             when { pending -> 0; busy -> 1; live -> 3; else -> 5 }, t?.at ?: maxOf(v.startedAt, v.finishedAt),
             if (busy && !pending) v.startedAt.takeIf { it > 0 } ?: t?.takeIf { it.inFlight }?.startedAt ?: pc.busySince[w.target] ?: 0 else 0,
-            problem = activity.problem))
+            problem = activity.problem, issueKey = activity.issueKey))
     }
     for (t in latest) {
         if (pc.turns[t.target]?.draftScope == t.session) continue
+        // Filter after grouping, otherwise an earlier failure in this chat reappears.
+        val issueKey = t.issueKey()
+        if (issueKey != null && issueKey in pc.clearedIssues) continue
         val active = pc.online && (t.inFlight || t.status == "question")
         rows.add(DeskRow(Destination(pin, t.target, t.session, t.id), t.title, t.prompt,
             if (pc.online) statusText(t.status) else "离线记录",
             when { !active -> 4; t.inFlight -> 1; else -> 0 }, t.at, if (active && t.inFlight) t.startedAt else 0,
-            problem = pc.online && t.status in issueStates))
+            problem = pc.online && issueKey != null, issueKey = if (pc.online) issueKey else null))
     }
     if (rows.isEmpty()) rows.add(DeskRow(Destination(pin, "", ""), pc.endpoint.name, "正在读取窗口…", "在线", 2, 0))
     return rows
@@ -122,7 +141,7 @@ fun Pc.searchDesk(query: String): List<DeskRow> {
             val project = row.projectLabel.ifEmpty { row.project }
             if (!hostMatch && !row.title.contains(query, true) && !project.contains(query, true)) return@mapNotNull null
             DeskRow(Destination(endpoint.pin, target, session), row.title, project,
-                if (target == "codex:local") "近期会话" else "只读历史", 6, 0)
+                if (target == "codex:local") "本机会话" else "只读历史", 6, 0)
         }
     }
     val ids = indexed.mapTo(mutableSetOf()) { it.dest.target to it.dest.session }
@@ -172,7 +191,12 @@ fun LazyListScope.workbench(app: CourierApp, pcs: List<Pc>, now: Long, query: St
                 if (row.dest.task.isNotEmpty() && row.at > 0 && now - row.at >= 15 * 60000L)
                     Label("已有 " + elapsed(row.at, now) + " 未收到新进度，可打开会话核对", rust)
             }
-            else if (row.at > 0) Label(messageTime(row.at))
+            else if (row.issueKey != null) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Label(messageTime(row.at), modifier = Modifier.weight(1f))
+                    TextButton({ app.clearIssue(row.dest, row.issueKey) }) { Text("清除异常") }
+                }
+            } else if (row.at > 0) Label(messageTime(row.at))
         }
     }
 }

@@ -30,8 +30,10 @@ export function mergeMobileWindows(debug: WindowInfo[], native: WindowInfo[]) {
   return merged;
 }
 export interface View {
+  images?: string[];
   target: string; session: string; title: string; revision: string; prompt: string; text: string;
   tabKey?: string; turnId?: string; startedAt?: number; finishedAt?: number;
+  workspace?: string;
   projectKey?: string;
   busy: boolean; stop: boolean; stopped?: boolean; failed?: boolean; question: string; choices: string[]; submit: boolean;
   asyncQuestion?: boolean; questionHidden?: boolean; questionHint?: string;

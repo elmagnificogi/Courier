@@ -2,6 +2,7 @@ import type { Task } from "./store";
 import { TextSecurityGuard } from "../security/TextSecurityGuard";
 
 export interface ConversationRow {
+  images?: string[];
   id: string;
   at: number;
   finishedAt: number;
@@ -40,6 +41,7 @@ export function taskHistory(tasks: Task[], target: string, session: string, curs
   const start = cursor ? list.findIndex(t => t.id === cursor) + 1 : 0;
   if (cursor && !start) throw new Error("历史记录已变化，请刷新。");
   const batch = list.slice(start, start + 6);
-  return { source: "tasks", rows: batch.map(t => historyRow(t.id, t.startedAt ?? t.at, t.prompt, t.text, undefined, t.at)),
+  return { source: "tasks", rows: batch.map(t => ({
+    ...historyRow(t.id, t.startedAt ?? t.at, t.prompt, t.text, undefined, t.at), ...(t.images ? { images: t.images } : {}) })),
     next: start + batch.length < list.length ? batch.at(-1)!.id : "" };
 }

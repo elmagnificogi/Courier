@@ -35,6 +35,77 @@ class TaskLifecycleTest {
         assertFalse(task.matches(view.copy(target = "cursor:uia-42")))
     }
 
+    @Test fun clearedIssuesSurviveReconnectButNewFailuresInTheSameChatCanAlert() {
+        for (status in issueStates) {
+            val receipt = task.copy(status = status)
+            val failed = pc.copy(tasks = listOf(receipt))
+            val key = dashboard(failed).single().issueKey!!
+            val cleared = failed.clearIssue(key)
+            assertEquals(failed.tasks,cleared.tasks)
+            assertEquals("handled",cleared.activity(view).state)
+            assertFalse(dashboard(cleared).any(DeskFilter.Problems::accepts))
+            val stored = cleared.clearedIssues.joinToString(",")
+            val reconnected = failed.disconnected("离线").copy(online = true,synced = pc.synced,
+                clearedIssues = readClearedIssues(stored))
+            assertFalse(reconnected.activity(view).problem)
+            val retry = receipt.copy(id = "retry",turnId = "turn3",at = 5050)
+            val later = reconnected.copy(tasks = listOf(retry,receipt))
+            assertTrue(later.activity(view.copy(turnId = retry.turnId)).problem)
+            assertTrue(later.activity(view.copy(question = "确认？")).pending)
+            assertTrue(later.activity(view.copy(busy = true)).busy)
+            assertTrue(failed.activity(view).problem)
+        }
+    }
+
+    @Test fun replayingAnAcknowledgedFailureDoesNotReopenItAfterAppRestart() {
+        val failed = task.copy(status = "failed", turnId = "", revision = view.revision)
+        val saved = pc.clearIssue(failed.issueKey()!!).clearedIssues.joinToString(",")
+        val fresh = pc.copy(tasks = emptyList(), replaying = true, clearedIssues = readClearedIssues(saved))
+        val record = obj("id" to failed.id,"target" to target,"session" to view.session,"title" to view.title,
+            "prompt" to task.prompt,"text" to "失败","status" to "failed","failure" to "delivery",
+            "at" to failed.at,"revision" to view.revision)
+        val replay = obj("type" to "task", "task" to record, "seq" to 35, "replay" to true)
+        val restored = fresh.update(replay).update(obj("type" to "synced","seq" to 35,"ids" to JSONArray(listOf(task.id))))
+        assertEquals("handled",restored.activity(view).state)
+        assertFalse(dashboard(restored).any(DeskFilter.Problems::accepts))
+        assertEquals("failed",restored.tasks.single().status)
+        assertTrue(DeskFilter.Problems.accepts(dashboard(restored.copy(clearedIssues = emptySet())).single()))
+        val next = restored.update(replay.put("seq",36).put("task",record.put("id","new-attempt").put("at",failed.at+1)))
+        assertTrue(next.activity(view).problem)
+    }
+
+    @Test fun clearingHistoricalFailureDoesNotUncoverAnOlderFailureOrHideAnotherChat() {
+        val issue = task.copy(status = "interrupted",session = "elsewhere")
+        val older = issue.copy(id = "older",at = 1024)
+        val another = issue.copy(id = "another",session = "other")
+        val history = pc.copy(tasks = listOf(issue,older,another))
+        val cleared = history.clearIssue(issue.issueKey()!!)
+        val row = dashboard(cleared).single(DeskFilter.Problems::accepts)
+        assertEquals(another.id,row.dest.task)
+        assertEquals(3,cleared.tasks.size)
+        assertTrue(dashboard(cleared).none { it.dest.session == issue.session })
+        assertTrue(cleared.copy(tasks = listOf(issue.copy(at = 8000))).let { current ->
+            dashboard(current).any(DeskFilter.Problems::accepts)
+        })
+    }
+
+    @Test fun desktopOnlyFailuresCanBeDismissedBeforeReceiptAndDoNotMuteTheNextTurn() {
+        val failedView = view.copy(state = "failed")
+        val failed = pc.copy(tasks = emptyList(), turns = mapOf(target to failedView))
+        val cleared = failed.clearIssue(dashboard(failed).single().issueKey!!)
+        assertFalse(cleared.activity(failedView).problem)
+        val late = cleared.copy(tasks = listOf(task.copy(status = "executionFailed")))
+        assertFalse(late.activity(failedView).problem)
+        assertTrue(late.activity(failedView.copy(turnId = "turn3")).problem)
+        val noId = failedView.copy(turnId = "")
+        val noIdCleared = failed.clearIssue(failed.activity(noId).issueKey!!)
+        assertFalse(noIdCleared.activity(noId).problem)
+        assertTrue(noIdCleared.activity(noId.copy(revision = "new")).problem)
+        assertTrue(dashboard(cleared.disconnected("离线")).single { it.problem }.issueKey == null)
+        for (status in listOf("done","running","question","tracking","queued","sending"))
+            assertNull(task.copy(status = status).issueKey())
+    }
+
     @Test fun retentionAndReplayDoNotLoseUnresolvedTasksOrResurrectPrunedOnes() {
         val pending = listOf("running", "tracking", "queued", "question").map { task.copy(id = it, status = it) }
         val ended = (1..230).map { task.copy(id = "done-$it", at = task.at + it) }

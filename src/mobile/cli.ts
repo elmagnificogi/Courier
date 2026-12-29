@@ -44,6 +44,13 @@ async function main() {
   const enabled = join(mobileDir, "enabled");
   const [action, pin] = process.argv.slice(2);
   const fileRelay = join(mobileDir, "relay.json");
+  if (action === "tray-list") {
+    console.log(JSON.stringify({
+      devices: store.db.prepare("SELECT pin,label FROM devices ORDER BY created DESC").all(),
+      active: store.history().filter(t => ["running","queued","tracking","question"].includes(t.status)).length
+    }));
+    return;
+  }
   if (action === "status") {
     if (!existsSync(enabled)) throw new Error("手机接入已停用。");
     await diagnose(store,fileRelay);
@@ -74,41 +81,54 @@ async function main() {
     console.log("已关闭手机接入，现有连接将在几秒内断开。");
     return;
   }
-  if (action !== "pair" && action !== "enable") throw new Error("可用命令为 pair、enable、status、list、revoke <指纹>、disable、relay-import <本机配置文件>、relay-off");
+  const gui = action === "tray-pair";
+  if (!gui && action !== "pair" && action !== "enable") throw new Error("可用命令为 pair、enable、status、list、revoke <指纹>、disable、relay-import <本机配置文件>、relay-off");
   const host = mobileAddress() ?? "";
   const relay = forPhone(readRelay(fileRelay));
   if (!host && !relay) throw new Error("请连接 ZeroTier，或导入本机中转配置。");
   const identity = await store.identity();
   writeFileSync(enabled, "enabled");
-  console.log("手机接入已启用。" + (host ? "直连 " + host + ":" + port + "。" : "") +
+  if (!gui) console.log("手机接入已启用。" + (host ? "直连 " + host + ":" + port + "。" : "") +
     (relay ? "已配置中转。" : "") + "请保持 Courier 服务在线。");
   if (action === "enable") return;
   const token = store.issue();
   const payload = JSON.stringify({ v: 1, host, port, pin: identity.pin, token, name, ...(relay ? {relay} : {}) });
   const file = join(mobileDir, "pair.png");
+  const cancel = new AbortController();
+  if (gui) {
+    process.stdin.once("end", () => cancel.abort());
+    process.stdin.resume();
+  }
   try {
-    await QRCode.toFile(file, payload, { width: 640 });
-    console.log(await QRCode.toString(payload, { type: "terminal", small: true }));
-    console.log("请在 Courier APP 扫码。三分钟内有效，请勿转发。也可打开 " + file);
-    console.log("无法扫码时可在 APP 内粘贴以下配对信息\n" + payload);
+    if (gui) console.log(JSON.stringify({qr: (await QRCode.toBuffer(payload, { width: 360 })).toString("base64")}));
+    else {
+      await QRCode.toFile(file, payload, { width: 640 });
+      console.log(await QRCode.toString(payload, { type: "terminal", small: true }));
+      console.log("请在 Courier APP 扫码。三分钟内有效，请勿转发。也可打开 " + file);
+      console.log("无法扫码时可在 APP 内粘贴以下配对信息\n" + payload);
+    }
     const until = Date.now() + 180000;
-    while (Date.now() < until) {
+    while (!cancel.signal.aborted && Date.now() < until) {
       const req = store.pending(token);
       if (req) {
         const rl = createInterface({ input: process.stdin, output: process.stdout });
         try {
-          const code = await rl.question("申请设备 " + req.label + "。请输入手机显示的六位确认码以授权，回车拒绝：",
-            { signal: AbortSignal.timeout(Math.max(1, until - Date.now())) });
-          console.log(store.approve(token, code.trim()) ? "已授权。请在手机上选择窗口。" : "已拒绝或配对已过期。");
+          if (gui) console.log(JSON.stringify({device:req.label}));
+          const code = await rl.question(gui ? "" : "申请设备 " + req.label + "。请输入手机显示的六位确认码以授权，回车拒绝：",
+            { signal: AbortSignal.any([cancel.signal, AbortSignal.timeout(Math.max(1, until - Date.now()))]) });
+          const approved = store.approve(token, code.trim());
+          if (gui) console.log(JSON.stringify({ approved }));
+          else console.log(approved ? "已授权。请在手机上选择窗口。" : "已拒绝或配对已过期。");
         } finally { rl.close(); }
         return;
       }
       await delay(500);
     }
-    console.log("配对已过期，请重新生成。");
+    if (!gui) console.log("配对已过期，请重新生成。");
   } finally {
-    if (store.db.prepare("DELETE FROM tickets WHERE hash=?").run(sha(token)).changes ||
-      !store.db.prepare("SELECT 1 FROM tickets").get()) rmSync(file, { force: true });
+    if (gui) process.stdin.pause();
+    const cleared = store.db.prepare("DELETE FROM tickets WHERE hash=?").run(sha(token)).changes;
+    if (!gui && (cleared || !store.db.prepare("SELECT 1 FROM tickets").get())) rmSync(file, { force: true });
   }
 }
 

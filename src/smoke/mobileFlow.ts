@@ -1,21 +1,25 @@
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { generate } from "selfsigned";
+import sharp from "sharp";
+import { randomUUID, X509Certificate } from "node:crypto";
 import { AddressInfo } from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
 import { join } from "node:path";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { testTray } from "./tray";
 import { WebSocket } from "ws";
-import { MobileStore, Task } from "../mobile/store";
+import { MobileStore, sha, Task } from "../mobile/store";
 import { serveMobile } from "../mobile/server";
 import { LocalCodex, CodexRpc } from "../mobile/localCodex";
 import { View } from "../mobile/desktop";
-import { Lane, Outbox, readyForNext } from "../mobile/outbox";
+import { Lane, Outbox, queueReason, readyForNext } from "../mobile/outbox";
 import { TextStream } from "../mobile/stream";
 import { activityLabel } from "../mobile/steps";
-import { readTranscript } from "../mobile/cursorHistory";
-import { taskFiles } from "../mobile/files";
+import { CursorHistory, readTranscript } from "../mobile/cursorHistory";
+import { FileTransfers, sharedImage, taskFiles } from "../mobile/files";
 
 export async function testMobileFlow(root: string, pin: string, tls: { ca: string; key: string; cert: string; servername: string }) {
+  await testTray(root);
   const store = new MobileStore(join(root, "flow"));
   const invite = store.issue();
   assert.ok(store.approve(invite, store.claim(invite, pin, "test")!));
@@ -48,6 +52,48 @@ export async function testMobileFlow(root: string, pin: string, tls: { ca: strin
   mkdirSync(join(store.dir, "shared"));
   for (const file of ["build.zip", "unrelated.pdf", "xbuild.zip"]) writeFileSync(join(store.dir, "shared", file), "fixture");
   assert.deepEqual((await taskFiles(store.dir, "见 [文件](shared/build.zip)", since)).map(f => f.name), ["build.zip"]);
+  const history = new CursorHistory("sample");
+  const row = { file:join(store.dir,"history.jsonl"), id:"sample", title:"history", time:since };
+  const entries = Array.from({length:15}, (_,i) => [
+    JSON.stringify({role:"user",message:{content:[{type:"text",text:"<user_query>同一问题</user_query>"}]}}),
+    JSON.stringify({role:"assistant",message:{content:[{type:"text",text:"回复"+i}]}}),
+    JSON.stringify({type:"turn_ended",status:i === 1 ? "cancelled" : "completed"})
+  ].join("\n")).join("\n");
+  const previousId = readTranscript(entries.split("\n").slice(0,6).join("\n"),since).turnId!;
+  writeFileSync(row.file,entries);
+  const previous = await history.findTurn(row,previousId);
+  assert.equal(previous?.text,"回复1");
+  assert.ok(previous?.stopped);
+  assert.equal(await history.findTurn(row,"missing"),undefined);
+
+  const transfers = new FileTransfers(store.dir);
+  const initial = {type:"file",op:"upload",id:randomUUID(),transfer:randomUUID(),name:"upload.txt",
+    offset:0,data:Buffer.from("abc").toString("base64")} as const;
+  const retry = {...initial,id:randomUUID()};
+  const [firstAck, duplicate] = await Promise.all([transfers.handle(pin,initial),transfers.handle(pin,retry)]);
+  assert.deepEqual(duplicate,firstAck);
+  assert.deepEqual(await transfers.handle(pin,{...retry,id:randomUUID()}),firstAck);
+  assert.ok(transfers.busy);
+  const final = {...retry,id:randomUUID(),offset:3,data:Buffer.from("def").toString("base64"),done:true,checksum:sha("abcdef")};
+  await assert.rejects(transfers.handle("other",final), /过期/);
+  const saved = await transfers.handle(pin,final);
+  assert.deepEqual(await transfers.handle(pin,{...final,id:randomUUID()}),saved);
+  assert.ok("path" in saved);
+  assert.equal(readFileSync(saved.path,"utf8"),"abcdef");
+  await assert.rejects(transfers.handle(pin,{...final,transfer:randomUUID(),offset:0}), /校验失败/);
+  const data = Buffer.alloc(270000,42);
+  writeFileSync(join(store.dir,"shared","fixture.zip"),data);
+  const [shared] = await taskFiles(store.dir,"fixture.zip",since);
+  const get = {type:"file",op:"download",key:shared!.key,transfer:randomUUID(),id:randomUUID(),offset:0} as const;
+  const begin = await transfers.handle(pin,get);
+  assert.deepEqual(await transfers.handle(pin,{...get,id:randomUUID()}),begin);
+  const tail = await transfers.handle(pin,{...get,id:randomUUID(),offset:begin.offset!});
+  assert.ok("checksum" in tail);
+  assert.equal(tail.checksum,sha(data));
+  assert.equal(tail.offset,data.length);
+  assert.ok(!transfers.busy);
+  transfers.close();
+
   const target = "codex:local";
   const sample: Task = { id: randomUUID(), session: "demo", status: "running", title: "t", prompt: "hello",
     text: "", at: Date.now(), turnId: "known", target };
@@ -56,8 +102,20 @@ export async function testMobileFlow(root: string, pin: string, tls: { ca: strin
   assert.equal(store.task(sample.id)?.queue?.turn, "known");
   store.save({ ...sample, status: "done" });
 
+  const pages = new CodexRpc("unused");
+  const all = Array.from({length:104},(_,id)=>({id:String(id), name:"session "+id, cwd:root}));
+  pages.call = async <T>(_method: string, args: object) => ((args as {cursor?:string}).cursor ?
+    {data:all.slice(99)} : {data:all.slice(0,100),nextCursor:"page2"}) as T;
+  const paginated = new LocalCodex(pages);
+  assert.equal((await paginated.sessions()).length,104);
+  await paginated.select("103");
+  assert.equal(paginated.selectedSession,"103");
+  pages.call = async <T>() => ({data:[],nextCursor:"repeat"}) as T;
+  await assert.rejects(paginated.sessions(), /游标重复/);
+  paginated.close();
+
   const reader = new CodexRpc("unused");
-  const local = new LocalCodex(reader);
+  const local = new LocalCodex(reader, store);
   const threads = ["a", "b"].map(id => ({ id, cwd: root, name: id }));
   const turns = new Map<string, { id: string; status: string; items: { id: string; type: string; text: string }[] }>();
   const runs: Array<{ writer: CodexRpc; session: string; prompt: string; turnId: string }> = [];
@@ -89,6 +147,28 @@ export async function testMobileFlow(root: string, pin: string, tls: { ca: strin
   };
   await local.sessions();
   await local.select("a");
+  const png = await sharp({ create: { width: 800, height: 400, channels: 3, background: "#07685e" } }).png().toBuffer();
+  const output = { id: "image", type: "imageGeneration", status: "completed", result: png.toString("base64") };
+  const imageKey = sha(png);
+  const imageItems = [output, { ...output, type: "imageView" }, { ...output, status: "inProgress" }];
+  assert.deepEqual(store.images.collect("a", imageItems.slice(1)), {});
+  assert.deepEqual(store.images.collect("a", [{ ...output, result: undefined, id: "path" }]), {});
+  turns.set("a", { id: "image-turn", status: "completed", items: imageItems.map(i => ({...i, text:""})) });
+  const page = await local.historyPage("a", "");
+  assert.deepEqual(page.rows[0]?.images, [imageKey]);
+  assert.ok(!JSON.stringify(page).includes(output.result));
+  assert.deepEqual((await local.view(true)).images, [imageKey]);
+  const recovered = await local.follow({ ...sample, session:"a", queue:{ turn:"image-turn", since, after:"", digest:"" } });
+  assert.deepEqual(recovered?.images, [imageKey]);
+  assert.equal(recovered?.status,"done");
+  turns.delete("a");
+  await local.view(true);
+  writeFileSync(join(store.dir, "shared", "image.png"), png);
+  const [file] = await taskFiles(store.dir, "image.png", since);
+  assert.deepEqual(await sharedImage(store.dir, file!.key), png);
+  await assert.rejects(sharedImage(store.dir, shared!.key));
+  await assert.rejects(store.images.preview("../bad", false, async () => png));
+  await assert.rejects(store.images.preview("0".repeat(64), false, async () => Buffer.from("<svg/>")));
   const service = await serveMobile(store, "127.0.0.1", 0, async () => [], undefined, undefined, undefined, local);
   const url = "wss://127.0.0.1:" + (service.server.address() as AddressInfo).port + "/mobile/v1?stream=1";
   const socket = new WebSocket(url, config);
@@ -111,12 +191,75 @@ export async function testMobileFlow(root: string, pin: string, tls: { ca: strin
   const change = (op: string, extra: object) => send("outbox", {
     op, version: lane?.version ?? "", id: randomUUID(), session: "a", ...extra
   });
+  let otherSocket: WebSocket | undefined;
   try {
     await wait(() => current?.session === "a");
+    const phone = await generate([{name:"commonName",value:"phone2"}],{algorithm:"sha256"});
+    const secondPin = sha(new X509Certificate(phone.cert).raw);
+    const token = store.issue();
+    assert.ok(store.approve(token,store.claim(token,secondPin,"test2")!));
+    let other: View | undefined;
+    let ack: {id:string;offset:number;path?:string;checksum?:string;data?:string} | undefined;
+    let features: string[] = [];
+    const upload = { ...initial, transfer:randomUUID() };
+    const finishUpload = { ...final, transfer:upload.transfer };
+    function connectSecond() {
+      const client = new WebSocket(url,{...config,cert:phone.cert,key:phone.private});
+      client.on("message",raw=>{
+        const event = JSON.parse(raw.toString());
+        if (event.type === "view") other = event.view;
+        if (event.type === "file") ack = event;
+        if (event.type === "ready") features = event.features;
+        if (event.type === "error") errors.push(event.text);
+      });
+      return client;
+    }
+    otherSocket = connectSecond();
+    await wait(()=>other?.session==="a");
+    otherSocket.send(JSON.stringify({type:"switch",target,revision:other!.revision,key:"b"}));
+    await wait(()=>other?.session==="b");
+    assert.equal(store.selection(secondPin,target),"b");
+    assert.ok(features.includes("fileResume") && features.includes("queueActions"));
+    otherSocket.send(JSON.stringify(upload));
+    await wait(()=>ack?.offset === 3);
+    assert.ok(!service.idle());
+    assert.ok(features.includes("imagePreview"));
+    for (const [key, detail] of [[imageKey, false], [file!.key, true]] as const) {
+      const id = randomUUID();
+      otherSocket.send(JSON.stringify({type:"file", op:"preview", key, id, detail}));
+      await wait(() => ack?.id === id);
+      const info = await sharp(Buffer.from(ack!.data!, "base64")).metadata();
+      assert.equal(info.format, "webp");
+      assert.equal(info.width, detail ? 800 : 640);
+      assert.equal(info.height, detail ? 400 : 320);
+    }
+    assert.equal(current!.session,"a");
+    await new Promise<void>(resolve=>{ otherSocket!.once("close",resolve); otherSocket!.close(); });
+    other = undefined;
+    otherSocket = connectSecond();
+    await wait(()=>other?.session==="b");
+    assert.equal(current!.session,"a");
+    // Reconnect over a fresh TLS channel and retry the last block as if the
+    // acknowledgement had been lost. The same transfer must not append twice.
+    const replayBlock = {...upload,id:randomUUID()};
+    otherSocket.send(JSON.stringify(replayBlock));
+    await wait(()=>ack?.id === replayBlock.id);
+    assert.equal(ack!.offset,3);
+    otherSocket.send(JSON.stringify(finishUpload));
+    await wait(()=>ack?.id === finishUpload.id);
+    assert.equal(ack!.checksum,sha("abcdef"));
+    assert.equal(readFileSync(ack!.path!,"utf8"),"abcdef");
+    assert.ok(service.idle());
+    assert.ok(store.revoke(secondPin));
+    assert.equal(store.selection(secondPin,target),undefined);
+    otherSocket.close();
     const first = randomUUID();
     send("send", { id: first, text: "A" });
     await wait(() => !!current?.stop);
     assert.equal(store.task(first)?.turnId, runs[0]?.turnId);
+    runs[0]!.writer.onEvent!({method:"item/completed",params:{ threadId:"a",turnId:runs[0]!.turnId,item:output }});
+    await wait(() => current?.images?.[0] === imageKey);
+    assert.deepEqual(store.task(first)?.images, [imageKey]);
     change("add", {text: "later"});
     await wait(() => lane?.items.length === 1);
     change("add", {text: "second"});
@@ -133,6 +276,17 @@ export async function testMobileFlow(root: string, pin: string, tls: { ca: strin
     const idle = { ...current!, busy: false };
     const predecessor = store.task(first)!;
     assert.ok(!readyForNext(saved, idle, { ...predecessor, status: "stopped" }));
+    assert.equal(queueReason(saved,{...predecessor,status:"stopped"},idle),"上一项已停止");
+    const queue = new Outbox(store);
+    const demo = {...idle,session:"queue-test"};
+    const version = () => queue.get(target,demo.session)?.version ?? "";
+    for (const text of ["one","two"]) queue.change(pin,demo,{op:"add",text,version:version()});
+    const head = queue.get(target,demo.session)!.items[0]!;
+    queue.change(pin,demo,{op:"skip",item:head.id,version:version()});
+    assert.equal(queue.get(target,demo.session)?.items[0]?.text,"two");
+    assert.throws(()=>queue.change(pin,demo,{op:"skip",item:head.id,version:version()}),/队首/);
+    queue.change(pin,demo,{op:"clear",version:version()});
+    assert.ok(!queue.get(target,demo.session));
     assert.ok(!readyForNext(saved, idle, { ...predecessor, status: "failed" }));
     assert.ok(!readyForNext(saved, { ...idle, turnId: "other" }, { ...predecessor, status: "done" }));
     assert.throws(() => new Outbox(store).change(pin, current!, { op:"cancel", item:saved.items[0]!.id, version:"old" }), /变化/);
@@ -153,19 +307,57 @@ export async function testMobileFlow(root: string, pin: string, tls: { ca: strin
     assert.equal(runs[2]?.session, "a");
     assert.equal(runs[2]?.prompt, "edited");
     assert.equal(store.task(first)?.text, "reply0");
+    assert.deepEqual(store.task(first)?.images, [imageKey]);
+    assert.equal(current!.images, undefined);
+    assert.equal(store.task(saved.items[0]!.id)?.images, undefined);
     finish(1, "interrupted");
     finish(2, "failed");
     await wait(() => store.task(second)?.status === "stopped" && store.task(saved.items[0]!.id)?.status === "failed");
     assert.equal(store.task(saved.items[0]!.id)?.failure, "execution");
-    assert.deepEqual(errors, []);
+    assert.equal(errors.length, 0, errors.join(", "));
     // The first entry has a durable receipt. Replaying the database state
     // between receipt commit and outbox advance must never execute it twice.
     store.db.prepare("INSERT OR REPLACE INTO outbox VALUES(?,?)").run(JSON.stringify([target,"a"]), JSON.stringify(saved));
     assert.equal(new Outbox(store).list().length, 0);
     console.log("mobile: parallel writers, scoped stop, background queue, recovery, artifacts, stream bytes " + bytes);
   } finally {
+    otherSocket?.terminate();
     socket.terminate();
     service.close();
     store.db.close();
   }
+
+  // Reopen both SQLite and the listener. No in-memory selection survives.
+  for (const chosen of ["b","project:" + sha(root)]) {
+    const reopened = new MobileStore(store.dir);
+    assert.equal(reopened.selection(pin,target),chosen);
+    assert.ok(await reopened.images.preview(imageKey, false, async () => {throw new Error("cache miss");}));
+    const nextReader = new CodexRpc("unused");
+    nextReader.call = reader.call;
+    const restarted = await serveMobile(reopened, "127.0.0.1", 0, async () => [], undefined, undefined,
+      undefined, new LocalCodex(nextReader));
+    const link = new WebSocket("wss://127.0.0.1:" + (restarted.server.address() as AddressInfo).port + "/mobile/v1?stream=1",config);
+    let last: View | undefined;
+    link.on("message",raw=>{
+      const event = JSON.parse(raw.toString());
+      if (event.type === "view") last = event.view;
+      if (event.type === "error") errors.push(event.text);
+    });
+    try {
+      await wait(()=>!!last);
+      assert.equal(last!.session || last!.projectKey, chosen);
+      if (chosen === "b") {
+        const key = "project:" + sha(root);
+        link.send(JSON.stringify({type:"switch",target,revision:last!.revision,key}));
+        await wait(()=>last?.projectKey === key);
+      }
+      assert.equal(runs.length,3);
+      assert.equal(errors.length, 0, errors.join(", "));
+    } finally {
+      link.terminate();
+      restarted.close();
+      reopened.db.close();
+    }
+  }
+  console.log("mobile: device-specific session and project restored across service restarts");
 }

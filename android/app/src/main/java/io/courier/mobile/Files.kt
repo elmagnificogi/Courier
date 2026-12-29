@@ -25,6 +25,7 @@ import androidx.compose.ui.window.DialogProperties
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.first
 import java.util.UUID
+import java.security.MessageDigest
 
 private data class SharedFile(val key: String, val name: String, val size: Long, val at: Long)
 private fun fileMessage(op: String, id: String = UUID.randomUUID().toString()) = obj("type" to "file", "id" to id, "op" to op)
@@ -34,27 +35,32 @@ private fun size(bytes: Long) = when {
     else -> "%.1f MiB".format(bytes / 1048576.0)
 }
 
-internal suspend fun CourierApp.upload(pin: String, uri: Uri, id: String, progress: (String) -> Unit): String = withContext(Dispatchers.IO) {
-    val name = contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
+internal suspend fun CourierApp.upload(pin: String, uri: Uri, id: String, progress: (String) -> Unit): String = transfer(pin,id,"上传文件") {
+    val resume = "fileResume" in pcs[pin]?.features.orEmpty()
+    val digest = MessageDigest.getInstance("SHA-256")
+    withContext(Dispatchers.IO) {
+        val name = contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
             if (it.moveToFirst()) it.getString(0) else null
         }?.take(140) ?: "attachment"
-    val input = contentResolver.openInputStream(uri) ?: error("无法打开文件。")
-    input.use {
-        val buffer = ByteArray(48 * 1024)
-        var offset = 0L
-        var response: org.json.JSONObject
-        do {
-            val n = input.read(buffer)
-            val data = if (n < 0) "" else Base64.encodeToString(buffer, 0, n, Base64.NO_WRAP)
-            response = withContext(Dispatchers.Main.immediate) {
-                request(pin, fileMessage("upload", id).put("name", name)
-                    .put("offset", offset).put("data", data).put("done", n < 0))
-            }
-            offset += maxOf(n, 0)
-            check(response.getLong("offset") == offset) { "上传位置不一致，请重试。" }
-            withContext(Dispatchers.Main.immediate) { progress("已上传 " + size(offset)) }
-        } while (n >= 0)
-        response.getString("path")
+        val input = contentResolver.openInputStream(uri) ?: error("无法打开文件。")
+        input.use {
+            val buffer = ByteArray(48 * 1024)
+            var offset = 0L
+            var response: org.json.JSONObject
+            do {
+                val n = input.read(buffer)
+                val data = if (n < 0) "" else Base64.encodeToString(buffer, 0, n, Base64.NO_WRAP)
+                if (n > 0) digest.update(buffer, 0, n)
+                val message = fileMessage("upload", id).put("name", name).put("offset", offset).put("data", data).put("done", n < 0)
+                if (resume && n < 0) message.put("checksum", digest.hexDigest())
+                response = fileBlock(pin, id, message, resume)
+                if (resume && n < 0) check(response.getString("checksum") == message.getString("checksum")) { "上传校验失败" }
+                offset += maxOf(n, 0)
+                check(response.getLong("offset") == offset) { "上传位置不一致，请重试。" }
+                withContext(Dispatchers.Main.immediate) { val label = "已上传 " + size(offset); transfers[id]?.status = label; progress(label) }
+            } while (n >= 0)
+            response.getString("path")
+        }
     }
 }
 
@@ -62,7 +68,7 @@ internal suspend fun CourierApp.upload(pin: String, uri: Uri, id: String, progre
 internal fun ArtifactCards(app: CourierApp, pc: Pc, task: Task) {
     if (task.artifacts.isEmpty()) return
     val pin = pc.endpoint.pin
-    val scope = rememberCoroutineScope()
+    val scope = app.transferScope
     var selected by rememberSaveable(task.id) { mutableStateOf("") }
     var status by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
@@ -77,7 +83,7 @@ internal fun ArtifactCards(app: CourierApp, pc: Pc, task: Task) {
                     app.download(pin, uri, file.key, file.size, id) { status = it }
                     status = "已保存 " + file.name
                 } catch (e: Exception) {
-                    if (app.pcs[pin]?.online == true) app.send(pin, fileMessage("cancel", id))
+                    app.cancelFile(pin, id)
                     currentCoroutineContext().ensureActive()
                     status = "下载未完成，请检查连接或共享文件是否变化。"
                 } finally { busy = false }
@@ -97,21 +103,25 @@ internal fun ArtifactCards(app: CourierApp, pc: Pc, task: Task) {
     }
 }
 
-private suspend fun CourierApp.download(pin: String, uri: Uri, key: String, length: Long, id: String, progress: (String) -> Unit) = withContext(Dispatchers.IO) {
-    val out = contentResolver.openOutputStream(uri, "wt") ?: error("无法保存文件。")
-    out.use {
-        var offset = 0L
-        do {
-            val response = withContext(Dispatchers.Main.immediate) {
-                request(pin, fileMessage("download", id).put("key", key).put("offset", offset))
-            }
-            val bytes = Base64.decode(response.getString("data"), Base64.NO_WRAP)
-            offset += bytes.size
-            check(response.getLong("offset") == offset && offset <= length) { "下载位置不一致，请重试。" }
-            out.write(bytes)
-            withContext(Dispatchers.Main.immediate) { progress("已下载 " + size(offset) + " / " + size(length)) }
-        } while (!response.getBoolean("done"))
-        check(offset == length) { "文件不完整，请重试。" }
+private suspend fun CourierApp.download(pin: String, uri: Uri, key: String, length: Long, id: String, progress: (String) -> Unit) = transfer(pin, id, "下载文件") {
+    val resume = "fileResume" in pcs[pin]?.features.orEmpty()
+    val digest = MessageDigest.getInstance("SHA-256")
+    withContext(Dispatchers.IO) {
+        val out = contentResolver.openOutputStream(uri, "wt") ?: error("无法保存文件。")
+        out.use {
+            var offset = 0L
+            do {
+                val response = fileBlock(pin, id, fileMessage("download", id).put("key", key).put("offset", offset), resume)
+                val bytes = Base64.decode(response.getString("data"), Base64.NO_WRAP)
+                offset += bytes.size
+                check(response.getLong("offset") == offset && offset <= length) { "下载位置不一致，请重试。" }
+                digest.update(bytes)
+                if (resume && response.getBoolean("done")) check(digest.hexDigest() == response.getString("checksum")) { "下载校验失败" }
+                out.write(bytes)
+                withContext(Dispatchers.Main.immediate) { val label = "已下载 " + size(offset) + " / " + size(length); transfers[id]?.status = label; progress(label) }
+            } while (!response.getBoolean("done"))
+            check(offset == length) { "文件不完整，请重试。" }
+        }
     }
 }
 
@@ -133,7 +143,7 @@ fun FilePanel(app: CourierApp, pc: Pc, attach: Boolean, close: () -> Unit, inser
         if (working) return
         working = true
         status = "正在连接…"
-        scope.launch {
+        (if (transfer) app.transferScope else scope).launch {
             val id = UUID.randomUUID().toString()
             try {
                 // Android may stop the activity while the system file picker is open.
@@ -144,7 +154,7 @@ fun FilePanel(app: CourierApp, pc: Pc, attach: Boolean, close: () -> Unit, inser
                 action(id)
                 status = ""
             } catch (e: Exception) {
-                if (transfer && app.pcs[pin]?.online == true) app.send(pin, fileMessage("cancel", id))
+                if (transfer) app.cancelFile(pin, id)
                 currentCoroutineContext().ensureActive()
                 status = if (e is IllegalStateException) e.message.orEmpty() else "传输中断，请重试。"
             } finally { working = false }
@@ -180,8 +190,9 @@ fun FilePanel(app: CourierApp, pc: Pc, attach: Boolean, close: () -> Unit, inser
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(if (diff == null) "文件 · " + pc.endpoint.name else "代码差异 · HEAD", Modifier.weight(1f),
                     fontSize = 20.sp, fontWeight = FontWeight.Bold)
-                TextButton({ if (diff != null) diff = null else close() }) { Text(if (working) "取消传输" else "返回") }
+                TextButton({ if (diff != null) diff = null else close() }) { Text("返回") }
             }
+            Transfers(app,pin)
             if (working) LinearProgressIndicator(Modifier.fillMaxWidth())
             if (status.isNotEmpty()) Label(status, if (working) pine else rust)
             if (diff == null) {

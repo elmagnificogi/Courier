@@ -1,6 +1,8 @@
+param([switch]$Tray)
 $ErrorActionPreference = "Stop"
 $root = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 $startScript = Join-Path $PSScriptRoot "start-courier.ps1"
+if ($Tray) { $startScript = Join-Path $PSScriptRoot "courier-tray.ps1" }
 $taskName = "Courier"
 
 $action = New-ScheduledTaskAction `

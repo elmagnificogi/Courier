@@ -1,9 +1,10 @@
 {
   "name": "courier",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "Courier — local multi-platform bridge for Cursor, Codex, Windsurf, and VS Code control via Telegram, WeCom intelligent robot, WeChat, QQ, Discord, Email, Feishu, and HTTP API.",
   "main": "dist/index.js",
   "scripts": {
+    "tray": "powershell.exe -NoProfile -STA -WindowStyle Hidden -ExecutionPolicy Bypass -File scripts/windows/courier-tray.ps1",
     "mobile": "tsx src/mobile/cli.ts",
     "mobile:pair": "tsx src/mobile/cli.ts pair",
     "mobile:join": "node scripts/windows/open-invite.cjs",

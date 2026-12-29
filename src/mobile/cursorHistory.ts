@@ -121,16 +121,36 @@ export class CursorHistory {
   }
 
   async page(row: CursorRecord, cursor: string): Promise<ConversationPage> {
+    const { turns, next } = await this.scan(row, cursor);
+    return { source: "cursor", next, rows: turns.map(t =>
+      historyRow(t.turnId!, t.startedAt ?? 0, t.prompt, t.text, undefined, t.finishedAt)) };
+  }
+
+  async findTurn(row: CursorRecord, id: string) {
+    const latest = await this.read(row);
+    if (latest.turnId === id) return latest;
+    let cursor = "";
+    do {
+      const page = await this.scan(row, cursor);
+      const match = page.turns.find(t => t.turnId === id);
+      if (match) return match;
+      if (cursor && Number(page.next) >= Number(cursor)) break;
+      cursor = page.next;
+    } while (cursor);
+    return undefined;
+  }
+
+  private async scan(row: CursorRecord, cursor: string) {
     const handle = await open(row.file, "r");
     try {
       const { size } = await handle.stat();
       const end = cursor ? Number(cursor) : size;
       if (!Number.isSafeInteger(end) || end < 0 || end > size) throw new Error("历史记录已变化，请刷新。");
-      const rows: ConversationPage["rows"] = [];
+      const turns: Transcript[] = [];
       // Read backwards. Cursors are absolute byte boundaries so appends do not
       // shift the previous page. Parse only the public blocks readTranscript allows.
       let pos = end, next = 0, tail = Buffer.alloc(0);
-      while (pos > 0 && rows.length < 6) {
+      while (pos > 0 && turns.length < 6) {
         const length = Math.min(pos, 256 * 1024);
         pos -= length;
         const chunk = Buffer.alloc(length);
@@ -148,15 +168,15 @@ export class CursorHistory {
           const block = data.toString("utf8", begin, right);
           const turn = readTranscript(block, 0, pos + begin);
           if (!turn.prompt || !turn.turnId) continue;
-          rows.push(historyRow(turn.turnId, turn.startedAt ?? 0, turn.prompt, turn.text, undefined, turn.finishedAt));
+          turns.push(turn);
           right = begin;
           next = pos + begin;
-          if (rows.length === 6) break;
+          if (turns.length === 6) break;
         }
         tail = data.subarray(0, right);
         if (tail.length > 8 * 1024 * 1024) throw new Error("单轮记录过大，请在电脑查阅。");
       }
-      return { source: "cursor", rows, next: rows.length === 6 && next > 0 ? String(next) : "" };
+      return { turns, next: turns.length === 6 && next > 0 ? String(next) : "" };
     } finally { await handle.close(); }
   }
 

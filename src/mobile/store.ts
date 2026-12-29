@@ -1,3 +1,4 @@
+import { ReplyImages } from "./replyImages";
 import { DatabaseSync } from "node:sqlite";
 import { createHash, randomBytes, randomInt, X509Certificate } from "node:crypto";
 import { hostname, networkInterfaces } from "node:os";
@@ -33,6 +34,7 @@ export interface Task {
   failure?: "delivery" | "unconfirmed" | "execution";
   liveForm?: boolean;
   cursorProject?: string;
+  images?: string[];
   artifacts?: Array<{ name: string; key: string; size: number; at: number }>;
   turnId?: string;
   revision?: string;
@@ -49,12 +51,15 @@ export function recoveryTask(task: Task): Task | undefined {
 
 export class MobileStore {
   readonly db: DatabaseSync;
+  readonly images: ReplyImages;
 
   constructor(readonly dir = mobileDir) {
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     this.db = new DatabaseSync(join(dir, "mobile.sqlite"));
+    this.images = new ReplyImages(this.db);
     this.db.exec("PRAGMA busy_timeout=3000; PRAGMA journal_mode=WAL;" +
       "CREATE TABLE IF NOT EXISTS identity(id INTEGER PRIMARY KEY, cert TEXT, key TEXT);" +
+      "CREATE TABLE IF NOT EXISTS selections(pin TEXT, target TEXT, choice TEXT, PRIMARY KEY(pin,target));" +
       "CREATE TABLE IF NOT EXISTS devices(pin TEXT PRIMARY KEY, label TEXT, created INTEGER);" +
       "CREATE TABLE IF NOT EXISTS question_receipts(id TEXT PRIMARY KEY, state TEXT, created INTEGER);" +
       "CREATE TABLE IF NOT EXISTS tickets(hash TEXT PRIMARY KEY, expires INTEGER, pin TEXT, label TEXT, code TEXT);" +
@@ -118,7 +123,17 @@ export class MobileStore {
     this.db.prepare("INSERT OR REPLACE INTO question_receipts VALUES(?,?,?)").run(id, state, Date.now());
   }
 
+  selection(pin: string, target: string) {
+    return this.db.prepare("SELECT choice FROM selections WHERE pin=? AND target=?").get(pin, target)?.choice as string | undefined;
+  }
+
+  select(pin: string, target: string, choice?: string) {
+    if (!choice) this.db.prepare("DELETE FROM selections WHERE pin=? AND target=?").run(pin, target);
+    else if (this.authorized(pin)) this.db.prepare("INSERT OR REPLACE INTO selections VALUES(?,?,?)").run(pin, target, choice);
+  }
+
   revoke(pin: string) {
+    this.db.prepare("DELETE FROM selections WHERE pin=?").run(pin);
     return this.db.prepare("DELETE FROM devices WHERE pin=?").run(pin).changes === 1;
   }
 

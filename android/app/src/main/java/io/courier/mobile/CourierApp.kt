@@ -20,6 +20,9 @@ import org.json.JSONObject
 import java.util.concurrent.Executors
 
 class CourierApp : Application() {
+    internal val transferScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.Main.immediate)
+    internal val importing = mutableStateMapOf<String, Boolean>()
+    internal val transfers = mutableStateMapOf<String, TransferProgress>()
     val pcs = mutableStateMapOf<String, Pc>()
     var settings by mutableStateOf(AppSettings())
         private set
@@ -54,7 +57,7 @@ class CourierApp : Application() {
         check(key !in requests) { "请求正在进行" }
         requests[key] = result
         try {
-            check(send(pin, message)) { "连接已断开" }
+            if (!send(pin, message)) throw LinkLost()
             return withTimeout(30000) { result.await() }
         } finally { requests.remove(key) }
     }
@@ -65,7 +68,7 @@ class CourierApp : Application() {
             pcs[pin] = it.copy(lastOnline = System.currentTimeMillis())
         }
         requests.filterKeys { it.first == pin }.values.forEach {
-            it.completeExceptionally(IllegalStateException("电脑已断开，请重新尝试。"))
+            it.completeExceptionally(LinkLost())
         }
         pendingAnswers.keys.removeAll { it.startsWith(pin) }
     }
@@ -123,6 +126,7 @@ class CourierApp : Application() {
     }
 
     fun clearCache(notify: Boolean = true) {
+        thumbnails.evictAll()
         cache.configure(settings, clear = notify)
         pcs.toMap().forEach { (pin, pc) ->
             if (!pc.online) pcs[pin] = pc.copy(turns = emptyMap(), windows = emptyList(), tasks = emptyList(), sequence = 0)
@@ -168,7 +172,8 @@ class CourierApp : Application() {
         links.remove(pc.pin)?.stop()
         val mode = RouteMode.entries.find { it.name == preferences.getString("route." + pc.pin,null) }
             ?.takeIf { pc.paths(it).isNotEmpty() } ?: RouteMode.AUTO
-        val base = alias(Pc(pc, mode = mode, version = preferences.getString("version." + pc.pin, "").orEmpty(),
+        val base = alias(Pc(pc, mode = mode, clearedIssues = clearedIssues(pc.pin),
+            version = preferences.getString("version." + pc.pin, "").orEmpty(),
             lastOnline = preferences.getLong("online." + pc.pin, 0)))
         pcs[pc.pin] = base
         val link = Link(pc.pin, token)
@@ -178,7 +183,10 @@ class CourierApp : Application() {
             cache.restore(base) { cached ->
                 if (links[pc.pin] === link) {
                     link.restoring = false
-                    if (cached != null) pcs[pc.pin] = alias(cached.copy(mode = pcs.getValue(pc.pin).mode))
+                    if (cached != null) {
+                        val current = pcs.getValue(pc.pin)
+                        pcs[pc.pin] = alias(cached.copy(mode = current.mode, clearedIssues = current.clearedIssues))
+                    }
                     link.start()
                 }
             }
@@ -201,8 +209,10 @@ class CourierApp : Application() {
         links.remove(id)?.stop(true)
         pcs.remove(id)
         clearAlerts(id)
+        transfers.values.filter { it.pin == id }.forEach { it.job.cancel() }
         drafts.forget(id)
         forgetSessions(id)
+        thumbnails.evictAll()
         cache.forget(id)
         preferences.edit().remove("route.$id").remove("name.$id").remove("version.$id").remove("online.$id").apply()
         updateSettings(settings.copy(pcOrder = settings.pcOrder - id, defaultPc = settings.defaultPc.takeUnless { it == id }.orEmpty()))
@@ -248,7 +258,7 @@ class CourierApp : Application() {
 
     fun send(id: String, data: JSONObject): Boolean {
         val target = data.optString("target")
-        val draftEdit = data.optString("type") == "outbox" && data.optString("op") in setOf("cancel","edit","up","down")
+        val draftEdit = data.optString("type") == "outbox" && data.optString("op") in setOf("cancel","edit","up","down","skip","clear")
         if (!draftEdit && target.isNotEmpty() && pcs[id]?.live(target) != true) {
             note("正在同步此窗口，请稍后再操作。")
             return false
@@ -428,6 +438,7 @@ class CourierApp : Application() {
             blocked = fatal
             if (fatal) {
                 clearAlerts(id)
+                thumbnails.evictAll()
                 cache.forget(id)
             }
             pcs[id] = pcs.getValue(id).disconnected(reason, discard = fatal)
@@ -532,7 +543,8 @@ class CourierApp : Application() {
                             if (task.status != "question" && unread[dest.tag]?.dest?.task == task.id &&
                                 unread[dest.tag]?.status == "question" && turn?.canAnswer != true) markRead(dest.tag)
                             if ((!msg.optBoolean("replay") || newlyFinished) && !task.inFlight &&
-                                next.tasks.firstOrNull { it.id == task.id }?.status == task.status && turn?.canAnswer != true)
+                                next.tasks.firstOrNull { it.id == task.id }?.status == task.status &&
+                                task.issueKey() !in next.clearedIssues && turn?.canAnswer != true)
                                 alert(dest, next.endpoint.name, task.title, task.status)
                         }
                         "view" -> {
@@ -571,8 +583,7 @@ class CourierApp : Application() {
 
 fun statusText(status: String) = when (status) {
     "queued" -> "桌面排队中"
-    "tracking" -> "桌面执行中"
-    "running" -> "执行中"
+    "running", "tracking" -> "执行中"
     "done" -> "已完成"
     "question" -> "待回复"
     "stopped" -> "已停止"

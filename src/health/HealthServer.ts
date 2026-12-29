@@ -1,5 +1,7 @@
 import { createServer, IncomingMessage, ServerResponse } from "node:http";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { config, enabledAdapterNames } from "../config";
+import { localTasksActive } from "../tasks/localOwnership";
 import { imStatus } from "../platform/localIm";
 import { autoIde } from "../cdp/AutoIde";
 import { logger } from "../logger";
@@ -57,7 +59,7 @@ function headerMap(req: IncomingMessage): Record<string, string | undefined> {
   return mapped;
 }
 
-export function startHealthServer(): void {
+export function startHealthServer(mobileIdle?: () => boolean): void {
   wecom.start();
   wecomAibot.start();
   wechat.start();
@@ -76,6 +78,7 @@ export function startHealthServer(): void {
         JSON.stringify({
           ok: true,
           service: "courier",
+          busy: localTasksActive() || mobileIdle?.() === false,
           backend: config.bridgeBackendMode,
           ide: autoIde.current,
           im: imStatus(autoIde.current),
@@ -176,6 +179,14 @@ export function startHealthServer(): void {
   });
 
   server.listen(config.port, () => {
+    if (process.platform === "win32") {
+      try {
+        mkdirSync("tmp", {recursive:true});
+        writeFileSync("tmp/courier-service.json", JSON.stringify({
+          pid: process.pid, started: Date.now()-process.uptime()*1000, port: config.port
+        }));
+      } catch { logger.warn("无法记录托盘服务状态"); }
+    }
     logger.info({ port: config.port }, "Health/API endpoint started");
   });
 }

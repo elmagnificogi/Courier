@@ -72,13 +72,20 @@ data class Endpoint(val host: String, val port: Int, val pin: String, val name: 
 data class Window(val target: String, val ide: String, val title: String, val agentWindow: Boolean = false)
 data class Session(val key: String, val title: String, val project: String, val selected: Boolean,
     val projectKey: String = "", val projectLabel: String = "")
+private val imageKey = Regex("[0-9a-f]{64}")
+internal fun JSONObject.imageKeys(): List<String> {
+    val keys = optJSONArray("images") ?: return emptyList()
+    return List(minOf(keys.length(), 32)) { keys.optString(it) }.filter(imageKey::matches).distinct()
+}
+
 data class Turn(val target: String, val title: String, val session: String, val revision: String, val prompt: String,
     val text: String, val busy: Boolean, val stop: Boolean, val question: String, val choices: List<String>, val submit: Boolean,
     val asyncQuestion: Boolean = false, val questionHint: String = "", val questionHidden: Boolean = false,
     val freeform: Boolean = false, val selected: List<Int> = emptyList(),
     val readOnly: Boolean = false, val minimized: Boolean = false,
     val turnId: String = "", val startedAt: Long = 0, val finishedAt: Long = 0,
-    val projectKey: String = "", val state: String = "") {
+    val projectKey: String = "", val state: String = "", val workspace: String = "",
+    val images: List<String> = emptyList()) {
     val draftScope get() = session.ifEmpty { projectKey }
     val cursorWindow get() = target.startsWith("cursor:uia-")
     val canAnswer get() = !readOnly && question.isNotBlank() && (cursorWindow || target == "codex:local" || choices.isNotEmpty())
@@ -92,12 +99,12 @@ data class Turn(val target: String, val title: String, val session: String, val 
                 o.optBoolean("asyncQuestion"), o.optString("questionHint"), o.optBoolean("questionHidden"),
                 o.optBoolean("freeform"), o.optJSONArray("selected")?.let { a -> List(a.length()) { a.getInt(it) } }.orEmpty(),
                 o.optBoolean("readOnly"), o.optBoolean("minimized"), o.optString("turnId"),
-                o.optLong("startedAt"), o.optLong("finishedAt"), o.optString("projectKey"), o.optString("state"))
+                o.optLong("startedAt"), o.optLong("finishedAt"), o.optString("projectKey"), o.optString("state"), o.optString("workspace"), o.imageKeys())
         }
     }
 }
 data class PendingJob(val id: String, val text: String)
-data class JobLane(val target: String, val session: String, val version: String, val items: List<PendingJob>, val title: String = "")
+data class JobLane(val target: String, val session: String, val version: String, val items: List<PendingJob>, val title: String = "", val reason: String = "")
 data class Artifact(val key: String, val name: String, val size: Long, val at: Long)
 internal val issueStates = setOf("failed", "executionFailed", "unconfirmed", "interrupted")
 internal fun taskStatus(o: JSONObject): String {
@@ -113,7 +120,8 @@ internal fun taskStatus(o: JSONObject): String {
 }
 data class Task(val id: String, val target: String, val session: String, val title: String, val prompt: String,
     val text: String, val status: String, val at: Long, val startedAt: Long = at, val seq: Long = 0,
-    val turnId: String = "", val revision: String = "", val artifacts: List<Artifact> = emptyList()) {
+    val turnId: String = "", val revision: String = "", val artifacts: List<Artifact> = emptyList(),
+    val images: List<String> = emptyList()) {
     val desktopPending get() = status == "queued" || status == "tracking"
     val inFlight get() = desktopPending || status == "running" || status == "sending"
     val unfinished get() = inFlight || status == "question"
@@ -155,7 +163,7 @@ data class Task(val id: String, val target: String, val session: String, val tit
             o.getString("title"), o.getString("prompt"), o.getString("text"), taskStatus(o), o.getLong("at"), o.optLong("startedAt", o.getLong("at")),
             o.optLong("seq"), o.optString("turnId"), o.optString("revision"),
             o.optJSONArray("artifacts")?.mapRows { Artifact(it.getString("key"), it.getString("name"),
-                it.getLong("size"), it.getLong("at")) }.orEmpty())
+                it.getLong("size"), it.getLong("at")) }.orEmpty(), o.imageKeys())
     }
 }
 data class Pc(val endpoint: Endpoint, val status: String = "正在连接", val online: Boolean = false, val code: String = "",
@@ -166,7 +174,8 @@ data class Pc(val endpoint: Endpoint, val status: String = "正在连接", val o
     val features: Set<String> = emptySet(), val sequence: Long = 0, val replaying: Boolean = false,
     val via: String = "", val rtt: Long = 0, val mode: RouteMode = RouteMode.AUTO,
     val offlineSince: Long = System.currentTimeMillis(), val busySince: Map<String,Long> = emptyMap(),
-    val version: String = "", val maintenance: String = "", val lastOnline: Long = 0, val serverName: String = endpoint.name, val lanes: List<JobLane> = emptyList()) {
+    val version: String = "", val maintenance: String = "", val lastOnline: Long = 0, val serverName: String = endpoint.name, val lanes: List<JobLane> = emptyList(),
+    val clearedIssues: Set<String> = emptySet()) {
     val connectionLabel get() = if (!online || via.isEmpty()) status
         else via + "在线" + if (rtt > 0) " · " + rtt + " ms" else ""
     // Cached views are for reading only. A new connection must confirm each target.
@@ -191,7 +200,7 @@ data class Pc(val endpoint: Endpoint, val status: String = "正在连接", val o
         }
         "outbox" -> copy(lanes = m.getJSONArray("lanes").mapRows { row ->
             JobLane(row.getString("target"), row.getString("session"), row.getString("version"),
-                row.getJSONArray("items").mapRows { PendingJob(it.getString("id"), it.getString("text")) }, row.optString("title"))
+                row.getJSONArray("items").mapRows { PendingJob(it.getString("id"), it.getString("text")) }, row.optString("title"), row.optString("reason"))
         })
         "maintenanceState" -> copy(maintenance = m.getString("text"))
         "routes" -> copy(endpoint = endpoint.withRoutes(m.getJSONObject("routes")))
@@ -249,7 +258,26 @@ internal fun retainTasks(tasks: List<Task>): List<Task> {
     return tasks.sortedByDescending { it.at }.filter { it.unfinished || ++finished <= 200 }
 }
 
-internal data class ActivityState(val task: Task?, val state: String) {
+// Acknowledgements belong to one PC on this phone. Never change the receipt,
+// queue state or desktop task. A new attempt in the same chat must still alert.
+private fun issueFingerprint(vararg parts: String) = pinOf(parts.joinToString("\u0000").toByteArray())
+
+internal fun Task.issueKey(): String? = when {
+    status !in issueStates -> null
+    // A desktop failure may arrive in a view before the task receipt.
+    status == "executionFailed" && turnId.isNotBlank() -> issueFingerprint("turn",target,session,turnId)
+    else -> issueFingerprint("task",target,session,id,status,at.toString())
+}
+
+private fun Turn.issueKey() = if (turnId.isNotBlank()) issueFingerprint("turn",target,draftScope,turnId)
+    else issueFingerprint("view",target,draftScope,revision,startedAt.toString())
+
+internal fun Pc.clearIssue(key: String): Pc {
+    if (key in clearedIssues || !key.isFingerprint()) return this
+    return copy(clearedIssues = (listOf(key) + clearedIssues).take(512).toSet())
+}
+
+internal data class ActivityState(val task: Task?, val state: String, val issueKey: String? = null) {
     val pending get() = state == "question"
     val busy get() = state == "sending" || state == "running" || state == "queued" || state == "tracking"
     val problem get() = state in issueStates
@@ -259,6 +287,7 @@ internal data class ActivityState(val task: Task?, val state: String) {
         "readonly" -> "只读"
         "idle" -> "空闲"
         "answered" -> "已回复"
+        "handled" -> "已处理"
         "failed" -> if (task?.status == "failed") "发送失败" else "执行失败"
         else -> statusText(state)
     }
@@ -280,5 +309,7 @@ internal fun Pc.activity(turn: Turn): ActivityState {
         turn.text.isNotBlank() || turn.state == "done" -> "answered"
         else -> "idle"
     }
-    return ActivityState(task, state)
+    if (state !in issueStates) return ActivityState(task, state)
+    val key = task?.issueKey() ?: turn.issueKey()
+    return if (key in clearedIssues) ActivityState(task, "handled") else ActivityState(task, state, key)
 }

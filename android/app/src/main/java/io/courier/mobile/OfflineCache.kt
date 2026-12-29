@@ -24,7 +24,7 @@ internal object SnapshotCodec {
                 turns.put(obj("target" to t.target, "title" to t.title, "session" to t.session, "revision" to "",
                     "prompt" to t.prompt, "text" to t.text, "question" to t.question, "choices" to JSONArray(),
                     "busy" to false, "stop" to false, "submit" to false, "readOnly" to true,
-                    "turnId" to t.turnId, "startedAt" to t.startedAt, "finishedAt" to t.finishedAt, "projectKey" to t.projectKey))
+                    "images" to JSONArray(t.images), "turnId" to t.turnId, "startedAt" to t.startedAt, "finishedAt" to t.finishedAt, "projectKey" to t.projectKey))
             }
         }
         val root = obj("v" to 1, "savedAt" to now, "windows" to windows, "turns" to turns, "tasks" to tasks)
@@ -33,7 +33,7 @@ internal object SnapshotCodec {
         for (t in pc.tasks.sortedByDescending { it.unfinished }) {
             val row = obj("id" to t.id, "target" to t.target, "session" to t.session, "title" to t.title,
                 "prompt" to t.prompt, "text" to t.text, "status" to t.status, "startedAt" to t.startedAt,
-                "at" to t.at, "seq" to t.seq, "turnId" to t.turnId,
+                "at" to t.at, "seq" to t.seq, "turnId" to t.turnId, "images" to JSONArray(t.images),
                 "artifacts" to JSONArray(t.artifacts.map { obj("name" to it.name, "size" to it.size, "at" to it.at, "key" to it.key) }))
             val size = row.toString().toByteArray().size + 1
             if (size > remaining) continue

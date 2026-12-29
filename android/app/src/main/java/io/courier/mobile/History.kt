@@ -14,14 +14,15 @@ import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.*
 import java.util.UUID
 
-data class PastTurn(val id: String, val at: Long, val prompt: String, val steps: String, val text: String, val finishedAt: Long)
+data class PastTurn(val id: String, val at: Long, val prompt: String, val steps: String, val text: String, val finishedAt: Long,
+    val images: List<String> = emptyList())
 
 // Codex may list a new turn before its first userMessage is persisted.
 // A live turn can therefore have a prompt even when the history page does not.
-internal fun PastTurn.hasContent() = prompt.isNotBlank() || steps.isNotBlank() || text.isNotBlank()
+internal fun PastTurn.hasContent() = prompt.isNotBlank() || steps.isNotBlank() || text.isNotBlank() || images.isNotEmpty()
 
-internal fun PastTurn.isCurrent(currentId: String, livePrompt: String, liveText: String): Boolean {
-    if (currentId.isNotBlank()) return id == currentId && (livePrompt.isNotBlank() || liveText.isNotBlank())
+internal fun PastTurn.isCurrent(currentId: String, livePrompt: String, liveText: String, liveImages: List<String> = emptyList()): Boolean {
+    if (currentId.isNotBlank()) return id == currentId && (livePrompt.isNotBlank() || liveText.isNotBlank() || liveImages.isNotEmpty())
     return livePrompt.isNotBlank() && prompt.trim() == livePrompt.trim() &&
         text.isNotBlank() && liveText.trimEnd().endsWith(text.trim())
 }
@@ -82,7 +83,7 @@ internal fun History(app: CourierApp, pc: Pc, turn: Turn, task: Task?, prompt: S
                     "target" to turn.target, "session" to turn.session, "cursor" to cursor))
                 check(msg.getString("target") == turn.target && msg.getString("session") == turn.session)
                 val page = msg.getJSONArray("rows").mapRows {
-                    PastTurn(it.getString("id"), it.optLong("at"), it.getString("prompt"), it.optString("steps"), it.getString("text"), it.optLong("finishedAt"))
+                    PastTurn(it.getString("id"), it.optLong("at"), it.getString("prompt"), it.optString("steps"), it.getString("text"), it.optLong("finishedAt"), it.imageKeys())
                 }
                 val merged = (page.asReversed().filter { it.hasContent() } + rows).distinctBy { it.id }
                 if (merged.size > rows.size && query.isNullOrBlank()) anchor.onPrepend()
@@ -102,8 +103,18 @@ internal fun History(app: CourierApp, pc: Pc, turn: Turn, task: Task?, prompt: S
         snapshotFlow { scroll.value == 0 && scroll.maxValue > 0 && scroll.isScrollInProgress }
             .collect { top -> if (top && rows.isNotEmpty() && error.isEmpty()) loadPage() }
     }
+    val reading = LocalReading.current
+    LaunchedEffect(reading?.earlier) {
+        if (reading != null && reading.earlier > 0 && more && !loading) loadPage()
+    }
+    LaunchedEffect(reading?.restoreId, loading, cursor, live) {
+        val saved = reading?.restoreId ?: return@LaunchedEffect
+        if (live && !loading && rows.isNotEmpty() && saved != turn.turnId && rows.none { it.id == saved }) {
+            if (more && error.isBlank()) { delay(450); loadPage() } else reading.restoreId = null
+        }
+    }
     val currentId = if (source == "tasks") task?.id.orEmpty() else turn.turnId
-    val current = rows.lastOrNull()?.takeIf { it.isCurrent(currentId, prompt, turn.text) }
+    val current = rows.lastOrNull()?.takeIf { it.isCurrent(currentId, prompt, turn.text, turn.images) }
     val requested = pc.tasks.find { it.id == ticket && it.target == turn.target && it.session == turn.draftScope }
     val nativeId = ticket.takeIf { it.startsWith("turn:") }?.removePrefix("turn:")
     val canSeek = requested != null || nativeId != null
@@ -150,21 +161,42 @@ internal fun History(app: CourierApp, pc: Pc, turn: Turn, task: Task?, prompt: S
     val filtered = rows.filter { it != current && (needle.isBlank() ||
         it.prompt.contains(needle, true) || it.text.contains(needle, true) || it.steps.contains(needle, true)) }
     if (needle.isNotBlank()) Label("匹配 " + filtered.size + " 条历史记录")
+    val attachments = remember(pc.tasks, turn.target, turn.session, rows, source) {
+        buildMap<String, Task> {
+            for (record in pc.tasks) {
+                if (record.target != turn.target || record.session != turn.session || (record.artifacts.isEmpty() && record.images.isEmpty())) continue
+                val matched = findHistoryRow(rows, source, record) ?: continue
+                if (matched.id !in this) put(matched.id, record)
+            }
+        }
+    }
     for (row in filtered) key(row.id) {
         val focus = row.id == highlight
-        Column(Modifier.fillMaxWidth().then(if (focus) Modifier.bringIntoViewRequester(jump).background(mint, rounded) else Modifier),
+        Column(Modifier.fillMaxWidth().readingMark(row.id).then(if (focus) Modifier.bringIntoViewRequester(jump).background(mint, rounded) else Modifier),
             verticalArrangement = Arrangement.spacedBy(6.dp)) {
             if (row.prompt.isNotBlank()) OutgoingMessage(row.prompt, row.at)
-            Steps(row.steps)
-            if (row.text.isNotBlank()) Column(Modifier.fillMaxWidth().background(Color.White, rounded).padding(14.dp)) {
-                Label("最终结果  " + messageTime(row.finishedAt), pine)
-                if (row.text.length <= 4000) Body(row.text)
-                else {
-                    var expanded by remember { mutableStateOf(false) }
-                    Body(if (expanded) row.text else row.text.take(1000) + "…")
-                    TextButton({ expanded = !expanded }) { Text(if (expanded) "收起" else "展开全文") }
+            val attachment = attachments[row.id]
+            var collapsed by remember(reading?.collapse, focus) { mutableStateOf(reading?.collapse == true && !focus) }
+            val pictures = (row.images + attachment?.images.orEmpty() + attachment?.imageArtifacts().orEmpty()).distinct()
+            if (row.steps.isNotBlank() || row.text.isNotBlank() || pictures.isNotEmpty()) {
+                if (collapsed || reading?.collapse == true)
+                    TextButton({ collapsed = !collapsed }) { Text(if (collapsed) "展开此轮" else "折叠此轮") }
+            }
+            if (!collapsed) {
+                Steps(row.steps)
+                if (row.text.isNotBlank() || pictures.isNotEmpty()) Column(
+                    Modifier.fillMaxWidth().background(Color.White, rounded).padding(16.dp)) {
+                    Label("最终结果  " + messageTime(row.finishedAt), pine)
+                    if (row.text.isNotBlank() && row.text.length <= 4000) Body(row.text, row.prompt)
+                    else if (row.text.length > 4000) {
+                        var expanded by remember { mutableStateOf(false) }
+                        Body(if (expanded) row.text else row.text.take(1000) + "…",row.prompt,row.text)
+                        TextButton({ expanded = !expanded }) { Text(if (expanded) "收起" else "展开全文") }
+                    }
+                    ReplyImages(app, pc, pictures)
                 }
             }
+            if (attachment != null) ArtifactCards(app, pc, attachment)
             HorizontalDivider(color = mint)
         }
     }

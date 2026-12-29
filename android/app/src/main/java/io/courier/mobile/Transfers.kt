@@ -1,0 +1,80 @@
+package io.courier.mobile
+
+import androidx.compose.foundation.layout.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.first
+import org.json.JSONObject
+import java.security.MessageDigest
+import java.util.UUID
+
+internal class LinkLost : IllegalStateException("电脑已断开，请重新尝试。")
+
+internal class TransferProgress(val pin: String, val name: String, val job: Job) {
+    var status by mutableStateOf("正在连接…")
+    var paused by mutableStateOf(false)
+}
+
+internal fun MessageDigest.hexDigest() = digest().joinToString("") { "%02x".format(it) }
+
+internal suspend fun <T> CourierApp.transfer(pin: String, id: String, name: String, block: suspend () -> T): T {
+    val item = TransferProgress(pin, name, currentCoroutineContext().job)
+    transfers[id] = item
+    try { return block() }
+    finally { transfers.remove(id) }
+}
+
+internal suspend fun CourierApp.fileBlock(pin: String, id: String, msg: JSONObject, resume: Boolean): JSONObject =
+    withContext(Dispatchers.Main.immediate) {
+        if (!resume) return@withContext request(pin, msg)
+        val item = transfers[id]
+        msg.put("transfer", id)
+        val deadline = android.os.SystemClock.elapsedRealtime() + 240000
+        while (true) {
+            if (item?.paused == true) withTimeout(deadline - android.os.SystemClock.elapsedRealtime()) {
+                snapshotFlow { item.paused }.first { !it }
+            }
+            if (pin !in pcs || android.os.SystemClock.elapsedRealtime() >= deadline) error("续传已过期，请重新传输。")
+            if (pcs[pin]?.online != true) {
+                item?.status = "等待重连后续传"
+                withTimeout(deadline - android.os.SystemClock.elapsedRealtime()) { snapshotFlow { pcs[pin] }.first { it == null || it.online } }
+            }
+            check("fileResume" in pcs[pin]?.features.orEmpty()) { "电脑端已变化，请重新传输。" }
+            try {
+                return@withContext request(pin, msg.put("id", UUID.randomUUID().toString()))
+            } catch (e: Exception) {
+                currentCoroutineContext().ensureActive()
+                if (pcs[pin]?.online == true && e !is LinkLost && e !is TimeoutCancellationException) throw e
+                item?.status = "等待断点续传"
+                delay(500)
+            }
+        }
+        @Suppress("UNREACHABLE_CODE") error("已中断")
+    }
+
+internal fun CourierApp.cancelFile(pin: String, id: String) {
+    if (pcs[pin]?.online == true) {
+        val cancel = obj("type" to "file", "op" to "cancel", "id" to id)
+        if ("fileResume" in pcs[pin]?.features.orEmpty()) cancel.put("transfer",id)
+        send(pin,cancel)
+    }
+}
+
+@Composable
+internal fun Transfers(app: CourierApp, pin: String? = null) {
+    for (item in app.transfers.values.filter { pin == null || pin == it.pin }) {
+        Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp), verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text(item.name, maxLines = 1)
+                Label(if (item.paused) "已暂停，请在 4 分钟内继续" else item.status)
+            }
+            if ("fileResume" in app.pcs[item.pin]?.features.orEmpty())
+                TextButton({ item.paused = !item.paused }) { Text(if (item.paused) "继续" else "暂停") }
+            TextButton({ item.job.cancel() }) { Text("取消", color = rust) }
+        }
+    }
+}

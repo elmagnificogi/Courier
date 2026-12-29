@@ -114,6 +114,16 @@ export class NativeCursor {
     return row ? this.history.page(row, cursor) : undefined;
   }
 
+  async archived(session: string): Promise<View | undefined> {
+    const row = (await this.history.list()).find(r => r.id === session);
+    if (!row) return;
+    const turn = await this.history.read(row);
+    return {target:this.info.target,session,title:row.title,readOnly:true,prompt:turn.prompt,text:turn.text,
+      turnId:turn.turnId ?? "", startedAt:turn.startedAt ?? 0, finishedAt:turn.finishedAt ?? 0,
+      revision:sha(row.id + turn.at),questionHint:"历史记录仅供查看。点「会话」可返回当前窗口。",
+      busy:false,stop:false,submit:false,question:"",choices:[]};
+  }
+
   async sessions() {
     const f=await this.inspect();
     const project=this.info.agentWindow ? "Cursor Agents" : this.history.project;
@@ -241,10 +251,14 @@ export class NativeCursor {
       // Let the control finish before deciding that the user switched chats.
       if (signal.aborted || this.closed) break;
       if (this.pending) continue;
-      if (view.minimized) {
+      // A newer turn can replace the visible one between polls. Resolve the
+      // pinned turn before handing tracking back to the background monitor.
+      const tab=activeTab(frame);
+      const displaced = tab === pinnedTab && view.session === session && turnId && turn?.turnId && turnId !== turn.turnId;
+      if (view.minimized || displaced) {
         if (session && turnId) {
           const row = (await this.history.list().catch(() => [])).find(r => r.id === session);
-          const snapshot = row && await this.history.read(row).catch(() => undefined);
+          const snapshot = row && await this.history.findTurn(row,turnId).catch(() => undefined);
           if (snapshot?.turnId === turnId) {
             if (snapshot.ended) return { text: snapshot.text, metadata: { turnId, stopped: !!snapshot.stopped, status: snapshot.failed ? "failed" : "delivered" } };
             if (snapshot.text && snapshot.text !== previous) {
@@ -253,11 +267,10 @@ export class NativeCursor {
             }
           }
         }
-        continue;
+        if (view.minimized) continue;
       }
       // Verify the original tab before accepting even the first progress event.
       // A repeated prompt ("继续") is not an identity.
-      const tab=activeTab(frame);
       if (tab && tab!==pinnedTab) {
         // Only the initial empty-to-first-tab transition may change identity.
         // An existing tab switch, even to another identical prompt, ends tracking.

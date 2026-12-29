@@ -45,4 +45,5 @@ export function startMobile() {
     }).finally(() => setTimeout(check, 5000).unref());
   };
   check();
+  return () => current?.idle() ?? true;
 }

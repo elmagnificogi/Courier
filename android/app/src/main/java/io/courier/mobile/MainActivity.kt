@@ -203,6 +203,7 @@ fun Home(app: CourierApp) {
                 }
             }
         }
+        Transfers(app)
         val canSearch = page != null && page != HomeTab.Computers && pcs.isNotEmpty()
         if (tabs.isNotEmpty()) Row(Modifier.fillMaxWidth().padding(horizontal = 18.dp), horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically) {
