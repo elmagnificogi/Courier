@@ -16,6 +16,9 @@ export class CursorDesktopRequired extends CursorNotSubmitted {}
 
 export interface NativeTab { key: string; title: string; selected: boolean }
 export interface CursorFrame {
+  reviewKey?: string;
+  formState?: string;
+  freeformGroups?: number[] | null; freeformGroup?: number; customAnswered?: number[];
   keyboardAvailable?: boolean;
   tabId?: string;
   messageKey?: string; editorKey?: string;
@@ -23,8 +26,10 @@ export interface CursorFrame {
   busy: boolean; stop: boolean; submit: boolean; freeform: boolean; selected: number[];
   available: boolean; minimized: boolean; hint: string; tabs: NativeTab[];
 }
-export type Operation = "read" | "choose" | "reply" | "submit" | "switch" | "new" | "stop" | "restore" | "send";
-export type CursorCall = (op: Operation, expected?: string, index?: number, text?: string, stoppedPrompt?: string) => Promise<CursorFrame>;
+export interface ReviewControl { action: "inspect" | "allowOnce" | "deny"; commandHash: string; key: string }
+export type Operation = "read" | "choose" | "reply" | "submit" | "switch" | "new" | "stop" | "restore" | "send" | "review";
+export type CursorCall = (op: Operation, expected?: string, index?: number, text?: string, stoppedPrompt?: string,
+  review?: ReviewControl, beforeWrite?: () => void) => Promise<CursorFrame>;
 
 async function compile() {
   const source = resolve("scripts/windows/CursorWindow.cs");
@@ -70,7 +75,7 @@ export class CursorUIA {
     return { child, responses };
   }
 
-  private request<T>(command: object): Promise<T> {
+  private request<T>(command: object, beforeWrite?: () => void): Promise<T> {
     const run = async () => {
       this.executable ??= compile().catch(error => { this.executable = undefined; throw error; });
       const exe = await this.executable;
@@ -80,6 +85,7 @@ export class CursorUIA {
       const sending = "op" in command && command.op === "send";
       const timer = setTimeout(() => worker.child.kill(), sending ? 15000 : 9000);
       try {
+        beforeWrite?.();
         worker.child.stdin.write(JSON.stringify(command) + "\n");
         const response = await worker.responses.next();
         if (response.done) throw new Error("Cursor 无障碍服务未响应，请检查电脑是否已解锁、Cursor 窗口是否可用。");
@@ -124,8 +130,8 @@ export class CursorUIA {
   }
 
   forWindow(target: string): CursorCall {
-    return (op, expected, index, text, stoppedPrompt) =>
-      this.request<CursorFrame>({ op, target, expected, index, text, stoppedPrompt });
+    return (op, expected, index, text, stoppedPrompt, review, beforeWrite) =>
+      this.request<CursorFrame>({ op, target, expected, index, text, stoppedPrompt, review }, beforeWrite);
   }
 
   close() { this.closed = true; this.worker?.child.kill(); }

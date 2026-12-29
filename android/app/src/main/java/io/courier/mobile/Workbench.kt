@@ -115,7 +115,7 @@ fun dashboard(pc: Pc): List<DeskRow> {
 }
 
 enum class DeskFilter(val label: String) {
-    All("全部"), Questions("待回答"), Running("进行中"), Problems("异常");
+    All("全部"), Questions("待处理"), Running("进行中"), Problems("异常");
     fun accepts(row: DeskRow) = when (this) {
         All -> true
         Questions -> row.rank == 0

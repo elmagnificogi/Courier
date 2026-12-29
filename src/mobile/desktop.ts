@@ -1,4 +1,5 @@
 import { BaseCdpClient, ClientDomains } from "../cdp/BaseCdpClient";
+import { setTimeout as delay } from "node:timers/promises";
 import { conflictingIde, usablePage } from "../cdp/AutoIde";
 import { DesktopSessions, sessionExpression, SessionRow } from "../cdp/desktopSessions";
 import { DesktopTurn, turnExpression } from "../cdp/desktopTurn";
@@ -10,6 +11,7 @@ import { config, ideDebugUrl } from "../config";
 import { TextSecurityGuard } from "../security/TextSecurityGuard";
 import { SendPromptOptions } from "../types";
 import { sha } from "./store";
+import { validAnswer } from "./codexQuestions";
 
 type Ide = "cursor" | "codex";
 export interface WindowInfo { target: string; ide: Ide; title: string; agentWindow?: boolean }
@@ -40,6 +42,9 @@ export interface View {
   busy: boolean; stop: boolean; stopped?: boolean; failed?: boolean; question: string; choices: string[]; submit: boolean;
   asyncQuestion?: boolean; questionHidden?: boolean; questionHint?: string;
   selected?: number[]; freeform?: boolean; readOnly?: boolean; minimized?: boolean;
+  freeformGroups?: number[]; customAnswered?: number[]; freeformGroup?: number;
+  cursorApproval?: boolean;
+  codexApproval?: boolean;
 }
 const clean = (value: string) => TextSecurityGuard.sanitizeOutbound(value).slice(0, 96000);
 const stale = "当前窗口、会话或提问已经变化，请刷新后再操作。";
@@ -61,7 +66,7 @@ export async function listWindows() {
 }
 
 // Only address a single visible question. No generic dialog clicks, shell approvals or arbitrary selectors.
-function controlsExpression(action?: { index: number; question: string; choices: string[] }) {
+export function controlsExpression(action?: { index: number; question: string; choices: string[]; reply?: string }) {
   return String.raw`(() => {
     const action = ${JSON.stringify(action ?? null)};
     const visible = e => e && !e.closest('[aria-hidden="true"],[hidden],[inert],[data-app-shell-active-page="false"]') &&
@@ -74,19 +79,42 @@ function controlsExpression(action?: { index: number; question: string; choices:
       if (stops.length !== 1) return false;
       stops[0].click(); return true;
     }
+    const blocked = 'nav,aside,[role="menu"],[role="alertdialog"],[data-testid*="approval" i],[data-testid*="permission" i],[data-is-secret="true"]';
     const groups = all(document,'[data-testid*="question"] [role="radiogroup"],[data-testid*="user-input-question"],[data-testid*="question-options"]')
-      .filter(e=>!e.closest('nav,aside,[role="menu"],[data-testid*="approval"],[data-testid*="permission"]'));
-    const group = groups.length === 1 ? groups[0] : null;
-    const form = group?.closest('form,[data-testid*="question"],[data-testid*="request-user-input"]') || group;
-    const items = group ? all(group, '[role="radio"],label:has(input[type="radio"]),[data-testid*="question-option"]')
-      .filter(e=>!e.querySelector('[role="radio"]')) : [];
+      .filter(e=>!e.closest(blocked));
+    // A single card can wrap one radiogroup. Never infer a target across sibling questions.
+    const group = groups.find(e=>groups.every(n=>e===n || n.contains(e))) || null;
+    const form = group?.closest('[data-testid*="user-input-question"],[data-testid*="request-user-input"]') ||
+      group?.closest('[data-testid*="question"]') || group;
+    const safe = form && !form.closest(blocked) && !form.querySelector('input[type="password"],[autocomplete*="password"],[autocomplete="one-time-code"],[data-is-secret="true"]');
+    const fields = safe ? all(form,'textarea,input:not([type]),input[type="text"]') : [];
+    const field = fields.length === 1 && !fields[0].readOnly && !fields[0].closest(blocked) &&
+      fields[0].getAttribute("aria-readonly")!=="true" &&
+      fields[0].closest('[data-testid*="freeform"],[data-testid*="question-answer"],[data-testid*="user-input-question"],[data-testid*="request-user-input"]') &&
+      !fields[0].closest('[data-testid*="composer"],[role="search"],[contenteditable="true"]') ? fields[0] : null;
+    const items = safe ? all(group, '[role="radio"],label:has(input[type="radio"]),[data-testid*="question-option"]')
+      .filter(e=>!e.closest(blocked) && !e.querySelector('[role="radio"]')) : [];
     const choices = items.map(e=>label(e).slice(0,300));
-    const question = group && choices.length ? String(form.innerText || group.getAttribute('aria-label') || '').trim().slice(0,2000) : '';
-    const submit = question ? all(form,'button').filter(e=>/^(submit|continue|next|提交|继续|下一步|确认选择)$/i.test(label(e))) : [];
+    const question = safe && (choices.length || field) ? String(form.innerText || group.getAttribute('aria-label') || '').trim().slice(0,2000) : '';
+    const submit = question ? all(form,'button').filter(e=>!e.closest(blocked) && /^(submit|continue|next|提交|继续|下一步|确认选择)$/i.test(label(e))) : [];
     const selected = items.flatMap((el,i) => el.getAttribute("aria-checked")==="true" ||
       el.querySelector('input[type="radio"]:checked') ? [i] : []);
-    if (!action) return { question, choices, selected, submit:submit.length===1, stop:stops.length===1 };
+    const filled = !!field && field.value.length>0;
+    if (!action) return { question, choices, selected, submit:submit.length===1, stop:stops.length===1,
+      freeform:!!(question && field && !filled), customAnswered:filled && field.value.trim() ? [1] : [] };
     if (!question || question !== action.question || JSON.stringify(choices)!==JSON.stringify(action.choices)) return false;
+    if (action.index===-3) {
+      if (!field || filled || !action.reply?.trim() || (field.maxLength>=0 && action.reply.length>field.maxLength) ||
+          (field.tagName==='INPUT' && /[\r\n]/.test(action.reply))) return false;
+      const proto = field.tagName==='TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+      const setter = Object.getOwnPropertyDescriptor(proto,'value')?.set;
+      if (!setter) return false;
+      setter.call(field,action.reply);
+      field.dispatchEvent(new Event('input',{bubbles:true}));
+      // Controlled components can revert a write on the next render. Never submit or retry it.
+      return new Promise(resolve=>setTimeout(()=>resolve(field.isConnected && form.contains(field) && visible(field) &&
+        (field.tagName==='TEXTAREA'||field.type==='text') && field.value===action.reply),120));
+    }
     const el = action.index===-2 && submit.length===1 ? submit[0] : items[action.index];
     if (!el || el.type==='submit' && action.index!==-2) return false;
     el.click(); return true;
@@ -120,7 +148,7 @@ export class Desktop {
     const [turn, sessions, controls] = await Promise.all([
       this.cdp.evaluateJson<DesktopTurn>(client, turnExpression(this.ide, selector)),
       this.cdp.evaluateJson<SessionRow[]>(client, sessionExpression(this.ide, undefined, false)),
-      this.cdp.evaluateJson<Pick<View, "choices" | "question" | "stop" | "submit" | "selected">>(client, controlsExpression())
+      this.cdp.evaluateJson<Pick<View, "choices" | "question" | "stop" | "submit" | "selected" | "freeform" | "customAnswered">>(client, controlsExpression())
     ]);
     if (!turn || !sessions || !controls) throw new Error("当前窗口暂时无法读取。");
     const active = sessions.filter(row => row.selected);
@@ -144,9 +172,23 @@ export class Desktop {
     return current;
   }
 
-  async control(revision: string, index: number) {
+  async control(revision: string, index: number, reply?: string): Promise<string | void> {
     return this.read(async client => {
-      const { question, choices } = await this.verify(client, revision, false);
+      const { question, choices, freeform, customAnswered } = await this.verify(client, revision, false);
+      if (index === -3) {
+        const answer = reply?.trim();
+        if (!freeform || !validAnswer(answer)) throw new Error("该问题暂时无法填写此答案。");
+        if (customAnswered?.length) throw new Error("原窗口已有自填答案，未覆盖。");
+        // BaseCdpClient logs failing expressions. Never log a user's free-text answer.
+        const expression = controlsExpression({ index, question, choices, reply: answer });
+        const result = await Promise.race([
+          client.Runtime.evaluate({ expression, returnByValue: true, awaitPromise: true }).catch(() => null),
+          delay(8000, null, { ref: false })
+        ]);
+        if (result?.exceptionDetails || result?.result?.value !== true)
+          throw new Error("未确认自填答案已写入，未自动提交。");
+        return "已填写，请核对后点「提交选择」。";
+      }
       if (!await this.cdp.evaluateJson(client, controlsExpression({ index, question, choices }))) throw new Error(stale);
     });
   }

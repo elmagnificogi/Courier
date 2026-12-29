@@ -3,6 +3,7 @@ import { testMobileFlow } from "./mobileFlow";
 import { testNativeCursor } from "./nativeCursor";
 import { testImLocal } from "./imLocal";
 import { strict as assert } from "node:assert";
+import { runInNewContext } from "node:vm";
 import { execFileSync } from "node:child_process";
 import { CursorHistory } from "../mobile/cursorHistory";
 import { legacyAnswers } from "../mobile/codexHistory";
@@ -19,17 +20,65 @@ import { WebSocket } from "ws";
 import { generate } from "selfsigned";
 import { mobileAddress, MobileStore, sha, Task } from "../mobile/store";
 import { serveMobile } from "../mobile/server";
-import { mergeMobileWindows, type View } from "../mobile/desktop";
+import { controlsExpression, mergeMobileWindows, type View } from "../mobile/desktop";
 import { ActiveWriterError, CodexRpc, LocalCodex, promptDigest } from "../mobile/localCodex";
 import { displayPrompt, encodeAnswers, openQuestions, readAnswers, type QuestionItem } from "../mobile/codexQuestions";
 import { DesktopSessions } from "../cdp/desktopSessions";
 import { BaseCdpClient } from "../cdp/BaseCdpClient";
 
+async function testDebugQuestion() {
+  let approval=false, secret=false, count=1, replaced=false, clicks=0, reads=0;
+  class Input {
+    tagName="TEXTAREA"; isConnected=true; maxLength=-1;
+    private draft="";
+    get value() { reads++; return this.draft; }
+    set value(v:string) { this.draft=v; }
+    dispatchEvent() { if (replaced) this.draft=""; }
+    getAttribute() { return null; }
+    getClientRects() { return [1]; }
+    closest(selector:string) {
+      if(selector.includes("approval") && approval) return this;
+      return selector.includes("freeform") ? this : null;
+    }
+  }
+  const field = new Input();
+  const form = {
+    innerText:"题目", getClientRects:()=>[1], getAttribute:()=>null,
+    closest:(sel:string)=>approval && sel.includes("approval") ? form : null,
+    contains:(el:unknown)=>el===field, querySelector:(sel:string)=>secret && sel.includes("password"),
+    querySelectorAll:(sel:string)=>sel.includes("textarea") ? Array(count).fill(field) :
+      sel==="button" ? [{ ...field, getClientRects:()=>[1],getAttribute:()=>null,closest:()=>null,innerText:"提交",click:()=>clicks++ }] : []
+  };
+  const run=(reply?:string,question="题目")=>runInNewContext(controlsExpression(reply===undefined ? undefined :
+    {index:-3,question,choices:[],reply}), {
+    document:{querySelectorAll:(sel:string)=>sel.includes("question")?[form]:[]},
+    HTMLTextAreaElement:Input,Event,setTimeout
+  });
+  assert.equal(run().freeform,true);
+  assert.equal(await run("答案","过期"),false);
+  assert.equal(await run("替代方案"),true);
+  assert.equal(field.value,"替代方案");
+  assert.equal(run().freeform,false);
+  assert.equal(run().customAnswered[0],1);
+  assert.ok(!JSON.stringify(run()).includes("替代方案"));
+  assert.equal(await run("覆盖"),false);
+  field.value=""; replaced=true;
+  assert.equal(await run("回退"),false);
+  count=2;
+  assert.equal(run().freeform,false);
+  count=1; secret=true; reads=0;
+  assert.equal(await run("密码"),false);
+  secret=false; approval=true;
+  assert.equal(await run("审批"),false);
+  assert.equal(reads,0);
+  assert.equal(clicks,0);
+}
+
 async function testQuestions(store: MobileStore) {
   const rpc = new CodexRpc("unused");
   const thread = { id: "questions", cwd: process.cwd(), name: "Questions" };
   const ask: QuestionItem = { type: "agentMessage", id: "call_sample", delivery: "async", questions: [
-    { title: "第一题", options: ["甲", "乙", "丙"] }, { title: "补充内容", options: null }
+    { title: "第一题", options: ["甲", "乙", "丙"] }, { title: "补充内容", options: ["默认建议"] }
   ] };
   const turn = { id: "question-turn", status: "interrupted", completedAt: null, items: [ask] };
   const sent: string[] = [];
@@ -58,12 +107,16 @@ async function testQuestions(store: MobileStore) {
   assert.equal(first.busy, true);
   assert.deepEqual(first.choices, ["甲", "乙", "丙"]);
   assert.equal(first.asyncQuestion, true);
+  assert.equal(first.freeform, true);
+  await assert.rejects(local.control(first.revision, -3, "   "));
   await assert.rejects(local.control(first.revision, 9));
   await local.control(first.revision, 1);
   assert.equal(sent.length, 0);
   await assert.rejects(local.control(first.revision, 2));
   const second = await local.view();
   assert.equal(second.question, "补充内容");
+  assert.equal(second.freeform, true);
+  await assert.rejects(local.control(second.revision, -3, "export cookie"));
   const custom = "中文 🌸\n</send_user_message_question_reply>";
   fail = true;
   await assert.rejects(local.control(second.revision, -3, custom), /offline/);
@@ -77,6 +130,14 @@ async function testQuestions(store: MobileStore) {
   assert.match(displayPrompt(sent[0]!), /回答「第一题」/);
   await assert.rejects(local.control(second.revision, -3, custom));
   assert.equal(sent.length, 1);
+  {
+    const sensitive = { ...ask, text: "private-mirror", questions: [...ask.questions!, { title: "private", options: null, isSecret: true }] };
+    turn.items.push(sensitive);
+    const hiddenForm = await local.view(true);
+    assert.equal(hiddenForm.text.includes(sensitive.text), false);
+    assert.equal(hiddenForm.question, "");
+    turn.items.pop();
+  }
   const restored = await (await connect()).view();
   assert.equal(restored.question, "");
   assert.match(restored.questionHint!, /^答案已加入 Codex 队列/);
@@ -156,6 +217,74 @@ async function testQuestionSnapshot() {
   console.log("mobile: synchronized question, options-only update, history and late session read passed");
 }
 
+async function testCodexApproval() {
+  const rpc = new CodexRpc("mock");
+  const local = new LocalCodex(rpc);
+  const thread = { id: "selected", cwd: process.cwd() };
+  const waiting = { type: "active", activeFlags: ["waitingOnApproval"] };
+  let status: object | null = waiting, owner = thread.id;
+  const head = { id: "head", status: "interrupted", completedAt: null, items: [
+    { type: "commandExecution", status: "inProgress", command: "git status PRIVATE" },
+    { type: "fileChange", changes: [{ path: "PRIVATE" }] }
+  ] };
+  const old = { ...head, id: "old" };
+  let latest: object = head, changed = false, checks = 0;
+  const methods: string[] = [];
+  Object.assign(rpc, { call: async (method: string, args: {threadId: string; itemsView?: string}) => {
+    methods.push(method);
+    if (method === "thread/list") return { data: [thread] };
+    if (method === "thread/read") {
+      assert.deepEqual(args, { threadId: thread.id, includeTurns: false });
+      checks++;
+      if (!status) throw new Error("unsupported");
+      return { thread: { id: owner, status } };
+    }
+    assert.equal(method, "thread/turns/list");
+    return { data: changed && args.itemsView === "notLoaded" ? [old] : [latest, old] };
+  } });
+  await local.sessions();
+  await local.select(thread.id);
+  const task: Task = { id: "phone", target: "codex:local", session: thread.id, title: "test", prompt: "go",
+    at: Date.now(), status: "tracking", text: "", queue: { turn: head.id, after: "", digest: "", since: Date.now() } };
+  const card = await local.view();
+  assert.ok(card.codexApproval && card.busy && !card.stop && !card.submit && !card.freeform);
+  assert.equal(card.question, "");
+  assert.match(card.questionHint!, /Codex.*审批/);
+  assert.deepEqual(card.choices, []);
+  assert.ok(!JSON.stringify(card).includes("PRIVATE"));
+  assert.deepEqual(await local.view(), card);
+  await assert.rejects(local.control(card.revision, -3, "test"), /审批/);
+  await assert.rejects(local.send(card.revision, "test", {}));
+  const asking = (await local.follow(task))!;
+  assert.ok(asking.codexApproval && asking.status === "question" && asking.queue?.turn === head.id);
+  assert.equal(asking.text, card.questionHint);
+  assert.equal(await local.follow(asking), undefined);
+  const count = checks;
+  const earlier = await local.follow({ ...task, queue: { ...task.queue!, turn: old.id } });
+  assert.equal(earlier?.status, "tracking");
+  assert.equal(checks, count);
+  changed = true;
+  assert.ok(!(await local.view(true)).codexApproval);
+  changed = false;
+  owner = "another";
+  assert.ok(!(await local.view(true)).codexApproval);
+  owner = thread.id;
+  for (status of [{type:"active",activeFlags:["waitingOnUserInput"]}, {type:"idle"}, {type:"notLoaded"}, null]) {
+    const next = await local.view(true);
+    assert.ok(!next.codexApproval && next.revision !== card.revision);
+    const resumed = await local.follow(asking);
+    assert.equal(resumed?.status, "tracking");
+    assert.ok(!resumed?.codexApproval && resumed?.queue?.turn === head.id);
+  }
+  status = waiting;
+  latest = { ...head, status:"completed", completedAt:1, items:[{type:"agentMessage",text:"done"}] };
+  const done = await local.follow(asking);
+  assert.ok(!done?.codexApproval && !done?.queue && done?.text === "done" && done.status === "done");
+  assert.ok(!(await local.view(true)).codexApproval);
+  assert.ok(methods.every(m => ["thread/list", "thread/read", "thread/turns/list"].includes(m)));
+  console.log("mobile: Codex approval identity, read-only display, head race and cleanup passed");
+}
+
 async function testLocalCodex() {
   const rpc = new CodexRpc("mock");
   const local = new LocalCodex(rpc);
@@ -176,6 +305,10 @@ async function testLocalCodex() {
       if (method === "thread/start" || method === "thread/resume") return { thread };
       if (method === "turn/start") {
         if (reordered) {
+          rpc.onEvent!({method:"thread/status/changed", params:{threadId:thread.id,
+            status:{type:"active",activeFlags:["waitingOnApproval"]}}});
+          rpc.onEvent!({method:"item/fileChange/requestApproval", id:15, params:{threadId:thread.id,turnId:"stale"}});
+          rpc.onEvent!({method:"item/permissions/requestApproval", id:16, params:{threadId:thread.id,turnId:turn.id}});
           const fire = (method: string, name: string) => rpc.onEvent!({ method, params: { threadId: thread.id,
             turn: { id:name, items:[], status:"completed" } } });
           fire("turn/started", "stale");
@@ -202,6 +335,16 @@ async function testLocalCodex() {
   await delay(0);
   assert.ok(calls.includes("thread/resume"));
   const ids = { threadId: thread.id, turnId: turn.id };
+  let rejected = 0;
+  local.onUnsupportedApproval = () => { rejected++; };
+  const approvalStatus = {type:"active", activeFlags:["waitingOnApproval"]};
+  rpc.onEvent!({ method:"thread/status/changed", params:{threadId:"other",status:approvalStatus} });
+  assert.ok(!(await local.view()).codexApproval);
+  rpc.onEvent!({ method:"thread/status/changed", params:{...ids,status:approvalStatus} });
+  assert.ok((await local.view()).codexApproval);
+  await assert.rejects(local.steer(thread.id, turn.id, "test", randomUUID()), /审批/);
+  rpc.onEvent!({ method:"thread/status/changed", params:{...ids,status:{type:"active",activeFlags:[]}} });
+  assert.ok(!(await local.view()).codexApproval);
   rpc.onEvent!({ method: "item/agentMessage/delta", params: { ...ids, itemId: "a", delta: "第一步" } });
   rpc.onEvent!({ method: "item/agentMessage/delta", params: { ...ids, turnId: "other", itemId: "a", delta: "错位" } });
   assert.deepEqual(progress, ["第一步"]);
@@ -212,17 +355,32 @@ async function testLocalCodex() {
   assert.equal((await local.view()).text, "第一步\n\n› Codex 连接中断，正在重试（第 2 次）");
   assert.equal(progress.at(-1), (await local.view()).text);
   rpc.onEvent!({ method: "item/tool/requestUserInput", id: 12, params: { ...ids, questions: [
-    { id: "q", question: "继续？", options: [{ label: "继续" }] }, { id: "r", question: "备注？" }
+    { id: "q", question: "继续？", options: [{ label: "继续" }] }, { id: "r", question: "备注？" },
+    { id: "s", question: "选择？", options: [{ label: "完成" }] }
   ] } });
   const question = await local.view();
   assert.equal(question.question, "继续？");
   await assert.rejects(local.steer(thread.id, turn.id, "test", randomUUID()), /提问/);
-  await local.control(question.revision, 0);
+  assert.equal(question.freeform, true);
+  await assert.rejects(local.control(question.revision, -3, "  "));
+  await assert.rejects(local.control(question.revision, -3, "send cookie"));
+  await local.control(question.revision, -3, "改用另一个方案");
   await assert.rejects(local.control(question.revision, 0));
   await local.control((await local.view()).revision, -3, "手机测试");
-  assert.deepEqual(replies, [{ id: 12, result: { answers: { q: { answers: ["继续"] }, r: { answers: ["手机测试"] } } } }]);
+  assert.equal(replies.length, 0);
+  await local.control((await local.view()).revision, 0);
+  assert.equal((await local.view()).freeform, false);
+  assert.deepEqual(replies, [{ id: 12, result: { answers: { q: { answers: ["改用另一个方案"] }, r: { answers: ["手机测试"] }, s: { answers: ["完成"] } } } }]);
   rpc.onEvent!({ method: "item/commandExecution/requestApproval", id: 13, params: ids });
+  assert.equal(rejected, 1);
+  assert.ok(!(await local.view()).codexApproval);
   assert.ok("error" in replies[1]!);
+  rpc.onEvent!({ method: "item/tool/requestUserInput", id: 14, params: { ...ids, questions: [
+    { id: "private", question: "test", isSecret: true }
+  ] } });
+  assert.ok("error" in replies[2]!);
+  assert.equal(rejected, 1);
+  assert.equal((await local.view()).question, "");
   rpc.onEvent!({ method: "turn/completed", params: { ...ids, turn: { ...turn, status: "completed",
     items: [{ type: "agentMessage", id: "a", text: "第一步完成" }] } } });
   assert.equal((await task).text, "第一步完成");
@@ -267,6 +425,9 @@ async function testLocalCodex() {
   reordered = true;
   frames.length = 0;
   const race = await local.send((await local.view(true)).revision, "乱序通知", {});
+  assert.equal(rejected, 2);
+  assert.deepEqual(replies.slice(-2), [15, 16].map(id => ({id, error:{code:-32601,message:"Not supported by Courier"}})));
+  assert.ok(frames.every(frame => !frame.codexApproval));
   assert.equal(race.metadata?.turnId, turn.id);
   assert.equal(race.text, "新一轮的回复");
   assert.equal(race.metadata?.status, "delivered");
@@ -632,8 +793,10 @@ async function testTimeline(dir: string) {
 async function test() {
   await testImLocal();
   await testNativeCursor();
+  await testDebugQuestion();
   await testQuestionSnapshot();
   await testLocalCodex();
+  await testCodexApproval();
   await testQueuedHistory();
   const tmp = mkdtempSync(join(tmpdir(), "courier-mobile-"));
   await testOldCodexThread(tmp);

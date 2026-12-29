@@ -107,7 +107,8 @@ export function localLabel(info: WindowInfo) {
 function questionText(view: View) {
   const choices = view.choices.map((choice, i) => (i + 1) + ". " + choice + (view.selected?.includes(i) ? " ✓" : ""));
   const hints = [choices.length ? "/pick 1 选择第 1 项" : "",
-    view.freeform || view.target === "codex:local" ? "/answer 内容 自填回答" : "",
+    view.freeformGroup ? "/answer 内容 自填第 " + view.freeformGroup + " 题" :
+      view.freeform || view.target === "codex:local" ? "/answer 内容 自填回答" : "",
     view.submit ? "选好后发 /submit 提交" : ""].filter(Boolean);
   return clean([view.question, ...choices, hints.join("，")].join("\n"));
 }

@@ -47,10 +47,10 @@ export function resultStatus(_text: string, meta?: BridgeResponse["metadata"]): 
 
 export type ViewState = "idle" | "readonly" | "running" | "question" | "stopped" | "failed" | "done";
 
-export function viewState(view: { readOnly?: boolean; question: string; busy: boolean; text: string;
+export function viewState(view: { readOnly?: boolean; question: string; codexApproval?: boolean; busy: boolean; text: string;
   stopped?: boolean; failed?: boolean }): ViewState {
   if (view.readOnly) return "readonly";
-  if (view.question.trim()) return "question";
+  if (view.codexApproval || view.question.trim()) return "question";
   if (view.busy) return "running";
   if (view.failed) return "failed";
   if (view.stopped) return "stopped";

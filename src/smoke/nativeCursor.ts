@@ -1,8 +1,15 @@
 import { strict as assert } from "node:assert";
+import { DatabaseSync } from "node:sqlite";
+import { randomUUID } from "node:crypto";
+import { CursorReviews, cursorReviewCommand } from "../mobile/cursorReview";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { approvalNotice, cursorApprovalView, pendingCursorInput } from "../mobile/cursorPending";
 import { NativeCursor } from "../mobile/nativeCursor";
 import { CursorHistory, readTranscript } from "../mobile/cursorHistory";
 import { CursorDesktopRequired, CursorNotSubmitted, type CursorCall, type CursorFrame } from "../mobile/cursorUIA";
-import { sha, type Task } from "../mobile/store";
+import { MobileStore, recoveryTask, sha, type Task } from "../mobile/store";
 
 async function testCursorBinding() {
   // One transcript per tab, both containing the same command. Neither progress
@@ -79,7 +86,7 @@ async function testAgentDelivery() {
 }
 
 async function testCursorReceipt() {
-  await Promise.all(["late", "empty", "cleared", "steps"].map(async scenario => {
+  await Promise.all(["late", "empty", "cleared", "steps", "approval"].map(async scenario => {
     const history = new CursorHistory("demo - Cursor");
     let sends = 0, reads = 0;
     let frame: CursorFrame = {
@@ -89,7 +96,7 @@ async function testCursorReceipt() {
     };
     history.list = async () => [{ id:"history-A", title:frame.tab, file:"", time:1 }];
     history.read = async () => ({
-      turnId: sends ? "new" : "old", prompt:frame.prompt, at:Date.now(), ended:!frame.busy, failed:false,
+      turnId: sends ? "new" : "old", prompt:frame.prompt, at:Date.now(), ended:!frame.busy && (scenario!=="approval" || reads>5), failed:false,
       text: sends && scenario === "steps" ? "› 读取文件" : frame.text,
       ...(sends && scenario === "steps" ? { stepsOnly:true as const } : {})
     });
@@ -99,14 +106,17 @@ async function testCursorReceipt() {
         reads++;
         const busy = scenario === "cleared" && reads === 1;
         frame = { ...frame, stamp:sha(String(reads)), busy, prompt:"继续",
-          text: (busy || ((scenario === "late" || scenario === "steps") && reads > 1)) ? "晚到的回复" : "" };
+          text: scenario==="approval" ? (reads>5?"晚到的回复":"未完成") :
+            (busy || ((scenario === "late" || scenario === "steps") && reads > 1)) ? "晚到的回复" : "" };
       }
       return frame;
     }, history);
     const events: string[] = [];
     const result = await agent.send((await agent.view()).revision,"继续",{
+      waitingForApproval: (session,turn) => scenario==="approval" && session==="history-A" && turn.turnId==="new" && !turn.ended,
       onProgress: event => { events.push(event.display || event.text); }
     });
+    if(scenario==="approval")assert.deepEqual(events,["晚到的回复"]);
     agent.close();
     assert.equal(sends, 1);
     assert.equal(result.metadata?.turnId, "new");
@@ -170,7 +180,192 @@ async function testLockedCursor() {
   console.log("mobile: locked Cursor direct delivery, verified unlock, stale window, cancellation and no replay passed");
 }
 
+async function testPendingQuestion() {
+  const dir = mkdtempSync(join(tmpdir(), "courier-pending-"));
+  const folder = join(dir, "Cursor", "User", "globalStorage");
+  mkdirSync(folder, {recursive:true});
+  const db = new DatabaseSync(join(folder, "state.vscdb"));
+  try {
+    db.exec("CREATE TABLE cursorDiskKV(key TEXT PRIMARY KEY,value TEXT)");
+    const session = randomUUID(), now = Date.now();
+    const task: Task = {id:"task",session,turnId:"turn",target:"cursor:uia-test",startedAt:now,
+      at:now,status:"tracking",text:"",title:"test",prompt:"test"};
+    const latest = {turnId:"turn",prompt:"test",text:"",ended:false,failed:false,at:now,startedAt:now};
+    const put = (id:string, value:object) => db.prepare("INSERT OR REPLACE INTO cursorDiskKV VALUES(?,?)")
+      .run("bubbleId:" + session + ":" + id, JSON.stringify({createdAt:new Date(now).toISOString(),...value}));
+    const ask = (status:string) => put("ask",{type:2,toolFormerData:{name:"ask_question",status:"completed",
+      additionalData:{status}, params:JSON.stringify({private:"not for display",questions:[
+        {prompt:"First",options:[{label:"red"},{label:"green"}]}, {prompt:"Second",options:[{label:"small"}]}
+      ]})}});
+    put("user",{type:1,text:"test"});
+    ask("pending");
+    const input = pendingCursorInput(task,latest,dir);
+    assert.ok(input?.kind === "question");
+    const preview = input.text;
+    assert.ok(preview.includes("1. First") && preview.includes("2.1 small") && !preview.includes("not for display"));
+    assert.equal(pendingCursorInput(task,{...latest,ended:true},dir), undefined);
+    assert.equal(pendingCursorInput(task,{...latest,turnId:"other"},dir), undefined);
+    assert.equal(pendingCursorInput({...task,startedAt:now-61000},latest,dir), undefined);
+    ask("answered");
+    assert.equal(pendingCursorInput(task,latest,dir), undefined);
+    const review = (status:string, state="pending", tool="run_terminal_command_v2",autoApproved=false) =>
+      put("terminal",{type:2,toolFormerData:{name:tool,status:"loading", params:"private command",rawArgs:"private args",
+        additionalData:{status:state,blockReason:"private reason",reviewData:{status,autoApproved}}}});
+    review("Requested");
+    const approval=pendingCursorInput(task,latest,dir);
+    assert.ok(approval?.kind==="approval");
+    const saved={...task, status:"question" as const, cursorApproval:true, revision:approval.revision,
+      cursorProject:"demo",liveForm:true,text:approvalNotice};
+    const view={target:task.target,session,turnId:task.turnId!,title:"demo",prompt:"test",text:"private preview",
+      revision:"native",question:"",questionHint:"private hint",choices:["private choice"],selected:[0],
+      submit:true,freeform:true,freeformGroups:[1],freeformGroup:1,stop:true,busy:false};
+    const card=cursorApprovalView(view,saved);
+    assert.ok(card.busy && card.cursorApproval && !card.stop && !card.freeform && !card.submit &&
+      !card.choices.length && !card.selected?.length && !card.freeformGroups && !card.freeformGroup);
+    assert.equal(card.question,approvalNotice);
+    assert.notEqual(view.revision,card.revision);
+    assert.ok(!JSON.stringify([approval,card]).includes("private"));
+    for (const other of [{session:"elsewhere"},{target:"cursor:uia-b"},{turnId:"next"},{minimized:true},
+      {readOnly:true},{question:"Live question"}]) {
+      const original={...view,...other};
+      assert.equal(cursorApprovalView(original,saved),original);
+    }
+    const restored=recoveryTask(saved);
+    assert.ok(restored?.status==="tracking"&&!restored.cursorApproval&&!restored.text);
+    const store=new MobileStore(join(dir,"mobile-test"));
+    const beforeAppData=process.env.APPDATA;
+    process.env.APPDATA=dir;
+    try {
+      const command="git status\ngit diff", cwd="D:\\demo";
+      const prepare=(cmd=command,choices:string[]=[],id="one")=>put("terminal",{type:2,toolFormerData:{
+        name:"run_terminal_command_v2",toolCallId:id,status:"loading",params:JSON.stringify({command:cmd,cwd}),
+        additionalData:{status:"pending",reviewData:{status:"Requested",isShowingInput:false,
+          selectedAllowlistOptionIds:choices,autoApproved:false,selectedOption:"runOnce"}}}});
+      prepare();
+      const pin=sha("one"), second=sha("two"), channel={}, reviews=new CursorReviews(store);
+      for (const who of [pin,second]) {
+        const ticket=store.issue();
+        assert.ok(store.approve(ticket,store.claim(ticket,who,"test")!));
+        assert.ok(!store.canReviewCursor(who));
+      }
+      const history=new CursorHistory("demo - Cursor");
+      history.list=async()=>[{id:session,title:"demo",file:"",time:now}];
+      history.read=async()=>latest;
+      const frame:CursorFrame={stamp:sha("current"),tab:"demo",tabs:[],tabId:"selected",prompt:"test",text:"",
+        choices:[],selected:[],question:"",stop:false,busy:true,submit:false,freeform:false,available:true,minimized:false,hint:""};
+      let nativeKey=sha("first"), lost=false, revoked=false;
+      const clicks:string[]=[];
+      const agent=new NativeCursor({title:"demo - Cursor",target:task.target,ide:"cursor"},
+        async(op,expected,_index,text,_prompt,control,guard)=>{
+          if(op==="read")return frame;
+          assert.equal(op,"review");
+          assert.equal(expected,frame.stamp);
+          assert.equal(text,undefined);
+          assert.equal(control?.commandHash,sha(command));
+          if(control!.action!=="inspect"){
+            if(revoked)store.setCursorReview(pin,false);
+            guard!();
+            assert.equal(control?.key,nativeKey);
+            clicks.push(control!.action);
+            if(lost)throw new Error("private error");
+          }
+          return {...frame,reviewKey:nativeKey};
+        },history);
+      const inspect={type:"cursorReview",id:randomUUID(),target:task.target,session,turnId:"turn",
+        revision:card.revision,action:"inspect"} as const;
+      const current=()=>({task:saved,view:card});
+      assert.ok(cursorReviewCommand.safeParse(inspect).success);
+      assert.ok(!cursorReviewCommand.safeParse({...inspect,command:"replacement"}).success);
+      const read=async()=>{
+        const response=await reviews.handle(channel,pin,inspect,agent,current);
+        assert.ok("challenge" in response && response.command===command && response.cwd===cwd);
+        return {...inspect,id:randomUUID(),action:"allowOnce",confirm:true,challenge:response.challenge} as const;
+      };
+      await assert.rejects(read(),/未开通/);
+      store.setCursorReview(pin,true);
+      await assert.rejects(reviews.handle(channel,second,inspect,agent,current),/未开通/);
+      await assert.rejects(reviews.handle(channel,pin,{...inspect,action:"deny"},agent,current),/已变化/);
+      const first=await read();
+      await assert.rejects(reviews.handle({},pin,first,agent,current),/已过期/);
+      nativeKey=sha("changed");
+      await assert.rejects(reviews.handle(channel,pin,first,agent,current),/已变化/);
+      const secondReview=await read();
+      prepare(command,[],"different-call");
+      await assert.rejects(reviews.handle(channel,pin,secondReview,agent,current),/已变化/);
+      prepare(command,["always"]);
+      await assert.rejects(read(),/不支持/);
+      prepare("git diff --token=secret");
+      await assert.rejects(read(),/敏感/);
+      prepare();
+      const third=await read();
+      const clock=Date.now;
+      try {
+        Date.now=()=>clock()+31000;
+        await assert.rejects(reviews.handle(channel,pin,third,agent,current),/已过期/);
+      } finally {Date.now=clock;}
+      revoked=true;
+      await assert.rejects(reviews.handle(channel,pin,await read(),agent,current),/未开通/);
+      revoked=false;
+      store.setCursorReview(pin,true);
+      assert.deepEqual(clicks,[]);
+      const decision=await read();
+      const reply=await reviews.handle(channel,pin,decision,agent,current);
+      assert.ok("text" in reply && reply.text.includes("允许"));
+      await assert.rejects(read(),/已提交/);
+      await assert.rejects(new CursorReviews(store).handle({},pin,inspect,agent,current),/已提交/);
+      put("another",{type:2,toolFormerData:{name:"run_terminal_command_v2",toolCallId:"last",status:"loading",
+        params:JSON.stringify({command,cwd}),additionalData:{status:"pending",reviewData:{status:"Requested",
+          isShowingInput:false,selectedAllowlistOptionIds:[],autoApproved:false,selectedOption:"skip"}}}});
+      const changed=pendingCursorInput(task,latest,dir);
+      assert.ok(changed?.kind==="approval");
+      const next={...inspect,revision:changed.revision};
+      const active={view:{...card,revision:next.revision},task:{...saved,revision:next.revision}};
+      const updated=()=>active;
+      const last=await reviews.handle(channel,pin,next,agent,updated);
+      assert.ok("challenge" in last);
+      lost=true;
+      await assert.rejects(reviews.handle(channel,pin,{...next,action:"deny",challenge:last.challenge,confirm:true},agent,updated),/勿重复/);
+      await assert.rejects(reviews.handle(channel,pin,next,agent,updated),/已提交/);
+      assert.deepEqual(clicks,["allowOnce","deny"]);
+      assert.ok(!JSON.stringify(store.db.prepare("SELECT * FROM question_receipts").all()).includes(command));
+      store.revoke(pin);
+      assert.ok(!store.canReviewCursor(pin));
+      agent.close();
+      console.log("mobile: simulated manual Cursor approval, skip, device scope, expiry, UI changes, revoke and lost receipt passed");
+    } finally {
+      store.db.close();
+      if (beforeAppData===undefined) delete process.env.APPDATA;
+      else process.env.APPDATA=beforeAppData;
+    }
+    review("Requested");
+    assert.deepEqual(pendingCursorInput(task,latest,dir),approval);
+    for(const other of [{ended:true},{failed:true},{stopped:true},{turnId:"other"},{prompt:"other"}])
+      assert.equal(pendingCursorInput(task,{...latest,...other},dir),undefined);
+    for (const state of ["Accepted","Rejected","Cancelled","Pending"]) {
+      review(state);
+      assert.equal(pendingCursorInput(task,latest,dir),undefined);
+    }
+    review("Requested","success");
+    assert.equal(pendingCursorInput(task,latest,dir),undefined);
+    review("Requested","pending","other");
+    assert.equal(pendingCursorInput(task,latest,dir),undefined);
+    review("Requested","pending","run_terminal_command_v2",true);
+    assert.equal(pendingCursorInput(task,latest,dir),undefined);
+    review("Requested");
+    put("newer",{type:2,text:"later"});
+    assert.equal(pendingCursorInput(task,latest,dir),undefined);
+    console.log("mobile: read-only Cursor approval, recovery, stale state and private fields passed");
+    put("duplicate",{type:1,text:"test"});
+    ask("pending");
+    assert.equal(pendingCursorInput(task,latest,dir), undefined);
+  } finally {
+    db.close();
+    rmSync(dir,{recursive:true,force:true});
+  }
+}
+
 export async function testNativeCursor() {
+  await testPendingQuestion();
   await Promise.all([testAgentDelivery(), testCursorBinding(), testCursorReceipt(), testLockedCursor()]);
   const content = (role:string,text:string) => JSON.stringify({role,message:{content:[{type:"text",text}]}});
   const log = [
@@ -203,8 +398,12 @@ export async function testNativeCursor() {
     actions.push(op);
     f={...f,stamp:sha(f.stamp+"v")};
     if(op==="choose")f.selected=[index!];
-    if(op==="reply")assert.equal(text,"Green");
-    if(op==="submit")f={...f,busy:false,question:"",choices:[],selected:[],freeform:false,submit:false};
+    if(op==="reply"){
+      assert.equal(index,1);
+      assert.equal(text,"Green");
+      f={...f,customAnswered:[1],freeform:false,submit:true};
+    }
+    if(op==="submit")f={...f,busy:false,question:"",choices:[],selected:[],freeform:false,submit:false,customAnswered:[]};
     if(op==="restore")f={...f,minimized:false};
     if(op==="send")f={...f,prompt:text!,text:"",busy:true,stop:true};
     if(op==="stop")f={...f,busy:false,stop:false};
@@ -230,6 +429,90 @@ export async function testNativeCursor() {
   await agent.control((await agent.view()).revision,-3,"Green");
   await agent.control((await agent.view()).revision,-2);
   assert.deepEqual(actions,["choose","submit","reply","submit"]);
+  // The phone uses one flat list for a native multi-question form. It must
+  // read back even the first answer, while Submit is still unavailable.
+  const groups=["A","B","C","D","A","B","C"].map((s,i)=>"第 "+(i<4?1:2)+" 题 · "+s);
+  let form:CursorFrame={...f,stamp:sha("form"),question:"1. First\n2. Second",choices:groups,
+    submit:false,freeform:false,busy:true,selected:[]};
+  const calls:string[]=[];
+  let ignored=true;
+  const multi=new NativeCursor(agent.info,async(op,stamp,index)=>{
+    if(op==="read")return form;
+    assert.equal(stamp,form.stamp);
+    calls.push(op);
+    form={...form,stamp:sha(form.stamp+"v")};
+    if(!ignored && op==="choose"){
+      const others=form.selected.filter(i=>(i<4)!==(index!<4));
+      form={...form,selected:[...others,index!],submit:others.length>0};
+    }
+    if(!ignored && op==="submit")form={...form,question:"",selected:[],choices:[],submit:false};
+    return form;
+  },history);
+  await assert.rejects(multi.control((await multi.view()).revision,-3,"other"));
+  await assert.rejects(multi.control((await multi.view()).revision,1),/未确认选中/);
+  ignored=false;
+  const startForm=await multi.view();
+  await multi.control(startForm.revision,2);
+  const firstAnswer=await multi.view();
+  assert.deepEqual(firstAnswer.selected,[2]);
+  assert.equal(firstAnswer.submit,false);
+  await assert.rejects(multi.control(startForm.revision,6));
+  await assert.rejects(multi.control(firstAnswer.revision,-2));
+  await multi.control(firstAnswer.revision,6);
+  const answered=await multi.view();
+  assert.deepEqual(answered.selected,[2,6]);
+  assert.equal(answered.submit,true);
+  ignored=true;
+  await assert.rejects(multi.control(answered.revision,-2),/尚未确认/);
+  ignored=false;
+  await multi.control((await multi.view()).revision,-2);
+  assert.equal((await multi.view()).question,"");
+  assert.deepEqual(calls,["choose","choose","choose","submit","submit"]);
+  multi.close();
+  const emptyForm:CursorFrame={...form,question:"1. First\n2. Second",choices:groups,stamp:sha("a"),
+    freeformGroups:[1,2],freeformGroup:1,freeform:true,selected:[],customAnswered:[],submit:false,busy:true};
+  form=emptyForm;
+  const answeredGroups:number[]=[];
+  const write:CursorCall=async(op,stamp,slot,text)=>{
+    if(op==="read")return form;
+    assert.equal(stamp,form.stamp);
+    if(op==="reply"){
+      if(text==="ignored")return form;
+      answeredGroups.push(slot!);
+      const customAnswered=[...form.customAnswered!,slot!];
+      const freeformGroups=form.freeformGroups!.filter(n=>n!==slot);
+      form={...form,stamp:sha(form.stamp+"typed"),customAnswered,freeformGroups,
+        freeformGroup:freeformGroups[0]??0,freeform:!!freeformGroups.length,submit:!freeformGroups.length};
+    }else if(op==="submit")form={...form,stamp:sha("finished"),question:"",choices:[],submit:false};
+    else if(op==="choose")form={...form,stamp:sha("preset"),selected:[slot!],submit:form.customAnswered?.[0]===1};
+    return form;
+  };
+  const mixed=new NativeCursor(agent.info,write,history);
+  const oldForm=await mixed.view();
+  assert.deepEqual(oldForm.freeformGroups,[1,2]);
+  await assert.rejects(mixed.control(oldForm.revision,-3,"   ",1));
+  await assert.rejects(mixed.control(oldForm.revision,-3,"no third question",3));
+  await assert.rejects(mixed.control(oldForm.revision,1,undefined,2));
+  await assert.rejects(mixed.control(oldForm.revision,-3,"ignored",2),/未确认/);
+  await mixed.control(oldForm.revision,-3,"another plan",2);
+  const remaining=await mixed.view();
+  assert.deepEqual(remaining.customAnswered,[2]);
+  await assert.rejects(mixed.control(oldForm.revision,-3,"stale",1));
+  await assert.rejects(mixed.control(remaining.revision,-3,"overwrite",2));
+  await assert.rejects(mixed.control(remaining.revision,-2));
+  await mixed.control(remaining.revision,-3,"default to first");
+  assert.deepEqual(answeredGroups,[2,1]);
+  mixed.close();
+  const reconnect=new NativeCursor(agent.info,write,history);
+  const full=await reconnect.view();
+  assert.ok(full.submit && !full.selected?.length);
+  await reconnect.control(full.revision,-2);
+  form={...emptyForm,stamp:sha("mixed")};
+  await reconnect.control((await reconnect.view()).revision,-3,"custom",1);
+  await reconnect.control((await reconnect.view()).revision,6);
+  assert.ok((await reconnect.view()).submit);
+  await reconnect.control((await reconnect.view()).revision,-2);
+  reconnect.close();
   f={...f,minimized:true,stamp:sha("minimized")};
   const hidden=await agent.view();
   assert.ok(hidden.readOnly && hidden.minimized);

@@ -88,8 +88,11 @@ data class AppSettings(
     }
 
     fun alert(computer: String, title: String, status: String): TaskAlert? {
-        val question = status == "question"
+        val approval = Approval.fromStatus(status)
+        val question = status == "question" || approval != null
         if (question && !questionAlerts || !question && !resultAlerts) return null
+        if (approval != null) return if (hideDetails) TaskAlert("Courier", "待审批")
+            else TaskAlert("$computer · ${approval.label}", approval.notice)
         val label = statusText(status)
         return if (hideDetails) TaskAlert("Courier", label) else TaskAlert(computer, "$title · $label")
     }
@@ -215,7 +218,7 @@ fun SettingsScreen(app: CourierApp, back: () -> Unit) {
                 }
             }
             SettingsGroup("任务提醒") {
-                Option("提问提醒", "电脑需要你回答问题时通知", settings.questionAlerts) {
+                Option("提问和审批提醒", "有问题待回答，或 Cursor、Codex 等待审批时通知", settings.questionAlerts) {
                     app.updateSettings(settings.copy(questionAlerts = it))
                 }
                 HorizontalDivider(Modifier.padding(horizontal = 18.dp), color = fog)

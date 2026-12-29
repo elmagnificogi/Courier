@@ -1,0 +1,248 @@
+# Run with Windows PowerShell. No UIAutomation, user32 or real Cursor session.
+$ErrorActionPreference = 'Stop'
+if ($PSVersionTable.PSEdition -eq 'Core') {
+    # Use the same .NET Framework JSON serializer and ScriptIgnore rules as the worker.
+    & powershell.exe -NoProfile -NonInteractive -File $PSCommandPath
+    if ($LASTEXITCODE) { throw 'Cursor form test failed' }
+    return
+}
+$helper = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $PSScriptRoot 'CursorWindow.cs')
+function Get-FormSource([string]$Start, [string]$End) {
+    $i = $helper.IndexOf($Start, [StringComparison]::Ordinal)
+    if ($i -lt 0) { throw "Missing CursorWindow.cs start marker $Start" }
+    $j = $helper.IndexOf($End, $i, [StringComparison]::Ordinal)
+    if ($j -lt 0) { throw "Missing CursorWindow.cs end marker $End" }
+    $helper.Substring($i, $j - $i)
+}
+$form = Get-FormSource 'const string Form =' 'static readonly JavaScriptSerializer'
+$walk = Get-FormSource 'static bool Has(E ' 'static string ReadPrompt('
+$question = Get-FormSource 'class Frame {' 'static Frame InspectAgents('
+$draft = Get-FormSource 'static string Draft(' 'static T Pattern<T>('
+$canFill = Get-FormSource 'static bool CanFill(' 'static void SetEmptyEditor('
+$review = Get-FormSource 'static string CommandHash(' 'static Frame Inspect(Host host'
+$tests = @'
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Web.Script.Serialization;
+#pragma warning disable 0649
+public static class CursorFormTest {
+    // A fake hash deliberately keeps the raw input to detect accidental
+    // serialization of private answer state, even if labels are clean.
+    static readonly JavaScriptSerializer Json = new JavaScriptSerializer();
+    static string Hash(params object[] values) {return Json.Serialize(values);}
+    static string Id(E e) {return e==null?"":e.id.ToString();}
+    enum ControlType { Group, Text, Button, Edit }
+    class E {
+        static int nextId;
+        public readonly int id=++nextId;
+        public E Cached { get { return this; } }
+        public ControlType ControlType;
+        public string Name="", ClassName="";
+        public bool IsOffscreen, IsPassword, IsEnabled=true;
+        public ValuePattern Value;
+        public List<E> CachedChildren=new List<E>();
+        public E(string css, params E[] children) { ClassName=css; CachedChildren.AddRange(children); }
+    }
+    enum ToggleState { Off, On }
+    class SelectionItemPattern {
+        public static object Pattern;
+        public SelectionItemPattern Current;
+        public bool IsSelected;
+    }
+    class TogglePattern {
+        public static object Pattern;
+        public TogglePattern Current;
+        public ToggleState ToggleState;
+    }
+    class ValuePattern {
+        public static readonly object Pattern = new object();
+        public ValuePattern Current {get {return this;}}
+        public bool IsReadOnly;
+        public string Value="";
+    }
+    static T Pattern<T>(E e,object p) where T:class {
+        if(e.IsPassword)throw new Exception("Attempted to inspect a password");
+        return p==ValuePattern.Pattern ? e.Value as T : null;
+    }
+    // PRODUCTION_CODE
+    static E Text(string value) { return new E("") {ControlType=ControlType.Text,Name=value}; }
+    static E Field() {return new E(Form+"-freeform-input"){ControlType=ControlType.Edit,Value=new ValuePattern()};}
+    static Frame Inspect(E form) {
+        var frame=new Frame{available=true,tabId="same",prompt="prompt",messageKey="turn"};
+        Questionnaire(frame,form);
+        return frame;
+    }
+    static void Check(bool ok,string message) { if(!ok)throw new Exception(message); }
+    public static void Run() {
+        var allow=new E("composer-run-button"){ControlType=ControlType.Button,Name="Run"};
+        var deny=new E("composer-skip-button"){ControlType=ControlType.Button,Name="Skip"};
+        var source=new E("code",Text("git status"),Text("git diff"));
+        var native=new E("tool-call-wrapper",source,allow,deny);
+        var bar=new E("composer-bar",native);
+        var digest=CommandHash("git status\r\ngit diff");
+        Func<string,Frame> verify=(hash)=>{
+            var frame=new Frame{available=true,tabId="tab"};
+            TerminalReview(frame,bar,hash);
+            return frame;
+        };
+        var match=verify(digest);
+        Check(match.reviewKey!=null&&match.allowOnce==allow&&match.skipOnce==deny,"Native review not recognized");
+        Check(verify(CommandHash("git status\ngit diff --stat")).reviewKey==null,"Command changed");
+        allow.Name="Always Allow";
+        Check(verify(digest).reviewKey==null,"Persistent approval accepted");
+        allow.Name="Run";
+        bar.CachedChildren.Add(new E("composer-run-button"){ControlType=ControlType.Button,Name="Run"});
+        Check(verify(digest).reviewKey==null,"Ambiguous controls");
+        bar.CachedChildren.RemoveAt(1);
+        native.ClassName="anysphere-markdown-container-root";
+        Check(verify(digest).reviewKey==null,"Untrusted text treated as review");
+        native.ClassName="tool-call-wrapper";
+        deny.IsOffscreen=true;
+        Check(verify(digest).reviewKey==null,"Hidden button accepted");
+        Console.WriteLine("PASS: exact Cursor terminal review in fake controls only");
+        var box=new E(Form+"-scroll-container");
+        var ok=new E("composer-run-button"){ControlType=ControlType.Button,Name="\u63d0\u4ea4\u7b54\u6848"};
+        var form=new E(Form,box,ok);
+        var presets=new List<E>();
+        var fields=new[]{Field(),Field()};
+        var others=fields.Select(field=>new E(Form+"-option "+Form+"-option-freeform",Text("Other"),field)).ToArray();
+        var titles=new[]{Text("First"),Text("Second")};
+        for(int group=0;group<2;group++) {
+            var row=new E("",new E(Form+"-question-number",Text((group+1).ToString())),titles[group]);
+            box.CachedChildren.Add(row);
+            for(int n=0;n<(group==0?4:3);n++) {
+                var preset=new E(Form+"-option",Text("Choice "+n)){ControlType=ControlType.Button};
+                row.CachedChildren.Add(preset);
+                presets.Add(preset);
+            }
+            row.CachedChildren.Add(others[group]);
+        }
+        presets[0].ClassName+=" active";
+        presets[0].IsOffscreen=true;
+        presets[4].CachedChildren.Clear();
+        presets[4].Name="Choice 0";
+        var f=Inspect(form);
+        Check(f.options.SequenceEqual(presets)&&f.choices.Length==7,"Both preset groups must retain the exact UI nodes");
+        Check(f.question.Contains("First")&&f.question.Contains("Second")&&f.choices.Distinct().Count()==7,
+            "Missing titles or labels indistinguishable across groups");
+        Check(f.fields.SequenceEqual(fields)&&f.freeformGroups.SequenceEqual(new[]{1,2})&&
+            f.freeform&&f.freeformGroup==1&&!f.submit&&!f.selected.Any(),"Empty answers must route to the first field");
+        Console.WriteLine("PASS: 4+3 presets, focus ignored, matching labels across groups, distinct fields");
+        presets[1].ClassName+=" "+Form+"-option-selected";
+        f=Inspect(form);
+        Check(f.selected.SequenceEqual(new[]{1})&&!f.submit&&f.freeformGroup==2,"First answer must advance to question 2");
+        Console.WriteLine("PASS: first answer only");
+        presets[6].CachedChildren.Add(new E(Form+"-option-letter-selected"));
+        f=Inspect(form);
+        Check(f.options.SequenceEqual(presets)&&f.selected.SequenceEqual(new[]{1,6})&&f.ok==ok&&f.submit,
+            "Complete form must allow submitting both selections");
+        ok.IsEnabled=false;
+        Check(!Inspect(form).submit,"Disabled submit button offered");
+        ok.IsEnabled=true;
+        Console.WriteLine("PASS: both answers, enabled and disabled submit");
+        presets[6].CachedChildren.RemoveAt(1);
+        var other=others[1];
+        var original=other.ClassName;
+        var before=Inspect(form);
+        const string secret="fixture-do-not-export";
+        fields[1].Value.Value=secret;
+        f=Inspect(form);
+        Check(!f.submit&&!f.customAnswered.Any()&&!f.freeform&&f.freeformGroups.SequenceEqual(new[]{1})&&
+            !CanFill(fields[1].Value.Value,null),"Existing unselected draft cannot count or be overwritten");
+        Check(!Json.Serialize(f).Contains(secret),"Existing draft leaked into response");
+        other.ClassName+=" selected";
+        f=Inspect(form);
+        Check(f.submit&&f.customAnswered.SequenceEqual(new[]{2})&&f.selected.SequenceEqual(new[]{1})&&
+            !f.freeformGroups.Contains(2),"Mixed preset and custom answers not recognized");
+        var wire=Json.Serialize(f);
+        Check(!wire.Contains(secret)&&!wire.Contains("\"answers\":")&&!wire.Contains("\"fields\":")&&
+            wire.Contains("\"customAnswered\":[2]"),"Private answer data in JSON response");
+        Console.WriteLine("PASS: custom answer must be selected, mixed submission, existing draft protected and private");
+
+        Check(SameReplyTarget(before,f,1)&&!SameReplyTarget(before,f,0)&&
+            !SameReplyTarget(before,f,-1)&&!SameReplyTarget(before,f,2),"Reply scope did not isolate the edited answer");
+        other.CachedChildren[1]=Field();
+        Check(!SameReplyTarget(before,Inspect(form),1),"Replaced input with identical labels accepted");
+        other.CachedChildren[1]=fields[1];
+        fields[0].Value.Value="changed";
+        Check(!SameReplyTarget(before,Inspect(form),1),"Draft changed in another question");
+        fields[0].Value.Value="";
+        presets[1].ClassName=Form+"-option";
+        Check(!SameReplyTarget(before,Inspect(form),1),"Preset changed in another question");
+        Check(!SameReplyTarget(f,Inspect(new E(Form,box,ok)),0),"Replacement form accepted");
+        Check(Inspect(form).freeformGroup==1,"Second answer first must leave the first input available");
+        others[0].ClassName+=" selected";
+        fields[0].Value.Value="another answer";
+        f=Inspect(form);
+        Check(f.submit&&f.customAnswered.SequenceEqual(new[]{1,2})&&!f.freeformGroups.Any()&&
+            !Json.Serialize(f).Contains("another answer"),"Expected two private custom answers");
+        fields[0].Value.Value="";
+        others[0].ClassName=original;
+        Console.WriteLine("PASS: reply target checks, answering out of order and both custom answers");
+
+        fields[1].Value.Value="   ";
+        f=Inspect(form);
+        Check(!f.submit&&!f.customAnswered.Any()&&!f.freeformGroups.Contains(2),"Whitespace is neither empty nor an answer");
+        fields[1].Value.Value="";
+        Check(!Inspect(form).customAnswered.Any(),"Blank selected field counted");
+        other.ClassName=original;
+        fields[1].Value.IsReadOnly=true;
+        Check(Inspect(form).freeformGroups.SequenceEqual(new[]{1}),"Read-only field offered");
+        fields[1].Value.IsReadOnly=false;
+        fields[1].IsEnabled=false;
+        Check(Inspect(form).freeformGroups.SequenceEqual(new[]{1}),"Disabled field offered");
+        fields[1].IsEnabled=true;
+        fields[1].IsPassword=true;
+        Check(Inspect(form).freeformGroups.SequenceEqual(new[]{1}),"Password field offered");
+        fields[1].IsPassword=false;
+        Console.WriteLine("PASS: blank, whitespace, read-only, disabled and password fields");
+        presets[4].Name="Choice 1";
+        f=Inspect(form);
+        Check(!f.options.Any()&&!f.submit,"Duplicate labels in a group are ambiguous");
+        presets[4].Name="Choice 0";
+        var second=box.CachedChildren[1];
+        second.CachedChildren.Add(new E(Form+"-option "+Form+"-option-freeform",Field()));
+        f=Inspect(form);
+        Check(!f.freeform&&!f.submit&&!f.fields.Any(),"Ambiguous custom controls accepted");
+        second.CachedChildren.RemoveAt(second.CachedChildren.Count-1);
+        Console.WriteLine("PASS: ambiguous labels and inputs rejected");
+
+        presets[1].ClassName+=" selected";
+        box.CachedChildren[1]=new E("",new E(Form+"-question-number",Text("2")),titles[1],fields[1]);
+        f=Inspect(form);
+        Check(f.freeform&&f.freeformGroup==2&&!f.submit&&f.options.Count()==4,"Missing freeform-only group");
+        fields[1].Value.Value=secret;
+        f=Inspect(form);
+        Check(f.submit&&f.customAnswered.SequenceEqual(new[]{2})&&!Json.Serialize(f).Contains(secret),
+            "Freeform-only group should not require a radio button");
+        box.CachedChildren[1].CachedChildren.Insert(2,presets[4]);
+        f=Inspect(form);
+        Check(!f.submit&&!f.customAnswered.Any(),"Plain field next to presets cannot imply a selection");
+        fields[1].Value.Value="";
+        box.CachedChildren[1]=second;
+        Console.WriteLine("PASS: freeform-only group and unmarked draft beside presets");
+        box.CachedChildren[0].CachedChildren.Remove(titles[0]);
+        f=Inspect(form);
+        Check(!f.options.Any()&&!f.choices.Any()&&!f.submit&&!f.freeform,"Missing title must not shift question mapping");
+        Console.WriteLine("PASS: incomplete form is read-only");
+        box.CachedChildren.RemoveAt(0);
+        f=Inspect(form);
+        Check(f.freeform&&f.freeformGroup==1&&f.fields.Single()==fields[1]&&f.options.SequenceEqual(presets.Skip(4)),
+            "Single question should retain its own freeform field");
+        fields[1].Value.Value=secret;
+        Check(!Inspect(form).submit&&!Inspect(form).freeform,"Single unselected draft was treated as complete");
+        other.ClassName+=" selected";
+        f=Inspect(form);
+        Check(f.submit&&f.customAnswered.SequenceEqual(new[]{1})&&!Json.Serialize(f).Contains(secret),
+            "Single answer did not pass privacy or completion checks");
+        Console.WriteLine("PASS: single-question freeform preserved");
+    }
+}
+'@
+$source = $tests.Replace('// PRODUCTION_CODE', ($form + $walk + $draft + $canFill + $question + $review))
+Add-Type -TypeDefinition $source -Language CSharp -ReferencedAssemblies @('System.Core', 'System.Web.Extensions')
+[CursorFormTest]::Run()

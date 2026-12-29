@@ -3,7 +3,7 @@ import { CursorAutomationClient } from "../cursor/CursorAutomationClient";
 import { CursorContextExtractor } from "../cursor/CursorContextExtractor";
 import { CursorSqliteDiagnostics } from "../cursor/CursorSqliteDiagnostics";
 import { spawn } from "child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import fs from "fs";
 import path from "path";
 import { WindsurfAutomationClient } from "../windsurf/WindsurfAutomationClient";
@@ -67,74 +67,59 @@ export class BridgeService {
     return BridgeService.restartCourier();
   }
 
-  static async restartCourier(): Promise<string> {
-    // Relaunch Courier itself (not the IDE). A detached watchdog waits for this
-    // process to release the port, then runs start-courier.ps1 / npm run start.
-    const cwd = path.resolve(__dirname, "..", "..");
-    const env = { ...process.env };
-    const port = String(config.port || 8787);
-    const tmpDir = path.join(cwd, "tmp");
-    const restartFlag = path.join(tmpDir, "courier-restart.flag");
+  private static restartPending?: Promise<string>;
 
-    try {
-      fs.mkdirSync(tmpDir, { recursive: true });
-      fs.writeFileSync(restartFlag, `${Date.now()}\n`, "utf8");
-    } catch (error) {
-      logger.warn({ error }, "Failed to write courier restart flag");
+  static restartCourier(): Promise<string> {
+    if (!this.restartPending) {
+      this.restartPending = this.requestRestart().catch(() => "重启失败：当前服务已保留。");
+      void this.restartPending.then(text => {
+        if (text.startsWith("重启失败")) delete this.restartPending;
+      });
     }
+    return this.restartPending;
+  }
 
+  private static async requestRestart(): Promise<string> {
+    const cwd = path.resolve(__dirname, "..", "..");
+    const windows = process.platform === "win32";
     try {
-      if (process.platform === "win32") {
-        const startScript = path.resolve(cwd, "scripts", "windows", "start-courier.ps1");
-        const escaped = startScript.replace(/'/g, "''");
-        const command = [
-          `$ErrorActionPreference='Continue'`,
-          `$deadline=(Get-Date).AddSeconds(45)`,
-          `do {`,
-          `  $listening=Get-NetTCPConnection -LocalPort ${port} -State Listen -ErrorAction SilentlyContinue`,
-          `  if (-not $listening) { break }`,
-          `  Start-Sleep -Seconds 1`,
-          `} while ((Get-Date) -lt $deadline)`,
-          `Start-Sleep -Seconds 1`,
-          `& '${escaped}'`
-        ].join("; ");
-        const child = spawn(
-          "powershell.exe",
-          ["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", command],
-          {
-            cwd,
-            env,
-            detached: true,
-            stdio: "ignore",
-            windowsHide: true
+      if (windows) {
+        // A missing or unresponsive supervisor must never turn a restart into a stop.
+        const id = randomUUID();
+        const accepted = await new Promise<boolean>(resolve => {
+          if (!process.connected || !process.send) return resolve(false);
+          const timer = setTimeout(() => finish(false), 3000);
+          function finish(ok: boolean) {
+            clearTimeout(timer);
+            process.off("message", receive);
+            resolve(ok);
           }
-        );
-        child.unref();
+          function receive(msg: {type?: string; id?: string; allowed?: boolean}) {
+            if (msg?.type === "restart-ack" && msg.id === id) finish(msg.allowed === true);
+          }
+          process.on("message", receive);
+          process.send({ type: "restart", id }, error => { if (error) finish(false); });
+        });
+        if (!accepted) return "重启失败：看护进程未确认接手，当前服务已保留。";
       } else {
         const entry = path.resolve(cwd, "src", "index.ts");
-        const child = spawn(
-          "sh",
-          ["-c", `sleep 2; exec "${process.execPath}" --import tsx "${entry}"`],
-          {
-            cwd,
-            env,
-            detached: true,
-            stdio: "ignore"
-          }
-        );
+        const child = spawn("sh", ["-c", `sleep 2; exec "${process.execPath}" --import tsx "${entry}"`],
+          { cwd, detached: true, stdio: "ignore" });
         child.unref();
       }
     } catch (error) {
-      logger.error({ error }, "Failed to spawn Courier restart watchdog");
-      return "重启失败：无法拉起守护进程。";
+      logger.error({ error }, "Failed to request Courier restart");
+      return "重启失败：当前服务已保留。";
     }
-
-    // Give IM adapters time to flush the acknowledgement before we die.
-    setTimeout(() => {
-      process.exit(0);
-    }, 1200);
-
-    return "Courier 正在重启，约几秒后恢复；无需关 IDE。";
+    try {
+      const tmp = path.join(cwd, "tmp");
+      fs.mkdirSync(tmp, { recursive: true });
+      fs.writeFileSync(path.join(tmp, "courier-restart.flag"), Date.now() + "\n", "utf8");
+    } catch (error) {
+      logger.warn({ error }, "Failed to write courier restart flag");
+    }
+    setTimeout(() => process.exit(windows ? 75 : 0), 1200);
+    return "Courier 正在重启，请等待重新连接；无需关 IDE。";
   }
 
   async launchIdeCommand(current: IdeTarget, raw: string): Promise<string> {

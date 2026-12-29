@@ -3,6 +3,7 @@ package io.courier.mobile
 import org.json.JSONArray
 import org.json.JSONObject
 import java.security.MessageDigest
+import java.util.UUID
 
 fun obj(vararg values: Pair<String, Any>) = JSONObject().apply { values.forEach { put(it.first, it.second) } }
 
@@ -78,6 +79,22 @@ internal fun JSONObject.imageKeys(): List<String> {
     return List(minOf(keys.length(), 32)) { keys.optString(it) }.filter(imageKey::matches).distinct()
 }
 
+internal enum class Approval(val ide: String, val status: String, val notice: String) {
+    Cursor("Cursor", "approval", "Cursor 等待终端审批，打开会话核对。"),
+    Codex("Codex", "codexApproval", "Codex 正在等待审批，请在电脑上查看。");
+
+    val label get() = "$ide 待审批"
+    companion object {
+        fun of(cursor: Boolean, codex: Boolean) = when {
+            codex -> Codex
+            cursor -> Cursor
+            else -> null
+        }
+        fun read(o: JSONObject) = of(o.optBoolean("cursorApproval"), o.optBoolean("codexApproval"))
+        fun fromStatus(status: String?) = entries.firstOrNull { it.status == status }
+    }
+}
+
 data class Turn(val target: String, val title: String, val session: String, val revision: String, val prompt: String,
     val text: String, val busy: Boolean, val stop: Boolean, val question: String, val choices: List<String>, val submit: Boolean,
     val asyncQuestion: Boolean = false, val questionHint: String = "", val questionHidden: Boolean = false,
@@ -86,14 +103,40 @@ data class Turn(val target: String, val title: String, val session: String, val 
     val turnId: String = "", val startedAt: Long = 0, val finishedAt: Long = 0,
     val projectKey: String = "", val state: String = "", val workspace: String = "",
     val images: List<String> = emptyList(), val canSteer: Boolean? = null,
-    val steers: List<String> = emptyList()) {
+    val steers: List<String> = emptyList(), val freeformGroups: List<Int> = emptyList(),
+    val customAnswered: List<Int> = emptyList(), val freeformGroup: Int? = null,
+    val cursorApproval: Boolean = false, val codexApproval: Boolean = false) {
+    internal val approval get() = Approval.of(cursorApproval, codexApproval)
     val draftScope get() = session.ifEmpty { projectKey }
     val cursorWindow get() = target.startsWith("cursor:uia-")
-    val canAnswer get() = !readOnly && question.isNotBlank() && (cursorWindow || target == "codex:local" || choices.isNotEmpty())
+    val canAnswer get() = approval == null && !readOnly && question.isNotBlank() &&
+        (cursorWindow || target == "codex:local" || choices.isNotEmpty() || freeform || customAnswered.isNotEmpty())
     val canWriteAnswer get() = canAnswer && (target == "codex:local" || freeform)
+    // Codex presents one question at a time. Only native Cursor can address a group explicitly.
+    val customTargets: List<Int?> get() = when {
+        !canAnswer || minimized || questionHidden -> emptyList()
+        cursorWindow && freeformGroups.isNotEmpty() -> freeformGroups
+        canWriteAnswer && (!cursorWindow || freeformGroup == null) -> listOf(null)
+        else -> emptyList()
+    }
+    val canQuickReply get() = null in customTargets
+    val canQuickSubmit get() = canAnswer && !minimized && !questionHidden && submit &&
+        (selected.isNotEmpty() || customAnswered.isNotEmpty())
     companion object {
         fun read(o: JSONObject): Turn {
+            // A notice may have no question at all. Never import controls or tool details from this frame.
+            Approval.read(o)?.let { approval ->
+                return Turn(o.getString("target"), o.getString("title"), o.getString("session"), o.getString("revision"),
+                    o.getString("prompt"), "", o.optBoolean("busy"), false, approval.notice, emptyList(), false,
+                    readOnly = o.optBoolean("readOnly"), minimized = o.optBoolean("minimized"), turnId = o.optString("turnId"),
+                    startedAt = o.optLong("startedAt"), finishedAt = o.optLong("finishedAt"),
+                    projectKey = o.optString("projectKey"), state = o.optString("state"), workspace = o.optString("workspace"),
+                    cursorApproval = approval == Approval.Cursor, codexApproval = approval == Approval.Codex)
+            }
             val choices = o.getJSONArray("choices")
+            fun groups(name: String) = o.optJSONArray(name)?.let { a ->
+                List(a.length()) { a.optInt(it) }.filter { it in 1..50 }.distinct()
+            }.orEmpty()
             return Turn(o.getString("target"), o.getString("title"), o.getString("session"), o.getString("revision"),
                 o.getString("prompt"), o.getString("text"), o.getBoolean("busy"), o.getBoolean("stop"),
                 o.getString("question"), List(choices.length()) { choices.getString(it) }, o.getBoolean("submit"),
@@ -101,9 +144,84 @@ data class Turn(val target: String, val title: String, val session: String, val 
                 o.optBoolean("freeform"), o.optJSONArray("selected")?.let { a -> List(a.length()) { a.getInt(it) } }.orEmpty(),
                 o.optBoolean("readOnly"), o.optBoolean("minimized"), o.optString("turnId"),
                 o.optLong("startedAt"), o.optLong("finishedAt"), o.optString("projectKey"), o.optString("state"), o.optString("workspace"), o.imageKeys(),
-                if (o.has("canSteer")) o.optBoolean("canSteer") else null,
-                o.optJSONArray("steers")?.let { a -> List(a.length()) { a.getString(it) } }.orEmpty())
+                canSteer = if (o.has("canSteer")) o.optBoolean("canSteer") else null,
+                steers = o.optJSONArray("steers")?.let { a -> List(a.length()) { a.getString(it) } }.orEmpty(),
+                freeformGroups = groups("freeformGroups"), customAnswered = groups("customAnswered"),
+                freeformGroup = o.optInt("freeformGroup").takeIf { it in 1..50 })
         }
+    }
+}
+
+// Keep the review outside Turn, task history, saved state and the offline cache.
+@ConsistentCopyVisibility
+internal data class ReviewTarget private constructor(val pin: String, val target: String, val session: String,
+    val turnId: String, val revision: String, private val connection: Long, private val state: String) {
+    companion object {
+        fun current(pc: Pc?, target: String): ReviewTarget? {
+            if (pc == null || !pc.live(target) || "cursorReview" !in pc.features) return null
+            val t = pc.turns.getValue(target)
+            if (!t.cursorWindow || t.approval != Approval.Cursor || t.readOnly || t.minimized || !t.busy ||
+                t.session.isBlank() || t.turnId.isBlank() || !t.revision.isFingerprint()) return null
+            return ReviewTarget(pc.endpoint.pin, target, t.session, t.turnId, t.revision, pc.lastOnline, t.state)
+        }
+    }
+    fun message(action: String) = obj("type" to "cursorReview", "id" to UUID.randomUUID().toString(),
+        "target" to target, "session" to session, "turnId" to turnId, "revision" to revision, "action" to action)
+}
+
+internal enum class ReviewChoice(val action: String, val label: String) {
+    Deny("deny", "跳过本次"), AllowOnce("allowOnce", "仅允许一次")
+}
+
+internal class CommandReview private constructor(val target: ReviewTarget, val command: String, val cwd: String,
+    private val challenge: String, val expiresAt: Long) {
+    private var consumed = false
+    fun confirm(current: ReviewTarget?, choice: ReviewChoice, now: Long): JSONObject? {
+        if (consumed) return null
+        consumed = true
+        if (current != target || now >= expiresAt) return null
+        return target.message(choice.action).put("challenge", challenge).put("confirm", true)
+    }
+
+    companion object {
+        private val errors = setOf("此手机未开通 Cursor 审批。", "审批已变化，请重新核对。", "审批已过期，请重新核对。",
+            "命令包含敏感信息或无法完整显示，请在 Cursor 核对。", "未匹配到当前审批的完整命令和按钮，请在 Cursor 核对。",
+            "已提交过本次审批，请等待 Cursor 更新。", "无法确认 Cursor 是否收到操作，请核对原会话，勿重复提交。",
+            "当前审批不支持手机处理，请在 Cursor 核对。", "正在核对审批，请稍候。")
+        fun error(text: String) = text.takeIf { it in errors } ?: "无法确认本次操作，请在 Cursor 核对。"
+
+        // Fail closed if the command cannot be shown verbatim without invisible direction changes.
+        private val hidden = Regex("[\\u0000-\\u0008\\u000b\\u000c\\u000e-\\u001f\\u007f-\\u009f\\p{Cf}]|\\r(?!\\n)")
+        fun read(target: ReviewTarget, reply: JSONObject, requestId: String, started: Long): CommandReview? {
+            if (reply.optString("type") != "cursorReviewResult" || reply.optString("id") != requestId) return null
+            val challenge = reply.opt("challenge") as? String ?: return null
+            val command = reply.opt("command") as? String ?: return null
+            val cwd = reply.opt("cwd") as? String ?: return null
+            if (!challenge.isFingerprint() || command.isBlank() || cwd.isBlank() ||
+                hidden.containsMatchIn(command) || hidden.containsMatchIn(cwd)) return null
+            return CommandReview(target, command, cwd, challenge, started + 30_000L)
+        }
+    }
+}
+
+// A dialog can outlive a reconnect, a selection change or the next Codex question.
+internal data class AnswerTarget(val pin: String, val target: String, val session: String,
+    val turnId: String, val revision: String, val group: Int?) : java.io.Serializable {
+    constructor(pin: String, turn: Turn, group: Int?) :
+        this(pin, turn.target, turn.session, turn.turnId, turn.revision, group)
+
+    fun matches(pc: Pc?): Boolean {
+        if (pc == null || pc.endpoint.pin != pin || !pc.live(target)) return false
+        val turn = pc.turns.getValue(target)
+        return turn.session == session && turn.turnId == turnId && turn.revision == revision &&
+            group in turn.customTargets
+    }
+
+    fun control(pc: Pc?, text: String): JSONObject? {
+        val reply = text.trim()
+        if (reply.length !in 1..16000 || !matches(pc)) return null
+        return obj("type" to "control", "target" to target, "revision" to revision,
+            "index" to -3, "reply" to reply).apply { if (group != null) put("group", group) }
     }
 }
 // The PC repeats the waiting notice in the view for phones without a dedicated pending message.
@@ -115,6 +233,8 @@ data class JobLane(val target: String, val session: String, val version: String,
 data class Artifact(val key: String, val name: String, val size: Long, val at: Long)
 internal val issueStates = setOf("failed", "executionFailed", "unconfirmed", "interrupted")
 fun statusText(status: String) = when (status) {
+    Approval.Cursor.status -> Approval.Cursor.label
+    Approval.Codex.status -> Approval.Codex.label
     "queued" -> "排队中"
     "running", "tracking" -> "执行中"
     "done" -> "已完成"
@@ -162,9 +282,12 @@ internal fun taskStatus(o: JSONObject): String {
 data class Task(val id: String, val target: String, val session: String, val title: String, val prompt: String,
     val text: String, val status: String, val at: Long, val startedAt: Long = at, val seq: Long = 0,
     val turnId: String = "", val revision: String = "", val artifacts: List<Artifact> = emptyList(),
-    val images: List<String> = emptyList(), val steers: List<String> = emptyList(), private val desktopWait: Boolean = false) {
+    val images: List<String> = emptyList(), val steers: List<String> = emptyList(), private val desktopWait: Boolean = false,
+    val cursorApproval: Boolean = false, val codexApproval: Boolean = false) {
+    internal val approval get() = if (status == "question") Approval.of(cursorApproval, codexApproval) else null
     val waitingForDesktop get() = desktopWait && status == "queued" && target.startsWith("cursor:uia-") && turnId.isEmpty()
-    val statusLabel get() = if (waitingForDesktop) "未发送 · 等待解锁" else statusText(status)
+    val noticeStatus get() = approval?.status ?: status
+    val statusLabel get() = if (waitingForDesktop) "未发送 · 等待解锁" else statusText(noticeStatus)
     val desktopPending get() = status == "queued" || status == "tracking"
     val inFlight get() = desktopPending || status == "running" || status == "sending"
     val unfinished get() = inFlight || status == "question"
@@ -207,14 +330,22 @@ data class Task(val id: String, val target: String, val session: String, val tit
         return prompt.trim() == turn.prompt.trim() && turn.text.isNotBlank() && text.trimEnd().endsWith(turn.text.trim())
     }
     companion object {
-        fun read(o: JSONObject) = Task(o.getString("id"), o.getString("target"), o.getString("session"),
-            o.getString("title"), o.getString("prompt"), o.getString("text"), taskStatus(o), o.getLong("at"), o.optLong("startedAt", o.getLong("at")),
-            o.optLong("seq"), o.optString("turnId"), o.optString("revision"),
-            o.optJSONArray("artifacts")?.mapRows { Artifact(it.getString("key"), it.getString("name"),
-                it.getLong("size"), it.getLong("at")) }.orEmpty(), o.imageKeys(),
-            o.optJSONArray("steers")?.let { a -> List(a.length()) { a.getString(it) } }.orEmpty(),
-            // Older PCs set only awaitingReceipt while a native Cursor send is waiting for the desktop.
-            o.optBoolean("waitingForDesktop", o.optBoolean("awaitingReceipt")))
+        fun read(o: JSONObject): Task {
+            val approval = Approval.read(o)?.takeIf { o.optString("status") == "question" }
+            if (approval != null) return Task(o.getString("id"), o.getString("target"), o.getString("session"),
+                o.getString("title"), o.getString("prompt"), approval.notice, "question",
+                o.getLong("at"), o.optLong("startedAt", o.getLong("at")), o.optLong("seq"), o.optString("turnId"),
+                o.optString("revision"), cursorApproval = approval == Approval.Cursor, codexApproval = approval == Approval.Codex)
+            return Task(o.getString("id"), o.getString("target"), o.getString("session"),
+                o.getString("title"), o.getString("prompt"), o.getString("text"),
+                taskStatus(o), o.getLong("at"), o.optLong("startedAt", o.getLong("at")),
+                o.optLong("seq"), o.optString("turnId"), o.optString("revision"),
+                o.optJSONArray("artifacts")?.mapRows { Artifact(it.getString("key"), it.getString("name"),
+                    it.getLong("size"), it.getLong("at")) }.orEmpty(), o.imageKeys(),
+                o.optJSONArray("steers")?.let { a -> List(a.length()) { a.getString(it) } }.orEmpty(),
+                // Older PCs set only awaitingReceipt while a native Cursor send is waiting for the desktop.
+                o.optBoolean("waitingForDesktop", o.optBoolean("awaitingReceipt")))
+        }
     }
 }
 data class Pc(val endpoint: Endpoint, val status: String = "正在连接", val online: Boolean = false, val code: String = "",
@@ -357,7 +488,7 @@ internal fun Turn.codexReceipt(task: Task?): String? {
 }
 
 internal data class ActivityState(val task: Task?, val state: String, val issueKey: String? = null) {
-    val pending get() = state == "question"
+    val pending get() = state == "question" || Approval.fromStatus(state) != null
     val busy get() = state == "sending" || state == "running" || state == "queued" || state == "tracking"
     val problem get() = state in issueStates
     val label get() = when (state) {
@@ -376,10 +507,12 @@ internal data class ActivityState(val task: Task?, val state: String, val issueK
 // Only consider the newest receipt in this scope. Searching older receipts by
 // matching prompt would resurrect a previous failed send after a desktop reply.
 internal fun Pc.activity(turn: Turn): ActivityState {
+    val approval = turn.approval
     val task = tasks.firstOrNull { it.target == turn.target && it.session == turn.draftScope }?.takeIf { it.matches(turn) }
     val state = when {
         !live(turn.target) -> "cached"
         turn.readOnly || turn.state == "readonly" -> "readonly"
+        approval != null -> approval.status
         turn.question.isNotBlank() || turn.state == "question" -> "question"
         task?.status == "sending" -> "sending"
         task?.desktopPending == true -> task.status

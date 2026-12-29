@@ -8,7 +8,7 @@ import { createInterface } from "node:readline";
 import { TextSecurityGuard } from "../security/TextSecurityGuard";
 import type { BridgeResponse, SendPromptOptions } from "../types";
 import type { View, WindowInfo } from "./desktop";
-import { CodexQuestions, type QuestionDelivery, displayPrompt, itemPrompt, openQuestions, type AsyncQuestion, type QuestionItem } from "./codexQuestions";
+import { CodexQuestions, type QuestionDelivery, displayPrompt, itemPrompt, openQuestions, validAnswer, type AsyncQuestion, type QuestionItem } from "./codexQuestions";
 import { sha, type MobileStore, type Task } from "./store";
 
 import { activityLabel, type StepDetails } from "./steps";
@@ -21,7 +21,8 @@ import { ConversationPage, historyRow, timestamp } from "./conversationHistory";
 
 const target = "codex:local";
 const sanitize = (value: string) => TextSecurityGuard.sanitizeOutbound(value);
-type Thread = { id: string; name?: string; preview?: string; cwd: string; status?: {type: string};
+type ThreadStatus = { type: string; activeFlags?: string[] };
+type Thread = { id: string; name?: string; preview?: string; cwd: string; status?: ThreadStatus;
   historyMode?: "legacy" | "paginated"; path?: string | null };
 type Project = { key: string; cwd: string; label: string };
 type Session = { key: string; project: string; title: string; selected: boolean; projectKey?: string; projectLabel?: string };
@@ -49,7 +50,21 @@ type RequestId = number | string;
 interface Event {
   method: string;
   id?: RequestId;
-  params: { threadId?: string; turnId?: string; willRetry?: boolean; itemId?: string; delta?: string; item?: Item; turn?: Turn; questions?: Question[]; requestId?: RequestId };
+  params: { threadId?: string; turnId?: string; status?: ThreadStatus; willRetry?: boolean; itemId?: string; delta?: string; item?: Item; turn?: Turn; questions?: Question[]; requestId?: RequestId };
+}
+
+export const codexApprovalNotice = "Codex 正在等待审批，请在电脑上查看。";
+const approvals = new Set(["item/commandExecution/requestApproval", "item/fileChange/requestApproval", "item/permissions/requestApproval"]);
+function awaitingApproval(status?: ThreadStatus) {
+  return status?.type === "active" && Array.isArray(status.activeFlags) && status.activeFlags.includes("waitingOnApproval");
+}
+
+function approvalView(view: View): View {
+  // Old clients treat any non-empty Codex question as a reply box. Send only a hint.
+  return { target, title: view.title, session: view.session, turnId: view.turnId ?? "", workspace: view.workspace ?? "",
+    prompt: view.prompt, startedAt: view.startedAt ?? 0, text: "", question: "", questionHint: codexApprovalNotice,
+    choices: [], busy: true, submit: false, stop: false, freeform: false, codexApproval: true,
+    revision: sha(JSON.stringify(["codex-approval", view.session, view.turnId])) };
 }
 
 export function findCodex() {
@@ -120,13 +135,13 @@ export class CodexRpc {
   }
 
   write(message: object) { this.child?.stdin.write(JSON.stringify(message) + "\n"); }
-  private invoke(method: string, params: object): Promise<unknown> {
+  private invoke(method: string, params: object, timeout = 20000): Promise<unknown> {
     const id = ++this.sequence;
     return new Promise((ok, fail) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
         fail(new Error("Codex 本地接口超时，请先检查电脑上的任务状态。"));
-      }, 20000);
+      }, timeout);
       this.pending.set(id, (value, error) => {
         clearTimeout(timer);
         this.pending.delete(id);
@@ -139,10 +154,10 @@ export class CodexRpc {
     });
   }
 
-  async call<T>(method: string, params: object): Promise<T> {
+  async call<T>(method: string, params: object, timeout?: number): Promise<T> {
     this.ready ??= this.start();
     await this.ready;
-    return await this.invoke(method, params) as T;
+    return await this.invoke(method, params, timeout) as T;
   }
   async enqueue(threadId: string, text: string) {
     if (!/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(threadId)) throw new Error("无效的会话编号。");
@@ -181,6 +196,7 @@ export class CodexRpc {
 }
 
 function itemText(item: Item) {
+  if (item.questions?.some(q => q?.isSecret)) return "";
   switch (item.type) {
     case "agentMessage": case "plan": return item.text ?? "";
     case "commandExecution": case "fileChange": return activityLabel(item.type, item);
@@ -241,6 +257,8 @@ export class LocalCodex {
   private newProject: Project | undefined;
   private selected: Thread | undefined;
   private active: View | undefined;
+  private approval = false;
+  onUnsupportedApproval?: () => void;
   private turnId = "";
   private asking: { id: RequestId; questions: Question[]; answers: Record<string, { answers: string[] }> } | undefined;
   private busy = false;
@@ -286,7 +304,9 @@ export class LocalCodex {
   }
 
   private activeView() {
-    return this.forms.decorate({ ...this.active!, turnId: this.turnId }, this.turnId, openQuestions(this.liveItems));
+    const view = { ...this.active!, turnId: this.turnId };
+    if (this.approval && !view.question) return approvalView(view);
+    return this.forms.decorate(view, this.turnId, openQuestions(this.liveItems));
   }
 
   async sessions(): Promise<Session[]> {
@@ -386,6 +406,22 @@ export class LocalCodex {
     return { source: "codex", rows, next: page.nextCursor ?? "" };
   }
 
+  // The flag belongs to the thread, not to a particular turn. Only attach it
+  // to a live head, and check the head again after a positive metadata read.
+  // Another process may report notLoaded. Never resume the thread to find out.
+  private async approvalForHead(session: string, turn?: Turn): Promise<boolean> {
+    if (!session || !turn?.id || !unfinished(turn) || turn.completedAt != null) return false;
+    try {
+      const { thread } = await this.rpc.call<{thread: Thread}>("thread/read",
+        { threadId: session, includeTurns: false }, 1200);
+      if (thread?.id !== session || !awaitingApproval(thread.status)) return false;
+      const { data } = await this.rpc.call<{data: Turn[]}>("thread/turns/list",
+        { threadId: session, limit: 1, sortDirection: "desc", itemsView: "notLoaded" }, 1200);
+      const head = data[0];
+      return !!head && head.id === turn.id && unfinished(head) && head.completedAt == null;
+    } catch { return false; }
+  }
+
   async view(force = false): Promise<View> {
     if (this.active) return this.activeView();
     const thread = this.selected;
@@ -396,13 +432,14 @@ export class LocalCodex {
       threadId: thread.id, limit: 1, sortDirection: "desc", itemsView: "full"
     }) : undefined;
     const turn = thread && page ? (await this.recoverAnswers(thread, page.data))[0] : undefined;
+    const approval = !!thread && await this.approvalForHead(thread.id, turn);
     if (thread !== this.selected || this.active || version !== this.readVersion) return this.view();
-    return this.readTurn(thread, turn);
+    return this.readTurn(thread, turn, approval);
   }
 
   // A Codex question contains a plain-text mirror of its options. The chat renders
   // that item only as a card. Task history keeps the full transcript separately.
-  private readTurn(thread: Thread | undefined, turn: Turn | undefined): View {
+  private readTurn(thread: Thread | undefined, turn: Turn | undefined, approval: boolean): View {
     const prompt = turnPrompt(turn);
     const questions = openQuestions(turn?.items ?? []);
     const cards = new Set(questions.map(q => q.group));
@@ -425,6 +462,11 @@ export class LocalCodex {
       failed: turn?.status === "failed", question: "", choices: [], submit: false,
       revision: sha(JSON.stringify([session, turn?.id, turn?.status, pending, prompt, text, project?.key])) };
     this.readVersion++;
+    if (approval) {
+      const notice = approvalView(view);
+      if (thread) this.lastRead = { id: thread.id, time: Date.now(), view: notice, turn: turn?.id ?? "", questions: [] };
+      return notice;
+    }
     if (thread) this.lastRead = { id: thread.id, time: Date.now(), view, turn: turn?.id ?? "", questions };
     return this.forms.decorate(view, turn?.id ?? "", questions);
   }
@@ -466,6 +508,7 @@ export class LocalCodex {
     const version = this.readVersion;
     let head: Turn | undefined;
     let turn = await this.queuedTurn(task.session, queue, latest => { head = latest; });
+    const approval = !!turn && turn.id === head?.id && await this.approvalForHead(task.session, turn);
     if (turn && emptyCompletion(turn)) {
       // The phone can be reading a different session or have just reconnected.
       // Resolve the pinned thread via the account list, never via the active tab.
@@ -480,7 +523,17 @@ export class LocalCodex {
     if (head && this.onView && selected?.id === task.session && !this.active && version === this.readVersion) {
       const latest = turn && turn.id === head.id ? turn : (await this.recoverAnswers(selected, [head]))[0];
       if (this.selected === selected && !this.active && version === this.readVersion)
-        this.onView(this.readTurn(selected, latest));
+        this.onView(this.readTurn(selected, latest, approval));
+    }
+    if (approval && turn) {
+      if (task.codexApproval && task.status === "question" && queue.turn === turn.id) return;
+      return { ...task, status: "question", text: codexApprovalNotice, codexApproval: true, liveForm: true,
+        turnId: turn.id, awaitingReceipt: false, queue: { since: queue.since, after: queue.after, digest: queue.digest, turn: turn.id } };
+    }
+    const wasApproval = !!task.codexApproval;
+    if (wasApproval) {
+      task = { ...task, liveForm: false, status: "tracking", text: awaitingReply("Codex") };
+      delete task.codexApproval;
     }
     // A completion receipt is stronger than a temporary gap in desktop history.
     const missing = (): Task | undefined => {
@@ -510,7 +563,7 @@ export class LocalCodex {
       const status = waiting ? "question" : "tracking";
       delete recovered.emptySince;
       const display = text || awaitingReply("Codex");
-      if (queue.emptySince === undefined && !queue.missingSince && task.status === status && task.text === display && queue.turn === turn.id &&
+      if (!wasApproval && queue.emptySince === undefined && !queue.missingSince && task.status === status && task.text === display && queue.turn === turn.id &&
           pictures?.images?.length === task.images?.length) return;
       return { ...task, ...pictures, turnId: turn.id, status, text: display, queue: { ...recovered, turn: turn.id } };
     }
@@ -551,7 +604,10 @@ export class LocalCodex {
     const q = ask?.questions[0];
     this.active = { ...this.active, question: q ? sanitize(q.question) : "",
       choices: q?.options?.map(o => sanitize(o.label)) ?? [],
-      revision: sha(JSON.stringify([this.turnId, ask?.id, q?.id])) };
+      freeform: !!q,
+      questionHint: !q ? "" : (q.options?.length ? "选择一项或填写其他答案。" : "请填写答案。") +
+        (ask!.questions.length > 1 ? "最后一题答完后一起提交。" : ""),
+      revision: sha(JSON.stringify([this.turnId, ask?.id, q?.id, q?.question, q?.options])) };
     this.onView?.(this.activeView());
   }
 
@@ -564,6 +620,7 @@ export class LocalCodex {
     if (!writer || !this.active?.stop || this.active.session !== session || !turnId || this.turnId !== turnId)
       throw new Error("当前任务已变化，未追加。");
     const view = this.activeView();
+    if (view.codexApproval) throw new Error(codexApprovalNotice);
     if (this.asking || view.question || view.questionHidden || view.readOnly)
       throw new Error("请先处理当前提问。");
     if (this.steering) throw new Error("上一条追加指令仍在确认中。");
@@ -583,6 +640,7 @@ export class LocalCodex {
 
   async control(revision: string, index: number, reply?: string) {
     const view = await this.view(true);
+    if (view.codexApproval) throw new Error(codexApprovalNotice);
     if (!this.selected || revision !== view.revision || this.selected.id !== view.session) throw new Error("该操作已过期。");
     if (index === -1 && this.active?.stop && this.turnId) {
       await this.writer!.call("turn/interrupt", { threadId: this.selected.id, turnId: this.turnId });
@@ -606,7 +664,7 @@ export class LocalCodex {
     const ask = this.asking;
     const q = ask?.questions[0];
     const answer = index === -3 ? reply?.trim() : q?.options?.[index]?.label;
-    if (!ask || !q || !answer || q.isSecret) throw new Error("该提问无法远程回答。");
+    if (!ask || !q || q.isSecret || !validAnswer(answer)) throw new Error("该提问无法远程回答。");
     ask.answers[q.id] = { answers: [answer] };
     ask.questions.shift();
     if (!ask.questions.length) {
@@ -671,22 +729,49 @@ export class LocalCodex {
         const finish = (result: BridgeResponse) => { complete = true; done(result); };
         const failed = (error: unknown) => { complete = true; fail(error); };
         writer.onExit = () => failed(new Error("Codex 本地连接已断开。"));
+        const setApproval = (value: boolean) => {
+          if (this.approval === value || !this.active || complete) return;
+          this.approval = value;
+          this.onView?.(this.activeView());
+        };
+        // Reject unsupported RPCs immediately. Keep only a turn ID if one
+        // preceded turn/start, never its request body or an approval handle.
+        const earlyRejections = new Set<string>();
+        let notified = false;
+        const unsupported = () => {
+          setApproval(false);
+          if (!notified && !complete) {
+            notified = true;
+            this.onUnsupportedApproval?.();
+          }
+        };
         const receive = ({ method, params: p, id }: Event) => {
           if (complete) return;
           if (id !== undefined) {
             if (method === "item/tool/requestUserInput" && p.threadId === thread.id && p.turnId === this.turnId && p.questions?.length &&
-                !p.questions.some(q => q.isSecret) && !this.asking) {
-              this.asking = { id, questions: p.questions, answers: {} };
+                !this.asking && p.questions.every(q => q?.id && q.id !== "__proto__" && q.question?.trim() && !q.isSecret &&
+                  sanitize(q.question) === q.question && (q.options ?? []).every(o => o.label && sanitize(o.label) === o.label)) &&
+                new Set(p.questions.map(q => q.id)).size === p.questions.length) {
+              this.asking = { id, questions: [...p.questions], answers: {} };
               this.showQuestion();
             } else {
               // Never grant execution, filesystem or external tool approval from a generic chat action.
               writer.write({ id, error: { code: -32601, message: "Not supported by Courier" } });
+              if (approvals.has(method) && p?.threadId === thread.id && p.turnId) {
+                if (!this.turnId) earlyRejections.add(p.turnId);
+                else if (p.turnId === this.turnId) unsupported();
+              }
             }
             return;
           }
           if (p?.threadId !== thread.id || !this.active) return;
           if ((p.turnId && p.turnId !== this.turnId) || (p.turn?.id && p.turn.id !== this.turnId)) return;
+          if (method === "thread/status/changed") {
+            setApproval(awaitingApproval(p.status));
+            return;
+          }
           if (method === "turn/completed" && !p.turn?.id && !p.turnId) return;
+          if (method === "turn/completed") setApproval(false);
           if (method === "serverRequest/resolved" && this.asking && this.asking.id === p.requestId) {
             this.asking = undefined;
             this.showQuestion();
@@ -760,6 +845,8 @@ export class LocalCodex {
         // start response. Only the response to our own RPC identifies our turn.
         const early: Event[] = [];
         writer.onEvent = event => {
+          // A thread-only status during resume may belong to the preceding turn.
+          if (event.method === "thread/status/changed" && event.id === undefined) return;
           if (event.params?.threadId === thread.id &&
               (event.id === undefined || event.method === "item/tool/requestUserInput")) early.push(event);
           else receive(event);
@@ -773,6 +860,8 @@ export class LocalCodex {
             this.active.stop = true;
             writer.onEvent = receive;
             this.onView?.(this.activeView());
+            if (earlyRejections.has(turn.id)) unsupported();
+            earlyRejections.clear();
             for (const event of early) receive(event);
             early.length = 0;
           }).catch(failed);
@@ -786,6 +875,7 @@ export class LocalCodex {
         this.writer = undefined;
       }
       this.active = undefined;
+      this.approval = false;
       this.lastRead = undefined;
       this.asking = undefined;
       this.liveItems = [];

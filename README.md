@@ -102,7 +102,7 @@ Courier 通过 CDP 读取当前对话中渲染的文本。Cursor 识别 Composer
 > - QQ 私聊与企业微信智能机器人同步公开步骤和正文。QQ 群聊、企业微信自建应用分次发进度，再发终稿。
 > - Cursor 与 Windsurf 的 `/start` 快捷操作：新对话 | 上一条 · Ask 模式 | Code 模式 · Plan 模式 | Context % · 重启 · 帮助。
 > - VS Code 的 `/model`、`/models` 会从当前可见的模型控件做 best-effort 探测/列表；结果取决于本机聊天 UI 状态。
-> - `/restart` 会重启 Courier 进程本身（Windows 走 `start-courier.ps1`），不关闭 IDE；起来后会通知「Courier 已重启并上线。」
+> - `/restart` 只重启 Courier，已打开的 IDE 保持原样。Windows 上看护进程确认接手后，原服务才会退出。
 > - Context 输出尽量精简：`Context status` / `• Context 20%`（不含路径和备注）。
 > - 支持标注遵循约定：`official`、`best-effort`、`unsupported-contract`。
 
@@ -240,6 +240,18 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\windows\instal
 
 托盘只会停止或重启经核对属于本目录的新版 Courier 进程。存在未结束的手机任务、正在传输的文件或无法验证进程时，先处理任务或检查服务日志。首次从旧版升级需要按原方式重启一次。
 
+
+#### Windows 服务看护
+
+启动 Courier 时会同时启动看护进程，不用另装服务。同一目录只保留一个看护进程。用旧版托盘升级的电脑，首次使用时点「仅退出托盘」，再打开新版托盘。
+
+远程重启时，收到「正在重启」表示看护已接手。等手机重新显示在线后再操作。服务进程异常退出，或启动 45 秒后健康检查仍未通过，看护会依次间隔 2 秒、5 秒、15 秒、30 秒、1 分钟重试，之后每 5 分钟再试一次。连续正常运行 1 分钟后，重试间隔重置。
+
+运行中每 10 秒检查一次本机 `/health`。连续 3 次失败，且上次检查时服务空闲，才会重启。上次检查时仍有任务，会先保留进程。手机网络断开、IDE 未打开都不会单独触发重启。
+
+托盘「停止服务」和 `stop-courier.ps1` 会一并停止看护。要查重启过程，先看 `tmp/courier-watch.log`，再按时间查 `tmp/courier-autostart.log` 中的启动错误。端口已被占用时启动脚本会跳过，不会接管其他程序。
+
+#### 登录后启动
 
 Courier 需要在当前用户的 Windows 会话中连接本机 Cursor，因此使用「登录时」计划任务启动。
 

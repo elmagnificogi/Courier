@@ -7,13 +7,15 @@ import { logger } from "../logger";
 import { TextSecurityGuard } from "../security/TextSecurityGuard";
 import { Desktop, listWindows, mergeMobileWindows, View, WindowInfo } from "./desktop";
 import { launchDesktop } from "../platform/IdeLauncher";
-import { LocalCodex } from "./localCodex";
+import { codexApprovalNotice, LocalCodex } from "./localCodex";
 import { claimLocalTask, queueBoundary, localTasksActive } from "../tasks/localOwnership";
 import { MobileStore, name, recoveryTask, sha, Task } from "./store";
 import { openLocalAccess } from "./localAccess";
 import { NativeCursor } from "./nativeCursor";
 import { CursorNotSubmitted } from "./cursorUIA";
-import { CursorHistory } from "./cursorHistory";
+import { CursorHistory, type Transcript } from "./cursorHistory";
+import { approvalNotice, cursorApprovalView, pendingCursorInput } from "./cursorPending";
+import { cursorReviewCommand, CursorReviews } from "./cursorReview";
 import { MobilePaths } from "./relay";
 import { awaitingReply, missingReply, replyGraceMs, TaskFlow, viewState } from "../tasks/TaskFlow";
 import { taskHistory } from "./conversationHistory";
@@ -26,6 +28,7 @@ const hex = z.string().regex(/^[a-f0-9]{64}$/);
 const target = z.string().regex(/^(cursor|codex):[a-zA-Z0-9_-]{1,120}$/);
 const command = z.discriminatedUnion("type", [
   fileCommand,
+  cursorReviewCommand,
   z.object({ type: z.literal("outbox"), target, session: z.string().min(1).max(2048), version: z.string().max(64),
     op: z.enum(["add","edit","up","down","cancel","resume","skip","clear"]), item: z.string().uuid().optional(),
     text: z.string().max(16000).optional(), id: z.string().uuid(), revision: hex }).strict(),
@@ -44,7 +47,8 @@ const command = z.discriminatedUnion("type", [
   z.object({ type: z.literal("sessions"), target }),
   z.object({ type: z.literal("switch"), target, revision: hex, key: z.string().min(1).max(2048).optional() }),
   z.object({ type: z.literal("control"), target, revision: hex, id: z.string().uuid().optional(),
-    index: z.number().int().min(-5).max(50), reply: z.string().trim().min(1).max(16000).optional() }),
+    index: z.number().int().min(-5).max(50), reply: z.string().trim().min(1).max(16000).optional(),
+    group: z.number().int().min(1).max(50).optional() }),
   z.object({ type: z.literal("steer"), target: z.literal("codex:local"), id: z.string().uuid(),
     session: z.string().min(1).max(2048), turnId: z.string().min(1).max(256), revision: hex,
     text: z.string().trim().min(1).max(16000) }).strict(),
@@ -69,6 +73,7 @@ export async function serveMobile(store: MobileStore, host: string, port: number
   const writers = new Map<string, LocalCodex>();
   const steering = new Set<string>();
   const outbox = new Outbox(store);
+  const reviews = new CursorReviews(store);
   const running = new Map<string, Task>();
   const probes = new Set<string>();
   const cursorWatch = new Map<string, Task>();
@@ -133,7 +138,7 @@ export async function serveMobile(store: MobileStore, host: string, port: number
     lanesChanged();
   };
   const viewMessage = (view: View) => ({ type: "view", view: { ...view, state: viewState(view),
-    ...(view.target === "codex:local" ? { canSteer: !!(view.busy && view.turnId && !view.question &&
+    ...(view.target === "codex:local" ? { canSteer: !!(view.busy && view.turnId && !view.codexApproval && !view.question &&
       !view.questionHidden && !view.readOnly && (view.stop || view.canSteer)) } : {}) } });
   // A device owns its browsing position. Writers remain exclusive per real
   // session, regardless of how many phones are reading the same conversation.
@@ -162,6 +167,17 @@ export async function serveMobile(store: MobileStore, host: string, port: number
     if (project) view = { ...view, workspace: "cursor:" + sha(project) };
     // Older phones render the active Cursor view instead of the waiting task.
     const pending = running.get(scopeOf(view.target, view.session));
+    if (project && view.turnId && !view.question && !view.readOnly && !view.minimized) {
+      const recovered = [...cursorWatch.values()].find(t => t.status === "question" &&
+        t.target === view.target && t.session === view.session && t.turnId === view.turnId);
+      if (pending?.cursorApproval || recovered?.cursorApproval) {
+        view = cursorApprovalView(view, pending?.cursorApproval ? pending : recovered!);
+      } else if (recovered) {
+        // The database can restore the wording, never the desktop button handles.
+        view = { ...view, busy: true, stop: false, submit: false, freeform: false, choices: [],
+          questionHint: recovered.text + "\n\n" + (view.questionHint || "暂时没连上这份问卷的选项，正在重新读取。") };
+      }
+    }
     if (pending?.waitingForDesktop && pending.revision === view.revision && !view.readOnly &&
         !view.question && !view.questionHidden && !view.questionHint) {
       view = { ...view, questionHint: pending.text };
@@ -190,6 +206,9 @@ export async function serveMobile(store: MobileStore, host: string, port: number
     if (!force && JSON.stringify(old) === JSON.stringify(view)) return;
     b.views.set(view.target, view);
     toDevice(pin, viewMessage(view));
+    if ((view.cursorApproval || view.codexApproval) && old?.revision !== view.revision &&
+        [...clients].some(([socket, owner]) => owner === pin && allowed(socket) && socket.readyState === WebSocket.OPEN))
+      logger.info((view.codexApproval ? "Codex" : "Cursor") + " approval notice sent to paired mobile connection");
     if (view.target === "codex:local" && !view.question && !view.questionHidden && !view.busy &&
         view.turnId && !view.readOnly && old?.revision !== view.revision)
       resolveQuestions(view.target, view.session, view.turnId);
@@ -216,7 +235,7 @@ export async function serveMobile(store: MobileStore, host: string, port: number
         const agent = writers.get(selected ?? "") ?? reader;
         let next = await agent.view(force);
         if (agent === reader && next.busy && next.turnId && next.session === selected &&
-            !next.readOnly && !next.question && !next.questionHidden &&
+            !next.readOnly && !next.codexApproval && !next.question && !next.questionHidden &&
             await reader.rpc.shared.canSteer(next.session, next.turnId)) {
           // Streaming text changes the reader's revision on every update. Bind
           // drafts to this writable turn, never to a transient partial answer.
@@ -476,6 +495,12 @@ export async function serveMobile(store: MobileStore, host: string, port: number
           monitors.get(task.id)!.abort();
           return emit(socket, { type: "trackingResult", id: msg.id });
         } else if (!cursorWatch.delete(task.id)) throw new Error("此任务当前无法解除跟踪。");
+        if (task.cursorApproval || task.codexApproval) {
+          delete task.cursorApproval;
+          delete task.codexApproval;
+          task.liveForm = false;
+          task.text = "已结束跟踪。";
+        }
         delete task.queue;
         save({ ...task, status: "interrupted" });
       } else {
@@ -504,6 +529,20 @@ export async function serveMobile(store: MobileStore, host: string, port: number
     if (!windows.some(w => w.target === msg.target)) throw new Error("窗口已关闭，请刷新。");
     const browser = browse(pin);
     const agent = msg.target === local?.info.target ? browser.codex! : resolve(msg.target);
+    if (msg.type === "cursorReview") {
+      if (!(agent instanceof NativeCursor)) throw new Error("当前审批不支持手机处理，请在 Cursor 核对。");
+      const result = await reviews.handle(socket, pin, msg, agent, () => {
+        if (closed || maintaining || restarting || !allowed(socket) || socket.readyState !== WebSocket.OPEN ||
+            native.get(msg.target) !== agent || browser.archive.has(msg.target)) return;
+        const view = browser.views.get(msg.target);
+        const task = running.get(scopeOf(msg.target,msg.session)) ?? [...cursorWatch.values()].find(t =>
+          t.target === msg.target && t.session === msg.session && t.turnId === msg.turnId && t.revision === msg.revision);
+        return view && task ? {view,task} : undefined;
+      });
+      if (allowed(socket) && store.canReviewCursor(pin)) emit(socket,result);
+      if (msg.action !== "inspect") void refresh(true).catch(() => undefined);
+      return;
+    }
     if (msg.type === "sessions") {
       const sessions = await agent.sessions();
       const archive = browser.archive.get(msg.target);
@@ -539,6 +578,7 @@ export async function serveMobile(store: MobileStore, host: string, port: number
     if (msg.type === "outbox") {
       if (!view || view.session !== msg.session || (msg.op === "resume" && view.revision !== msg.revision))
         throw new Error("请核对当前会话后再操作。");
+      if (view.codexApproval) throw new Error(codexApprovalNotice);
       const scope = scopeOf(view.target, view.session);
       const task = running.get(scope) ?? queued.get(scope);
       if (!task && !view.busy && !view.question && view.revision !== msg.revision)
@@ -548,6 +588,7 @@ export async function serveMobile(store: MobileStore, host: string, port: number
       return emit(socket, { type: "outboxResult", id: msg.id });
     }
     if (!view || view.revision !== msg.revision) throw new Error("会话已更新，请刷新后重试。");
+    if (view.codexApproval && msg.type !== "switch") throw new Error(codexApprovalNotice);
     if (msg.type === "steer") {
       const writer = writers.get(msg.session);
       const scope = scopeOf(msg.target, msg.session);
@@ -571,7 +612,7 @@ export async function serveMobile(store: MobileStore, host: string, port: number
         else {
           const fresh = await agent.view(true);
           if (fresh.session !== msg.session || fresh.turnId !== msg.turnId || !fresh.busy ||
-              fresh.readOnly || fresh.question || fresh.questionHidden) throw new Error("任务已变化，未追加。");
+              fresh.readOnly || fresh.codexApproval || fresh.question || fresh.questionHidden) throw new Error("任务已变化，未追加。");
           await agent.rpc.shared.steer(msg.session, msg.turnId, msg.text, msg.id,
             () => !!selected() && agent.selectedSession === msg.session && !closed);
         }
@@ -587,16 +628,24 @@ export async function serveMobile(store: MobileStore, host: string, port: number
       return toDevice(pin, { type: "receipt", id: msg.id, accepted: true });
     }
     if (msg.type === "control") {
+      if (view.cursorApproval) throw new Error(approvalNotice);
+      if (msg.group !== undefined && (!(agent instanceof NativeCursor) || msg.index !== -3 ||
+          !view.freeformGroups?.includes(msg.group))) throw new Error("请核对当前提问和题号。");
+      if ((msg.index === -3) !== !!msg.reply) throw new Error("请核对回答内容。");
       if (msg.reply && !TextSecurityGuard.evaluatePrompt(msg.reply).allowed) throw new Error("回答被安全策略拦截。");
       if (browser.archive.has(msg.target)) throw new Error("历史记录仅供查看。");
       const owner = agent instanceof LocalCodex ? writers.get(view.session) ?? agent : agent;
-      const notice = await owner.control(msg.revision, msg.index, msg.reply);
+      const notice = owner instanceof NativeCursor
+        ? await owner.control(msg.revision, msg.index, msg.reply, msg.group)
+        : await owner.control(msg.revision, msg.index, msg.reply);
+      if (agent instanceof NativeCursor) {
+        // Publish the new revision before unlocking the next choice on the phone.
+        // A failed refresh must not turn a completed action into a retry.
+        await agent.view().then(next=>publishView(next,true)).catch(()=>undefined);
+      }
       if (msg.id) emit(socket, { type: "controlResult", id: msg.id, ok: true });
       if (notice) emit(socket, { type: "notice", text: notice });
-      if (agent instanceof NativeCursor) {
-        // A completed action must not be reported as failed if the window closes immediately afterwards.
-        await agent.view().then(next=>publishView(next,true)).catch(()=>undefined);
-      } else await refresh(true);
+      if (!(agent instanceof NativeCursor)) await refresh(true);
       return;
     }
     if (msg.type === "switch") {
@@ -669,6 +718,11 @@ export async function serveMobile(store: MobileStore, host: string, port: number
       }
       if (agent instanceof LocalCodex) {
         if (view.session) writers.set(view.session, agent);
+        agent.onUnsupportedApproval = () => {
+          const owner = lane?.owner ?? initiator;
+          if (owner && !closed && writers.get(task.session) === agent)
+            toDevice(owner, { type: "notice", text: "Codex 请求了权限，Courier 未授权。请在电脑上核对任务结果。" });
+        };
         agent.onView = next => {
           if (closed || writers.get(next.session) !== agent) return;
           recordView(task, next);
@@ -679,18 +733,27 @@ export async function serveMobile(store: MobileStore, host: string, port: number
       try {
         const response = await agent.send(revision, prompt, {
           ...(monitor ? { signal: monitor.signal } : {}),
-          ...(agent instanceof NativeCursor ? { waitForDesktop: () => {
-            const owner = lane?.owner ?? initiator;
-            if (closed || !owner || !store.authorized(owner) || monitor?.signal.aborted) return false;
-            if (task.status !== "queued") {
-              submitted = false;
-              task.status = "queued";
-              task.waitingForDesktop = true;
-              task.text = "消息尚未发送到 Cursor。解锁电脑或重连远程桌面后，Courier 会核对会话再发送。";
-              save(task);
+          ...(agent instanceof NativeCursor ? {
+            waitingForApproval: (session: string, turn: Transcript, hasQuestion: boolean) => {
+              if (closed || !task.cursorProject || !turn.turnId || session !== task.session ||
+                  (task.turnId && task.turnId !== turn.turnId)) return false;
+              const pending = hasQuestion ? undefined : pendingCursorInput({ ...task, turnId: turn.turnId }, turn);
+              if (pending?.kind === "approval") task.turnId = turn.turnId;
+              return syncApproval(task, pending?.kind === "approval" ? pending.revision : undefined, "running");
+            },
+            waitForDesktop: () => {
+              const owner = lane?.owner ?? initiator;
+              if (closed || !owner || !store.authorized(owner) || monitor?.signal.aborted) return false;
+              if (task.status !== "queued") {
+                submitted = false;
+                task.status = "queued";
+                task.waitingForDesktop = true;
+                task.text = "消息尚未发送到 Cursor。解锁电脑或重连远程桌面后，Courier 会核对会话再发送。";
+                save(task);
+              }
+              return true;
             }
-            return true;
-          } } : {}),
+          } : {}),
           onSubmitting: () => {
             if (agent instanceof NativeCursor && task.status === "queued") {
               delete task.waitingForDesktop;
@@ -703,7 +766,7 @@ export async function serveMobile(store: MobileStore, host: string, port: number
           },
           onProgress: event => {
             const step = flow.progress(event);
-            if (!step || closed) return;
+            if (!step || closed || task.cursorApproval || task.codexApproval) return;
             task.text = step.text;
             task.status = task.liveForm ? "question" : step.status;
             task.awaitingReceipt = false;
@@ -756,6 +819,9 @@ export async function serveMobile(store: MobileStore, host: string, port: number
           task.text = message;
         }
       }
+      if (task.cursorApproval && task.text === approvalNotice) task.text = "";
+      delete task.cursorApproval;
+      delete task.codexApproval;
       delete task.liveForm;
       delete task.waitingForDesktop;
       task.awaitingReceipt = false;
@@ -772,6 +838,7 @@ export async function serveMobile(store: MobileStore, host: string, port: number
     } finally {
       if (agent instanceof LocalCodex) {
         delete agent.onView;
+        delete agent.onUnsupportedApproval;
         if (writers.get(task.session) === agent) writers.delete(task.session);
       }
       release?.();
@@ -791,18 +858,43 @@ export async function serveMobile(store: MobileStore, host: string, port: number
       if (!task.turnId && native.has(view.target)) task.revision = view.revision;
       return;
     }
-    const waiting = !!view.question;
+    const waiting = !!view.question || !!view.codexApproval;
     if (task.turnId && task.turnId !== view.turnId) return;
     const newImages = view.images && view.images.length > (task.images?.length ?? 0);
-    if (task.turnId === view.turnId && !!task.liveForm === waiting && !newImages) return;
+    if (task.turnId === view.turnId && !!task.liveForm === waiting &&
+        !!task.codexApproval === !!view.codexApproval && !newImages) return;
+    if (view.codexApproval) task.codexApproval = true;
+    else delete task.codexApproval;
     if (newImages && view.images) task.images = view.images;
     task.turnId = view.turnId;
     task.liveForm = waiting;
     task.status = waiting ? "question" : "running";
     task.awaitingReceipt = false;
-    task.text = waiting ? view.text + "\n\n" + view.question :
+    task.text = view.codexApproval ? codexApprovalNotice : waiting ? view.text + "\n\n" + view.question :
       view.text || awaitingReply(view.target === "codex:local" ? "Codex" : "Cursor");
     save(task);
+  }
+
+  // Use the same read-only notice for an active send and a recovered task.
+  // Keep the raw window frame in views so clearing the notice restores it.
+  function syncApproval(task: Task, revision: string | undefined, resume: "running" | "tracking") {
+    if (revision && task.cursorApproval && task.revision === revision) return true;
+    if (!revision && !task.cursorApproval) return false;
+    if (revision) {
+      task.cursorApproval = true;
+      task.revision = revision;
+    } else {
+      delete task.cursorApproval;
+      delete task.revision;
+    }
+    task.status = revision ? "question" : resume;
+    task.liveForm = !!revision;
+    task.awaitingReceipt = false;
+    task.text = revision ? approvalNotice : awaitingReply("Cursor");
+    const current = views.get(task.target);
+    if (current?.session === task.session && current.turnId === task.turnId) publishView(current, true);
+    save(task);
+    return !!revision;
   }
 
   // Read only the exact transcript/turn observed before a tab change or restart.
@@ -811,22 +903,68 @@ export async function serveMobile(store: MobileStore, host: string, port: number
     const history = new CursorHistory("Courier - " + task.cursorProject + " - Cursor");
     cursorWatch.set(task.id, task);
     let misses = 0;
+    let lostForm = 0;
     let emptySince: number | undefined;
     const poll = async () => {
       if (closed || cursorWatch.get(task.id) !== task) return;
-      const turn = await history.list().then(rows => {
+      let pending: string | undefined;
+      let approval: string | undefined;
+      const turn = await history.list().then(async rows => {
         const row = rows.find(r => r.id === task.session);
-        return row && history.findTurn(row, task.turnId!);
+        if (!row) return;
+        const latest = await history.read(row);
+        if (latest.turnId !== task.turnId) return history.findTurn(row, task.turnId!);
+        if (!latest.ended) {
+          const live = views.get(task.target);
+          if (live?.session === task.session && live.turnId === task.turnId && live.question && !live.readOnly) {
+            pending = [live.question, ...live.choices].join("\n");
+          } else {
+            const input = pendingCursorInput(task, latest);
+            if (input?.kind === "approval") approval = input.revision;
+            else pending = input?.text;
+          }
+        }
+        return latest;
       }).catch(() => undefined);
       if (closed || cursorWatch.get(task.id) !== task) return;
       if (!turn || turn.turnId !== task.turnId) {
         if (++misses >= 10) {
           cursorWatch.delete(task.id);
+          syncApproval(task, undefined, "tracking");
           save({ ...task, status: "interrupted" });
           return;
         }
       } else {
         misses = 0;
+        if (syncApproval(task, approval, "tracking")) {
+          lostForm = 0;
+          emptySince = undefined;
+          setTimeout(poll, 3000).unref();
+          return;
+        }
+        if (pending) {
+          lostForm = 0;
+          emptySince = undefined;
+          if (task.status !== "question" || task.text !== pending) {
+            task.status = "question";
+            task.liveForm = true;
+            task.text = pending;
+            save(task);
+          }
+          setTimeout(poll, 3000).unref();
+          return;
+        }
+        if (task.status === "question") {
+          // Let a transient locked database or a tab change settle before clearing the card.
+          if (!turn.ended && ++lostForm < 3) {
+            setTimeout(poll, 3000).unref();
+            return;
+          }
+          task.status = "tracking";
+          task.liveForm = false;
+          task.text = turn.text || awaitingReply("Cursor");
+          if (!turn.ended) save(task);
+        }
         if (turn.ended && !turn.stopped && !turn.failed && (!turn.text.trim() || turn.stepsOnly)) {
           if (emptySince === undefined) {
             emptySince = Date.now();
@@ -859,6 +997,8 @@ export async function serveMobile(store: MobileStore, host: string, port: number
     const first = lane.items[0];
     if (!store.authorized(owner)) { outbox.revoke(owner); return; }
     if (!first || probes.has(scope)) return;
+    if ([...cursorWatch.values()].some(t => t.target === target && t.session === session && t.cursorApproval))
+      return explain(lane, "等待电脑上的 Cursor 审批");
     const previous = after ? store.task(after) : undefined;
     if (after && previous?.status !== "done") return explain(lane, queueReason(lane,previous));
     if (running.has(scope) || queued.has(scope) || active.has(target)) return explain(lane, "等待窗口空闲");
@@ -894,6 +1034,7 @@ export async function serveMobile(store: MobileStore, host: string, port: number
       browse(pin);
       emit(socket, { type: "ready", v: 1, version, maintenance: maintenanceText, name, pin: identity.pin, ...(host ? {} : { routes: paths.routes }),
         features: [...(streams.has(socket) ? ["fileResume", "queueActions", "outbox", "parallel", "tracking", "stream", "delivery", ...(local ? ["steer"] : [])] : []), "history", "receipts", "delta", "files", "imagePreview", "codexProjects", ...(launch ? ["launchDesktop"] : []),
+          ...(access?.cursor && store.canReviewCursor(pin) ? ["cursorReview"] : []),
           ...(launch && access?.cursor ? ["launchAgents"] : []), ...(maintenance ? ["restart"] : []),
           ...(maintenance?.upgrade ? ["upgrade"] : [])] });
       snapshot(socket);

@@ -15,6 +15,14 @@ class SettingsTest {
         assertEquals(TaskAlert("PC", "开发 · 待回答"), defaults.alert("PC", "开发", "question"))
     }
 
+    @Test fun terminalApprovalUsesQuestionPreferencesAndFixedText() {
+        for (kind in Approval.entries) {
+            assertEquals(TaskAlert("PC · ${kind.ide} 待审批", kind.notice), defaults.alert("PC", "项目", kind.status))
+            assertEquals(TaskAlert("Courier", "待审批"), defaults.copy(hideDetails = true).alert("PC", "项目", kind.status))
+            assertNull(defaults.copy(questionAlerts = false).alert("PC", "项目", kind.status))
+        }
+    }
+
     @Test fun everyHomeTabCombinationPreservesVisibleSelectionOrFallsBackInOrder() {
         val tabs = HomeTab.entries
         for (mask in 0 until (1 shl tabs.size)) {

@@ -103,6 +103,12 @@ export async function testMobileFlow(root: string, pin: string, tls: { ca: strin
   store.save(deferred);
   store.interrupt();
   assert.equal(store.task(sample.id)?.queue?.turn, "known");
+  store.save({ ...sample, status: "question", codexApproval: true, text: "待审批", liveForm: true, awaitingReceipt: false });
+  store.interrupt();
+  assert.equal(store.task(sample.id)?.status, "tracking");
+  assert.ok(!store.task(sample.id)?.codexApproval);
+  assert.equal(store.task(sample.id)?.text, "");
+  assert.equal(store.task(sample.id)?.queue?.turn, "known");
   assert.equal(store.task(deferred.id)?.status,"interrupted");
   assert.equal(store.task(deferred.id)?.waitingForDesktop,undefined);
   assert.equal(store.task(deferred.id)?.awaitingReceipt,false);
@@ -135,8 +141,11 @@ export async function testMobileFlow(root: string, pin: string, tls: { ca: strin
   const interrupted: string[] = [];
   const steers: Array<{threadId: string; expectedTurnId: string; clientUserMessageId: string; input: {text: string}[]}> = [];
   const receipts: string[] = [];
+  let awaitingApproval = false;
   reader.call = async <T>(method: string, args: object) => {
     if (method === "thread/list") return { data: threads } as T;
+    if (method === "thread/read") return { thread: { id:(args as {threadId:string}).threadId,
+      status:{type:"active",activeFlags:awaitingApproval ? ["waitingOnApproval"] : []} } } as T;
     assert.equal(method, "thread/turns/list");
     const turn = turns.get((args as {threadId: string}).threadId);
     return { data: turn ? [turn] : [] } as T;
@@ -197,17 +206,19 @@ export async function testMobileFlow(root: string, pin: string, tls: { ca: strin
   await assert.rejects(store.images.preview("0".repeat(64), false, async () => Buffer.from("<svg/>")));
   const service = await serveMobile(store, "127.0.0.1", 0, async () => [], undefined, undefined, undefined, local);
   const url = "wss://127.0.0.1:" + (service.server.address() as AddressInfo).port + "/mobile/v1?stream=1";
-  const socket = new WebSocket(url, config);
   let current: View | undefined;
   let lane: Lane | undefined;
   const errors: string[] = [];
-  socket.on("message", raw => {
+  const approvalNotices: string[] = [];
+  const connectPrimary = () => new WebSocket(url, config).on("message", raw => {
     const msg = JSON.parse(raw.toString());
+    if (msg.type === "notice" && msg.text.includes("未授权")) approvalNotices.push(msg.text);
     if (msg.type === "view") current = msg.view;
     if (msg.type === "receipt" && msg.accepted) receipts.push(msg.id);
     if (msg.type === "outbox") lane = msg.lanes[0];
     if (msg.type === "error") errors.push(msg.text);
   });
+  let socket = connectPrimary();
   const wait = async (ok: () => boolean) => {
     for (let i = 0; i < 250 && !ok(); i++) await delay(20);
     assert.ok(ok(), "timed out: " + errors.join(","));
@@ -284,6 +295,36 @@ export async function testMobileFlow(root: string, pin: string, tls: { ca: strin
     send("send", { id: first, text: "A" });
     await wait(() => !!current?.stop);
     assert.equal(store.task(first)?.turnId, runs[0]?.turnId);
+    const flag = (activeFlags: string[]) => runs[0]!.writer.onEvent!({ method: "thread/status/changed",
+      params: {threadId: "a", status: {type: "active", activeFlags}} });
+    flag(["waitingOnApproval"]);
+    await wait(() => !!current?.codexApproval);
+    assert.equal(store.task(first)?.codexApproval, true);
+    assert.equal(store.task(first)?.status, "question");
+    assert.equal(current!.question, "");
+    assert.equal(current!.stop, false);
+    assert.equal(current!.questionHint, store.task(first)?.text);
+    change("add", { text: "not queued" });
+    await wait(() => errors.length === 1);
+    assert.match(errors.pop()!, /审批/);
+    assert.ok(!lane?.items.length);
+    send("control", {index:-3, reply:"test"});
+    await wait(() => errors.length === 1);
+    assert.match(errors.pop()!, /审批/);
+    assert.equal(steers.length, 0);
+    flag([]);
+    await wait(() => !!current?.stop);
+    assert.ok(!current!.codexApproval && !store.task(first)?.codexApproval);
+    assert.equal(store.task(first)?.status, "running");
+    const denied: object[] = [];
+    runs[0]!.writer.write = msg => { denied.push(msg); };
+    const requests = ["other", "a", "a"];
+    for (const [id, threadId] of requests.entries())
+      runs[0]!.writer.onEvent!({method:"item/fileChange/requestApproval",id,params:{threadId,turnId:runs[0]!.turnId}});
+    await wait(() => approvalNotices.length === 1);
+    assert.equal(denied.length, 3);
+    assert.ok(denied.every(reply => "error" in reply && !("result" in reply)));
+    assert.ok(!current!.codexApproval && !store.task(first)?.codexApproval);
     runs[0]!.writer.onEvent!({method:"item/completed",params:{ threadId:"a",turnId:runs[0]!.turnId,item:output }});
     await wait(() => current?.images?.[0] === imageKey);
     assert.deepEqual(store.task(first)?.images, [imageKey]);
@@ -422,6 +463,11 @@ export async function testMobileFlow(root: string, pin: string, tls: { ca: strin
     assert.ok(!current!.questionHint);
     assert.equal(runs.length, 5);
     assert.equal(errors.length, 0, errors.join(", "));
+    // Start the shared-turn scenario on a fresh connection. The combined
+    // scenarios otherwise exceed the 30 commands per connection in 10s.
+    await new Promise<void>(resolve => { socket.once("close", resolve); socket.close(); });
+    current = undefined;
+    socket = connectPrimary();
     // Another client owns this turn. Steering has its own capability, never stop permission.
     const desktop = {id: randomUUID(), status: "inProgress", items: []};
     const more = {id: randomUUID(), text:"直接补充", session:"b", turnId: desktop.id};
@@ -434,7 +480,6 @@ export async function testMobileFlow(root: string, pin: string, tls: { ca: strin
       sharedCalls++;
     };
     turns.set("b",desktop);
-    send("switch", {key:"b"});
     await wait(() => current?.turnId === desktop.id && !!current.canSteer);
     assert.equal(current!.stop,false);
     const writable = current!.revision;
@@ -449,9 +494,20 @@ export async function testMobileFlow(root: string, pin: string, tls: { ca: strin
     assert.equal(sharedCalls,1);
     assert.equal(store.task(more.id),undefined);
     assert.equal(runs.length,5);
+    // An approval may appear after the phone received an editable view.
+    // A stale shared writer capability must not override the newer state.
+    awaitingApproval = true;
+    send("steer",{...more,id:randomUUID()});
+    await wait(() => errors.length === 1);
+    assert.match(errors.pop()!,/未追加|审批|会话已更新/);
+    send("switch", {key:"b"});
+    await wait(() => !!current?.codexApproval);
+    assert.equal(current!.canSteer,false);
+    assert.equal(sharedCalls,1);
+    awaitingApproval = false;
     sharedActive = false;
     send("switch", {key:"b"});
-    await wait(() => current?.turnId === desktop.id && !current.canSteer);
+    await wait(() => current?.turnId === desktop.id && !current.canSteer && !current.codexApproval);
     send("steer",{...more,id:randomUUID()});
     await wait(() => errors.length === 1);
     assert.match(errors.pop()!,/无法追加/);

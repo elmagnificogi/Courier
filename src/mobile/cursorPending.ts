@@ -1,0 +1,127 @@
+import { DatabaseSync } from "node:sqlite";
+import { join } from "node:path";
+import { z } from "zod";
+import { TextSecurityGuard } from "../security/TextSecurityGuard";
+import { sha, type Task } from "./store";
+import type { Transcript } from "./cursorHistory";
+import type { View } from "./desktop";
+
+const questionSet = z.object({
+  questions: z.array(z.object({
+    prompt: z.string().trim().min(1).max(4000),
+    options: z.array(z.object({ label: z.string().trim().min(1).max(4000) })).max(50).optional()
+  })).min(1).max(20)
+});
+
+export const approvalNotice = "Cursor 等待终端审批，打开会话核对。";
+export type CursorPending = { kind: "question"; text: string } | { kind: "approval"; revision: string };
+
+// The ordinary view stays display-only. A separate, device-scoped exchange
+// is required to inspect a command. Never include it in task or view replay.
+export function cursorApprovalView(view: View, task: Task): View {
+  if (!task.cursorApproval || !task.revision || !task.turnId || task.status !== "question" ||
+      task.target !== view.target || task.session !== view.session || task.turnId !== view.turnId ||
+      view.readOnly || view.minimized || view.question) return view;
+  const card: View = { ...view, revision: task.revision, cursorApproval: true, busy: true, stop: false,
+    question: approvalNotice, questionHint: "", text: "", choices: [], selected: [], submit: false, freeform: false };
+  delete card.freeformGroup;
+  delete card.freeformGroups;
+  delete card.customAnswered;
+  delete card.asyncQuestion;
+  delete card.questionHidden;
+  return card;
+}
+
+// The transcript can stall at the user message. Inspect only the tip of this
+// session. Ordinary polling never returns command arguments or tool output.
+export function pendingCursorInput(task: Task, latest: Transcript, appData = process.env.APPDATA): CursorPending | undefined {
+  return readPending(task, latest, appData);
+}
+
+export interface ReviewDetails { command: string; cwd: string; digest: string }
+
+export function cursorReviewDetails(task: Task, latest: Transcript, appData = process.env.APPDATA) {
+  let details: ReviewDetails | undefined;
+  if (!task.cursorApproval || !task.revision || task.status !== "question") return;
+  readPending(task, latest, appData, result => { details = result; });
+  return details;
+}
+
+const reviewFields = z.object({command:z.string().min(1).max(12000),cwd:z.string().max(2048).optional()});
+export function displayableReview({command, cwd}: ReviewDetails) {
+  const text = command + "\n" + cwd;
+  return !!command.trim() && !/[\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u.test(text) &&
+    !/\p{Cc}/u.test(text.replace(/\r?\n/g,"")) && !/[\r\n]/.test(cwd) &&
+    !/(?:\b(?:password|passwd|secret|token|authorization|cookie|api[_-]?key|private[_-]?key)\b\s*["']?\s*(?:[:=]|\s+\S)|-----BEGIN |:\/\/[^/\s@]+@)/i.test(text) &&
+    TextSecurityGuard.evaluatePrompt(text).allowed && TextSecurityGuard.sanitizeOutbound(text) === text;
+}
+
+function readPending(task: Task, latest: Transcript, appData: string | undefined,
+  inspect?: (details: ReviewDetails) => void): CursorPending | undefined {
+  if (!appData || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(task.session) ||
+      !task.target.startsWith("cursor:uia-") || !task.turnId || !task.startedAt ||
+      latest.ended || latest.failed || latest.stopped || latest.turnId !== task.turnId || latest.prompt.trim() !== task.prompt.trim()) return;
+  const prefix = "bubbleId:" + task.session + ":";
+  let db: DatabaseSync | undefined;
+  try {
+    db = new DatabaseSync(join(appData, "Cursor", "User", "globalStorage", "state.vscdb"),
+      { readOnly: true, timeout: 75 });
+    db.exec("BEGIN");
+    const form = db.prepare(`SELECT key, json_extract(value,'$.createdAt') AS at,
+        json_extract(value,'$.toolFormerData.name') AS tool,
+        CASE WHEN json_extract(value,'$.toolFormerData.name')='ask_question'
+          THEN json_extract(value,'$.toolFormerData.params') END AS fields
+      FROM cursorDiskKV WHERE rowid = (
+        SELECT max(rowid) FROM cursorDiskKV WHERE key >= ? AND key < ?
+      ) AND json_extract(value,'$.type')=2 AND (
+          json_extract(value,'$.toolFormerData.name')='ask_question' OR
+          (json_extract(value,'$.toolFormerData.name')='run_terminal_command_v2'
+            AND json_extract(value,'$.toolFormerData.status')='loading'
+            AND json_extract(value,'$.toolFormerData.additionalData.reviewData.status')='Requested'
+            AND json_extract(value,'$.toolFormerData.additionalData.reviewData.autoApproved') IS NOT 1))
+        AND json_extract(value,'$.toolFormerData.additionalData.status')='pending'`).get(prefix, prefix+"~");
+    if (!form) return;
+    const users = db.prepare(`SELECT json_extract(value,'$.createdAt') AS at, json_extract(value,'$.text') AS prompt
+      FROM cursorDiskKV WHERE rowid IN (
+        SELECT rowid FROM cursorDiskKV WHERE key >= ? AND key < ? ORDER BY rowid DESC LIMIT 256
+      ) AND json_extract(value,'$.type')=1 ORDER BY rowid DESC LIMIT 2`).all(prefix, prefix+"~");
+    const [user, prior] = users;
+    if (!user || typeof user.prompt !== "string" || user.prompt.trim() !== task.prompt.trim()) return;
+    const sent = Date.parse(String(user.at)), asked = Date.parse(String(form.at));
+    if (!Number.isFinite(sent) || !Number.isFinite(asked) || asked < sent ||
+        sent < task.startedAt - 2000 || sent > task.startedAt + 30000 ||
+        (latest.startedAt && Math.abs(sent - latest.startedAt) > 60000)) return;
+    if (typeof prior?.prompt === "string" && prior.prompt.trim() === user.prompt.trim() &&
+        Date.parse(String(prior.at)) >= task.startedAt - 2000) return;
+    if (form.tool === "run_terminal_command_v2") {
+      const revision = sha(JSON.stringify(["cursor-approval",task.target,task.session,task.turnId,form.key,asked]));
+      if (inspect && task.revision === revision) {
+        const review = db.prepare(`SELECT json_extract(value,'$.toolFormerData.params') AS args,
+            json_extract(value,'$.toolFormerData.toolCallId') AS callId,
+            json_extract(value,'$.toolFormerData.additionalData.reviewData') AS review
+          FROM cursorDiskKV WHERE key=?`).get(form.key!);
+        if (!review || typeof review.args !== "string" || review.args.length > 512000 ||
+            typeof review.callId !== "string" || !review.callId || typeof review.review !== "string") return;
+        // No edited commands, additional answers, or changes to Cursor's allowlist.
+        const flags = JSON.parse(review.review);
+        if (flags.isShowingInput !== false || flags.autoApproved !== false ||
+            !Array.isArray(flags.selectedAllowlistOptionIds) || flags.selectedAllowlistOptionIds.length ||
+            !["rejectAndTellWhatToDoDifferently","run","runOnce","allowOnce","skip"].includes(flags.selectedOption)) return;
+        const args = reviewFields.parse(JSON.parse(review.args));
+        const cwd = args.cwd && args.cwd !== "." ? args.cwd : "Cursor 默认目录（工作区 " + task.cursorProject + "）";
+        inspect({command: args.command, cwd, digest:sha(JSON.stringify([revision,review.callId,review.args,review.review,cwd]))});
+      }
+      return { kind: "approval", revision };
+    }
+    if (typeof form.fields !== "string" || form.fields.length > 64000) return;
+    const { questions } = questionSet.parse(JSON.parse(form.fields));
+    const text = questions.map((q,i) => [String(i+1) + ". " + q.prompt,
+      ...(q.options ?? []).map((choice,j) => "  " + (i+1) + "." + (j+1) + " " + choice.label)
+    ].join("\n")).join("\n\n");
+    if (text.length > 16000 || text !== TextSecurityGuard.sanitizeOutbound(text))
+      return { kind: "question", text: "Cursor 有待回答的问题，请在电脑上查看。" };
+    return { kind: "question", text: "Cursor 等待回答\n\n" + text };
+  } catch {
+    return;
+  } finally { db?.close(); }
+}

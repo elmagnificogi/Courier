@@ -29,6 +29,8 @@ jobs:
 
       - name: Mobile protocol and desktop adapters
         run: npm run test:mobile
+      - name: Service watchdog and restart recovery
+        run: node scripts/test-watch.cjs
       - name: Isolated desktop upgrade and rollback
         run: node scripts/test-upgrade.cjs
 

@@ -43,8 +43,8 @@ fun Notification.Builder.addAnswers(app: CourierApp, dest: Destination, turn: Tu
         if (input) action.addRemoteInput(RemoteInput.Builder("answer").setLabel("填写回答").build())
         addAction(action.build())
     }
-    val free = turn.canWriteAnswer
-    if (turn.submit && turn.selected.isNotEmpty()) action("提交选择", -2)
+    val free = turn.canQuickReply
+    if (turn.canQuickSubmit) action("提交回答", -2)
     else turn.choices.take(if (free) 2 else 3).forEachIndexed { i, choice -> action(choice, i) }
     if (free) action("回复", -3, true)
 }
@@ -61,8 +61,8 @@ class AnswerReceiver : BroadcastReceiver() {
             context.getSystemService(KeyguardManager::class.java).isDeviceLocked ||
             pc == null || !pc.live(dest.target) || !dest.matches(pc) || turn == null ||
             turn.revision != intent.getStringExtra("revision") || !turn.canAnswer ||
-            (choice !in turn.choices.indices && !(choice == -2 && turn.submit && turn.selected.isNotEmpty()) &&
-                !(choice == -3 && turn.canWriteAnswer && !text.isNullOrBlank() && text.length <= 16000))) {
+            (choice !in turn.choices.indices && !(choice == -2 && turn.canQuickSubmit) &&
+                !(choice == -3 && turn.canQuickReply && !text.isNullOrBlank() && text.length <= 16000))) {
             app.note("问题已变化或连接未就绪，请打开 Courier 核对。")
             return
         }
