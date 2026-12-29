@@ -36,6 +36,7 @@ export interface Task {
   failure?: "delivery" | "unconfirmed" | "execution";
   liveForm?: boolean;
   cursorApproval?: boolean;
+  cursorProgress?: boolean;
   codexApproval?: boolean;
   cursorProject?: string;
   images?: string[];
@@ -51,8 +52,9 @@ export function recoveryTask(task: Task): Task | undefined {
   if (task.target === "codex:local") return { ...task, status: "tracking", awaitingReceipt: false, liveForm: false,
     ...(task.codexApproval ? { codexApproval: false, text: "" } : {}),
     queue: { turn: task.turnId, after: "", digest: "", since: task.startedAt ?? task.at } };
-  if (task.cursorProject) return { ...task, status: "tracking", awaitingReceipt: false, liveForm: false, cursorApproval: false,
-    text: task.liveForm ? "" : task.text };
+  if (task.cursorProject) return { ...task, status: "tracking", awaitingReceipt: false, liveForm: false,
+    cursorApproval: false, cursorProgress: false,
+    text: task.liveForm && !(task.cursorApproval && task.cursorProgress) ? "" : task.text };
 }
 
 export class MobileStore {

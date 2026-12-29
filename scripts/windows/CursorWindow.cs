@@ -339,25 +339,68 @@ partial class CursorWindow {
             return BitConverter.ToString(hash.ComputeHash(bytes)).Replace("-","").ToLowerInvariant();
         }
     }
+    // The React shell card renders "$ " plus the command in one Text node.
+    // UIA splits that node into syntax spans, including a zero-height newline.
+    // Never trim or guess separators, or accept an individual matching span.
+    static bool ShellCommand(E code, string commandHash) {
+        if(code.Cached.IsOffscreen||code.Cached.IsPassword||code.Cached.ControlType!=ControlType.Text)return false;
+        var raw=code.Cached.Name??"";
+        var children=code.CachedChildren;
+        if(children!=null&&children.Count>0) {
+            var text=new StringBuilder();
+            foreach(E part in children) {
+                if(part.Cached.IsPassword||part.Cached.ControlType!=ControlType.Text||
+                   (part.CachedChildren!=null&&part.CachedChildren.Count>0))return false;
+                var token=part.Cached.Name??"";
+                if(part.Cached.IsOffscreen&&token!="\n"&&token!="\r\n")return false;
+                text.Append(token);
+            }
+            if(raw.Length!=0&&raw!=text.ToString())return false;
+            raw=text.ToString();
+        }
+        return raw.StartsWith("$ ",StringComparison.Ordinal)&&CommandHash(raw.Substring(2))==commandHash;
+    }
+    static bool UnsafeReviewNode(E x) {
+        return Has(x,"composer-human-message")||Has(x,"anysphere-markdown-container-root")||
+            Has(x,"allowlist-toggle")&&Selected(x);
+    }
     // Only the two native per-command controls in the same visible review.
     // Never infer a decision from generic Run/OK buttons, menu items, or focus.
     static void TerminalReview(Frame f, E bar, string commandHash) {
         if(bar==null || !f.available || f.minimized || string.IsNullOrEmpty(f.tabId) ||
             f.question!="" || f.formState!="" || string.IsNullOrEmpty(commandHash))return;
         var scope=Shown(bar).ToList();
-        var run=Only(scope.Where(x=>Has(x,"composer-run-button")));
-        var skip=Only(scope.Where(x=>Has(x,"composer-skip-button")));
+        const string shellRun="ui-shell-tool-call__run-btn",shellSkip="ui-shell-tool-call__skip-btn";
+        var run=Only(scope.Where(x=>Has(x,"composer-run-button")||Has(x,shellRun)));
+        var skip=Only(scope.Where(x=>Has(x,"composer-skip-button")||Has(x,shellSkip)));
         if(run==null||skip==null||run==skip||!run.Cached.IsEnabled||!skip.Cached.IsEnabled||
            run.Cached.ControlType!=ControlType.Button||skip.Cached.ControlType!=ControlType.Button)return;
         if(!Regex.IsMatch(Name(run),@"^(Run|Run once|Allow once|运行|仅运行一次|允许一次|仅允许一次)(?:\s*(?:\(?(?:Ctrl\+)?(?:Enter|Return|↵)\)?))?$",RegexOptions.IgnoreCase)||
            !Regex.IsMatch(Name(skip),@"^(Skip|Deny|Reject|跳过|拒绝)(?:\s*\(?(?:Esc|Escape)\)?)?$",RegexOptions.IgnoreCase))return;
+        if(Has(run,shellRun)||Has(skip,shellSkip)) {
+            if(!Has(run,shellRun)||!Has(skip,shellSkip)||!Has(run,"ui-button")||!Has(skip,"ui-button"))return;
+            var active=Only(scope.Where(x=>Has(x,"run-command-review-active")));
+            var row=Only(Shown(active).Where(x=>Has(x,"virtualized-composer-messages-row")&&
+                Shown(x).Contains(run)&&Shown(x).Contains(skip)));
+            if(row==null||Walk(row).Any(UnsafeReviewNode))return;
+            // Other messages, descriptive text and the allowlist menu must
+            // never provide a command for these buttons.
+            var panel=Only(Shown(row).Where(x=>x.Cached.ControlType==ControlType.Group&&x.CachedChildren!=null&&
+                x.CachedChildren.Cast<E>().Contains(run)&&x.CachedChildren.Cast<E>().Contains(skip)));
+            if(panel==null)return;
+            var command=Only(panel.CachedChildren.Cast<E>().Where(x=>ShellCommand(x,commandHash)));
+            if(command==null)return;
+            f.reviewKey=Hash(f.stamp,commandHash,Id(active),Id(row),Id(panel),Id(command),Id(run),Id(skip),Name(run),Name(skip));
+            f.allowOnce=run;
+            f.skipOnce=skip;
+            return;
+        }
         var card=scope.LastOrDefault(x=>(Has(x,"virtualized-composer-messages-row")||Has(x,"tool-call-wrapper")||
             Has(x,"tool-call-layout")||Has(x,"run-command-review-active"))&&
             Shown(x).Contains(run)&&Shown(x).Contains(skip));
         if(card==null)return;
         var nodes=Shown(card).ToList();
-        if(nodes.Any(x=>Has(x,"composer-human-message")||Has(x,"anysphere-markdown-container-root")||
-            Has(x,"allowlist-toggle")&&Selected(x)))return;
+        if(nodes.Any(UnsafeReviewNode))return;
         // No partial, truncated, whitespace-insensitive, or case-insensitive matches.
         var code=nodes.FirstOrDefault(x=>{
             if(x==run||x==skip||x.Cached.ControlType==ControlType.Button)return false;

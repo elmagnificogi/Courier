@@ -44,6 +44,7 @@ export interface View {
   selected?: number[]; freeform?: boolean; readOnly?: boolean; minimized?: boolean;
   freeformGroups?: number[]; customAnswered?: number[]; freeformGroup?: number;
   cursorApproval?: boolean;
+  cursorProgress?: boolean;
   codexApproval?: boolean;
 }
 const clean = (value: string) => TextSecurityGuard.sanitizeOutbound(value).slice(0, 96000);

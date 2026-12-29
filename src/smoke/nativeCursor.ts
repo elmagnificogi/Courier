@@ -5,7 +5,7 @@ import { CursorReviews, cursorReviewCommand } from "../mobile/cursorReview";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { approvalNotice, cursorApprovalView, pendingCursorInput } from "../mobile/cursorPending";
+import { approvalNotice, cursorApprovalView, pendingCursorInput, updateCursorApproval } from "../mobile/cursorPending";
 import { NativeCursor } from "../mobile/nativeCursor";
 import { CursorHistory, readTranscript } from "../mobile/cursorHistory";
 import { CursorDesktopRequired, CursorNotSubmitted, type CursorCall, type CursorFrame } from "../mobile/cursorUIA";
@@ -232,6 +232,40 @@ async function testPendingQuestion() {
     }
     const restored=recoveryTask(saved);
     assert.ok(restored?.status==="tracking"&&!restored.cursorApproval&&!restored.text);
+    // The same request is still pending while Cursor flushes more of this turn.
+    // Include public assistant text and known step labels, never the tool payload.
+    const transcript=readTranscript([
+      {role:"user",message:{content:[{type:"text",text:"<user_query>test</user_query>"}]}},
+      {role:"assistant",message:{content:[{type:"text",text:"已检查改动。"},
+        {type:"thinking",text:"private thought"},
+        {type:"tool_use",name:"Shell",input:{command:"git diff -- private/path",cwd:"private dir"}},
+        {type:"tool_result",text:"private output"}]}}
+    ].map(row=>JSON.stringify(row)).join("\n"),now);
+    const withProgress=pendingCursorInput(task,{...latest,text:transcript.text},dir);
+    assert.ok(withProgress?.kind==="approval"&&withProgress.revision===approval.revision);
+    for (const mode of ["running","tracking"] as const) {
+      const tracked:Task={...task,cursorProject:"demo",status:mode,text:"private preview"};
+      assert.ok(updateCursorApproval(tracked,approval,mode));
+      assert.equal(cursorApprovalView(view,tracked).text,"");
+      assert.ok(updateCursorApproval(tracked,withProgress,mode));
+      const live=cursorApprovalView(view,tracked);
+      assert.equal(live.text,"已检查改动。\n\n› 执行 git diff");
+      assert.ok(live.cursorProgress&&live.cursorApproval&&!live.submit&&!live.stop);
+      assert.equal(live.revision,approval.revision);
+      assert.equal(live.question,approvalNotice);
+      assert.equal(tracked.text,live.text);
+      assert.ok(!JSON.stringify([live,tracked]).includes("private"));
+      assert.equal(updateCursorApproval(tracked,withProgress,mode),false);
+      assert.equal(updateCursorApproval(tracked,approval,mode),false);
+      assert.equal(cursorApprovalView({...view,turnId:"new"},tracked).cursorProgress,undefined);
+      const resumed=recoveryTask(tracked)!;
+      assert.ok(!resumed.cursorProgress&&!resumed.cursorApproval&&resumed.text===live.text);
+      assert.ok(updateCursorApproval(resumed,withProgress,"tracking"));
+      assert.equal(cursorApprovalView(view,resumed).text,live.text);
+      assert.ok(updateCursorApproval(tracked,undefined,mode));
+      assert.equal(tracked.status,mode);
+      assert.ok(!tracked.cursorApproval&&!tracked.cursorProgress&&tracked.text===live.text);
+    }
     const store=new MobileStore(join(dir,"mobile-test"));
     const beforeAppData=process.env.APPDATA;
     process.env.APPDATA=dir;
@@ -351,7 +385,18 @@ async function testPendingQuestion() {
     assert.equal(pendingCursorInput(task,latest,dir),undefined);
     review("Requested","pending","run_terminal_command_v2",true);
     assert.equal(pendingCursorInput(task,latest,dir),undefined);
+    // In a stalled transcript Cursor has only flushed the user prompt.
+    put("public",{type:2,text:"准备运行检查。"});
+    put("hidden",{type:2,text:"private hidden",isHidden:true});
+    put("internal",{type:2,text:"private thought",thinking:{text:"private"}});
+    put("tool",{type:2,text:"private tool result",toolFormerData:{name:"run_terminal_command_v2",params:"private args",
+      additionalData:{status:"success"}}});
+    put("outside",{type:2,text:"private earlier message",createdAt:new Date(now-30000).toISOString()});
+    put("next",{type:2,text:"正在核对改动。"});
     review("Requested");
+    const fallback=pendingCursorInput(task,latest,dir);
+    assert.ok(fallback?.kind==="approval");
+    assert.equal(fallback.progress,"准备运行检查。\n\n› 执行命令\n\n正在核对改动。");
     put("newer",{type:2,text:"later"});
     assert.equal(pendingCursorInput(task,latest,dir),undefined);
     console.log("mobile: read-only Cursor approval, recovery, stale state and private fields passed");

@@ -14,7 +14,7 @@ import { openLocalAccess } from "./localAccess";
 import { NativeCursor } from "./nativeCursor";
 import { CursorNotSubmitted } from "./cursorUIA";
 import { CursorHistory, type Transcript } from "./cursorHistory";
-import { approvalNotice, cursorApprovalView, pendingCursorInput } from "./cursorPending";
+import { approvalNotice, cursorApprovalView, pendingCursorInput, updateCursorApproval, type CursorApproval } from "./cursorPending";
 import { cursorReviewCommand, CursorReviews } from "./cursorReview";
 import { MobilePaths } from "./relay";
 import { awaitingReply, missingReply, replyGraceMs, TaskFlow, viewState } from "../tasks/TaskFlow";
@@ -497,6 +497,7 @@ export async function serveMobile(store: MobileStore, host: string, port: number
         } else if (!cursorWatch.delete(task.id)) throw new Error("此任务当前无法解除跟踪。");
         if (task.cursorApproval || task.codexApproval) {
           delete task.cursorApproval;
+          delete task.cursorProgress;
           delete task.codexApproval;
           task.liveForm = false;
           task.text = "已结束跟踪。";
@@ -739,7 +740,7 @@ export async function serveMobile(store: MobileStore, host: string, port: number
                   (task.turnId && task.turnId !== turn.turnId)) return false;
               const pending = hasQuestion ? undefined : pendingCursorInput({ ...task, turnId: turn.turnId }, turn);
               if (pending?.kind === "approval") task.turnId = turn.turnId;
-              return syncApproval(task, pending?.kind === "approval" ? pending.revision : undefined, "running");
+              return syncApproval(task, pending?.kind === "approval" ? pending : undefined, "running");
             },
             waitForDesktop: () => {
               const owner = lane?.owner ?? initiator;
@@ -821,6 +822,7 @@ export async function serveMobile(store: MobileStore, host: string, port: number
       }
       if (task.cursorApproval && task.text === approvalNotice) task.text = "";
       delete task.cursorApproval;
+      delete task.cursorProgress;
       delete task.codexApproval;
       delete task.liveForm;
       delete task.waitingForDesktop;
@@ -875,26 +877,13 @@ export async function serveMobile(store: MobileStore, host: string, port: number
     save(task);
   }
 
-  // Use the same read-only notice for an active send and a recovered task.
   // Keep the raw window frame in views so clearing the notice restores it.
-  function syncApproval(task: Task, revision: string | undefined, resume: "running" | "tracking") {
-    if (revision && task.cursorApproval && task.revision === revision) return true;
-    if (!revision && !task.cursorApproval) return false;
-    if (revision) {
-      task.cursorApproval = true;
-      task.revision = revision;
-    } else {
-      delete task.cursorApproval;
-      delete task.revision;
-    }
-    task.status = revision ? "question" : resume;
-    task.liveForm = !!revision;
-    task.awaitingReceipt = false;
-    task.text = revision ? approvalNotice : awaitingReply("Cursor");
+  function syncApproval(task: Task, approval: CursorApproval | undefined, resume: "running" | "tracking") {
+    if (!updateCursorApproval(task, approval, resume)) return !!approval;
     const current = views.get(task.target);
     if (current?.session === task.session && current.turnId === task.turnId) publishView(current, true);
     save(task);
-    return !!revision;
+    return !!approval;
   }
 
   // Read only the exact transcript/turn observed before a tab change or restart.
@@ -908,7 +897,7 @@ export async function serveMobile(store: MobileStore, host: string, port: number
     const poll = async () => {
       if (closed || cursorWatch.get(task.id) !== task) return;
       let pending: string | undefined;
-      let approval: string | undefined;
+      let approval: CursorApproval | undefined;
       const turn = await history.list().then(async rows => {
         const row = rows.find(r => r.id === task.session);
         if (!row) return;
@@ -920,7 +909,7 @@ export async function serveMobile(store: MobileStore, host: string, port: number
             pending = [live.question, ...live.choices].join("\n");
           } else {
             const input = pendingCursorInput(task, latest);
-            if (input?.kind === "approval") approval = input.revision;
+            if (input?.kind === "approval") approval = input;
             else pending = input?.text;
           }
         }

@@ -84,6 +84,15 @@ internal enum class Approval(val ide: String, val status: String, val notice: St
     Codex("Codex", "codexApproval", "Codex 正在等待审批，请在电脑上查看。");
 
     val label get() = "$ide 待审批"
+    // Only the desktop can certify that this turn's public text excludes approval details.
+    fun progress(o: JSONObject): String? {
+        if (this != Cursor || o.opt("cursorApproval") != true || o.opt("cursorProgress") != true) return null
+        val target = o.optString("target")
+        if (!target.startsWith("cursor:uia-") || target.removePrefix("cursor:uia-").isBlank() ||
+            (o.opt("session") as? String).isNullOrBlank() || (o.opt("turnId") as? String).isNullOrBlank()) return null
+        return (o.opt("text") as? String)?.takeIf { it.isNotBlank() && it != notice }
+    }
+
     companion object {
         fun of(cursor: Boolean, codex: Boolean) = when {
             codex -> Codex
@@ -127,7 +136,7 @@ data class Turn(val target: String, val title: String, val session: String, val 
             // A notice may have no question at all. Never import controls or tool details from this frame.
             Approval.read(o)?.let { approval ->
                 return Turn(o.getString("target"), o.getString("title"), o.getString("session"), o.getString("revision"),
-                    o.getString("prompt"), "", o.optBoolean("busy"), false, approval.notice, emptyList(), false,
+                    o.getString("prompt"), approval.progress(o).orEmpty(), o.optBoolean("busy"), false, approval.notice, emptyList(), false,
                     readOnly = o.optBoolean("readOnly"), minimized = o.optBoolean("minimized"), turnId = o.optString("turnId"),
                     startedAt = o.optLong("startedAt"), finishedAt = o.optLong("finishedAt"),
                     projectKey = o.optString("projectKey"), state = o.optString("state"), workspace = o.optString("workspace"),
@@ -333,7 +342,7 @@ data class Task(val id: String, val target: String, val session: String, val tit
         fun read(o: JSONObject): Task {
             val approval = Approval.read(o)?.takeIf { o.optString("status") == "question" }
             if (approval != null) return Task(o.getString("id"), o.getString("target"), o.getString("session"),
-                o.getString("title"), o.getString("prompt"), approval.notice, "question",
+                o.getString("title"), o.getString("prompt"), approval.progress(o) ?: approval.notice, "question",
                 o.getLong("at"), o.optLong("startedAt", o.getLong("at")), o.optLong("seq"), o.optString("turnId"),
                 o.optString("revision"), cursorApproval = approval == Approval.Cursor, codexApproval = approval == Approval.Codex)
             return Task(o.getString("id"), o.getString("target"), o.getString("session"),

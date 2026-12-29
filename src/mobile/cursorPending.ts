@@ -2,6 +2,7 @@ import { DatabaseSync } from "node:sqlite";
 import { join } from "node:path";
 import { z } from "zod";
 import { TextSecurityGuard } from "../security/TextSecurityGuard";
+import { awaitingReply } from "../tasks/TaskFlow";
 import { sha, type Task } from "./store";
 import type { Transcript } from "./cursorHistory";
 import type { View } from "./desktop";
@@ -14,7 +15,34 @@ const questionSet = z.object({
 });
 
 export const approvalNotice = "Cursor 等待终端审批，打开会话核对。";
-export type CursorPending = { kind: "question"; text: string } | { kind: "approval"; revision: string };
+export type CursorApproval = { kind: "approval"; revision: string; progress: string };
+export type CursorPending = { kind: "question"; text: string } | CursorApproval;
+
+// A pending command can outlive several transcript updates. Keep the same
+// approval identity while the public reply grows, including after reconnect.
+export function updateCursorApproval(task: Task, approval: CursorApproval | undefined, resume: "running" | "tracking") {
+  if (!approval && !task.cursorApproval) return false;
+  const previous = task.cursorApproval && task.cursorProgress ? task.text : "";
+  if (approval) {
+    const progress = approval.progress || previous;
+    const text = progress || approvalNotice;
+    if (task.cursorApproval && task.revision === approval.revision && task.text === text &&
+        !!task.cursorProgress === !!progress) return false;
+    task.cursorApproval = true;
+    task.cursorProgress = !!progress;
+    task.revision = approval.revision;
+    task.text = text;
+  } else {
+    delete task.cursorApproval;
+    delete task.cursorProgress;
+    delete task.revision;
+    task.text = previous || awaitingReply("Cursor");
+  }
+  task.status = approval ? "question" : resume;
+  task.liveForm = !!approval;
+  task.awaitingReceipt = false;
+  return true;
+}
 
 // The ordinary view stays display-only. A separate, device-scoped exchange
 // is required to inspect a command. Never include it in task or view replay.
@@ -23,7 +51,8 @@ export function cursorApprovalView(view: View, task: Task): View {
       task.target !== view.target || task.session !== view.session || task.turnId !== view.turnId ||
       view.readOnly || view.minimized || view.question) return view;
   const card: View = { ...view, revision: task.revision, cursorApproval: true, busy: true, stop: false,
-    question: approvalNotice, questionHint: "", text: "", choices: [], selected: [], submit: false, freeform: false };
+    cursorProgress: !!task.cursorProgress, text: task.cursorProgress ? task.text : "",
+    question: approvalNotice, questionHint: "", choices: [], selected: [], submit: false, freeform: false };
   delete card.freeformGroup;
   delete card.freeformGroups;
   delete card.customAnswered;
@@ -56,6 +85,39 @@ export function displayableReview({command, cwd}: ReviewDetails) {
     TextSecurityGuard.evaluatePrompt(text).allowed && TextSecurityGuard.sanitizeOutbound(text) === text;
 }
 
+// Cursor sometimes writes only the prompt to the transcript until the tool
+// finishes. Read public messages strictly between that prompt and its review
+// in the same SQLite snapshot. Never select tool params, previews or results.
+function progressBeforeReview(db: DatabaseSync, prefix: string, start: number, end: number, sent: number, asked: number) {
+  const rows = db.prepare(`SELECT json_extract(value,'$.createdAt') AS at,
+      CASE WHEN json_type(value,'$.toolFormerData') IS NULL AND json_type(value,'$.text')='text'
+        THEN json_extract(value,'$.text') END AS reply,
+      CASE WHEN json_extract(value,'$.toolFormerData.additionalData.status')='success'
+        THEN json_extract(value,'$.toolFormerData.name') END AS tool
+    FROM cursorDiskKV WHERE rowid IN (
+      SELECT rowid FROM cursorDiskKV WHERE key>=? AND key<? AND rowid>? AND rowid<? ORDER BY rowid DESC LIMIT 256
+    ) AND json_extract(value,'$.type')=2 AND json_type(value,'$.thinking') IS NULL
+      AND NOT coalesce(json_extract(value,'$.isHidden'),0)
+      AND NOT coalesce(json_extract(value,'$.isThinking'),0)
+      AND NOT coalesce(json_extract(value,'$.isInternal'),0)
+    ORDER BY rowid DESC`).iterate(prefix, prefix+"~", start, end);
+  const lines: string[] = [];
+  let length = 0;
+  for (const row of rows) {
+    const at = Date.parse(String(row.at));
+    if (!Number.isFinite(at) || at < sent || at > asked) continue;
+    let text = typeof row.reply === "string" ? row.reply.trim() : "";
+    if (row.tool === "run_terminal_command_v2") text = "› 执行命令";
+    if (row.tool === "read_file_v2" || row.tool === "read_file") text = "› 读取文件";
+    if (row.tool === "rg" || row.tool === "glob_file_search") text = "› 搜索";
+    if (!text || text === lines[lines.length-1]) continue;
+    lines.push(text);
+    length += text.length;
+    if (length >= 120000) break;
+  }
+  return TextSecurityGuard.sanitizeOutbound(lines.reverse().join("\n\n")).slice(-120000);
+}
+
 function readPending(task: Task, latest: Transcript, appData: string | undefined,
   inspect?: (details: ReviewDetails) => void): CursorPending | undefined {
   if (!appData || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(task.session) ||
@@ -67,7 +129,7 @@ function readPending(task: Task, latest: Transcript, appData: string | undefined
     db = new DatabaseSync(join(appData, "Cursor", "User", "globalStorage", "state.vscdb"),
       { readOnly: true, timeout: 75 });
     db.exec("BEGIN");
-    const form = db.prepare(`SELECT key, json_extract(value,'$.createdAt') AS at,
+    const form = db.prepare(`SELECT rowid, key, json_extract(value,'$.createdAt') AS at,
         json_extract(value,'$.toolFormerData.name') AS tool,
         CASE WHEN json_extract(value,'$.toolFormerData.name')='ask_question'
           THEN json_extract(value,'$.toolFormerData.params') END AS fields
@@ -81,7 +143,7 @@ function readPending(task: Task, latest: Transcript, appData: string | undefined
             AND json_extract(value,'$.toolFormerData.additionalData.reviewData.autoApproved') IS NOT 1))
         AND json_extract(value,'$.toolFormerData.additionalData.status')='pending'`).get(prefix, prefix+"~");
     if (!form) return;
-    const users = db.prepare(`SELECT json_extract(value,'$.createdAt') AS at, json_extract(value,'$.text') AS prompt
+    const users = db.prepare(`SELECT rowid, json_extract(value,'$.createdAt') AS at, json_extract(value,'$.text') AS prompt
       FROM cursorDiskKV WHERE rowid IN (
         SELECT rowid FROM cursorDiskKV WHERE key >= ? AND key < ? ORDER BY rowid DESC LIMIT 256
       ) AND json_extract(value,'$.type')=1 ORDER BY rowid DESC LIMIT 2`).all(prefix, prefix+"~");
@@ -111,7 +173,13 @@ function readPending(task: Task, latest: Transcript, appData: string | undefined
         const cwd = args.cwd && args.cwd !== "." ? args.cwd : "Cursor 默认目录（工作区 " + task.cursorProject + "）";
         inspect({command: args.command, cwd, digest:sha(JSON.stringify([revision,review.callId,review.args,review.review,cwd]))});
       }
-      return { kind: "approval", revision };
+      let progress = latest.text;
+      if (!inspect && (!progress.trim() || latest.stepsOnly)) {
+        try {
+          progress = progressBeforeReview(db, prefix, Number(user.rowid), Number(form.rowid), sent, asked) || progress;
+        } catch { /* A progress read must not hide the approval. */ }
+      }
+      return { kind: "approval", revision, progress };
     }
     if (typeof form.fields !== "string" || form.fields.length > 64000) return;
     const { questions } = questionSet.parse(JSON.parse(form.fields));

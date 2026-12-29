@@ -57,11 +57,12 @@ class ProtocolTest {
 
     @Test fun cursorApprovalIsOnlyAStatusNotice() {
         val row = obj("target" to "cursor:uia-one", "title" to "test", "session" to "s", "turnId" to "round",
-            "revision" to pin, "prompt" to "", "text" to "", "question" to "旧问题", "cursorApproval" to true,
+            "revision" to pin, "prompt" to "", "text" to "未标记内容", "question" to "旧问题", "cursorApproval" to true,
             "busy" to true, "stop" to true, "submit" to true, "freeform" to true,
             "choices" to org.json.JSONArray(listOf("旧选项")), "selected" to org.json.JSONArray(listOf(0)))
         val turn = Turn.read(row)
         val pc = questionPc(turn)
+        assertTrue(turn.text.isEmpty())
         assertTrue(turn.cursorApproval && turn.choices.isEmpty() && !turn.stop && !turn.submit)
         assertFalse(turn.canAnswer || turn.canWriteAnswer || turn.canQuickReply || turn.canQuickSubmit)
         assertNull(pc.composerAction(turn, false, null))
@@ -75,6 +76,37 @@ class ProtocolTest {
         assertEquals(turn.question, task.text)
         assertFalse(Task.read(row.put("status", "done")).cursorApproval)
         assertTrue(Turn.read(row.put("cursorApproval", false)).canAnswer)
+    }
+
+    @Test fun cursorApprovalShowsOnlyMarkedProgressForAnIdentifiedNativeTurn() {
+        val progress = "已读取项目\n\n› 核对文件\n\n需要确认下一步"
+        val row = obj("target" to "cursor:uia-one", "title" to "test", "session" to "s", "turnId" to "round",
+            "revision" to pin, "prompt" to "检查项目", "text" to progress, "busy" to true,
+            "id" to "task", "status" to "question", "at" to 1, "cursorApproval" to true, "cursorProgress" to true,
+            "command" to "private-command", "cwd" to "private-directory", "challenge" to "private-challenge",
+            "questionHint" to "private-hint", "choices" to org.json.JSONArray(listOf("private-choice")),
+            "freeform" to true, "submit" to true, "stop" to true)
+        val turn = Turn.read(row)
+        val task = Task.read(row)
+        assertEquals(progress, turn.text)
+        assertEquals(progress, task.recordText())
+        assertFalse(task.showsCurrentTurn(turn))
+        assertEquals(Approval.Cursor.notice, turn.question)
+        assertTrue(turn.questionHint.isEmpty() && turn.choices.isEmpty())
+        assertFalse(turn.canAnswer || turn.freeform || turn.stop || turn.submit)
+        for ((key, value) in listOf("cursorProgress" to false, "cursorProgress" to "true", "turnId" to "",
+            "session" to " ", "target" to "cursor:debug", "target" to "cursor:uia-", "text" to obj("k" to "v"))) {
+            val invalid = JSONObject(row.toString()).put(key, value)
+            assertTrue(Turn.read(invalid).text.isEmpty())
+            assertEquals(Approval.Cursor.notice, Task.read(invalid).text)
+        }
+        val pc = questionPc(turn).copy(tasks = listOf(task))
+        val bytes = SnapshotCodec.encode(pc, 4096, 1000)!!
+        assertFalse(bytes.decodeToString().contains("private-"))
+        assertFalse(bytes.decodeToString().contains("已读取项目"))
+        val offline = SnapshotCodec.decode(Pc(endpoint), bytes, 1010, 1)
+        assertTrue(offline.turns.getValue(turn.target).text.isEmpty())
+        assertEquals(Approval.Cursor.notice, offline.tasks.single().text)
     }
 
     private val cursorNotice = Turn("cursor:uia-one", "test", "s", pin, "", "", true, false,
@@ -133,6 +165,7 @@ class ProtocolTest {
     @Test fun codexApprovalSuppressesStaleChoicesAndAllReplyPathsEvenWithBlankQuestion() {
         val row = obj("target" to "codex:local", "title" to "test", "session" to "s", "turnId" to "round",
             "revision" to pin, "prompt" to "", "text" to "旧内容", "question" to "", "codexApproval" to true,
+            "cursorProgress" to true,
             "questionHint" to "旧提示", "asyncQuestion" to true, "questionHidden" to true,
             "busy" to true, "stop" to true, "submit" to true, "freeform" to true,
             "choices" to org.json.JSONArray(listOf("旧选项")), "selected" to org.json.JSONArray(listOf(0)))

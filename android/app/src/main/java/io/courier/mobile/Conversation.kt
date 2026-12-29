@@ -314,8 +314,8 @@ private fun CursorReviewButton(app: CourierApp, pc: Pc, target: ReviewTarget) {
 @Composable
 private fun ReviewDialog(item: CommandReview, computer: String, title: String,
                          close: (Boolean) -> Unit, submit: (ReviewChoice) -> Unit) {
-    var choice by remember(item) { mutableStateOf<ReviewChoice?>(null) }
-    var checked by remember(item, choice) { mutableStateOf(false) }
+    var confirmingSkip by remember(item) { mutableStateOf(false) }
+    var checked by remember(item, confirmingSkip) { mutableStateOf(false) }
     var seconds by remember(item) { mutableStateOf(0L) }
     val scroll = remember(item) { ScrollState(0) }
     LaunchedEffect(item) {
@@ -330,10 +330,9 @@ private fun ReviewDialog(item: CommandReview, computer: String, title: String,
         dismissOnClickOutside = false, usePlatformDefaultWidth = false)) {
         Surface(Modifier.fillMaxWidth(.95f).fillMaxHeight(.92f), shape = rounded, color = Color.White) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                val decision = choice
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(if (decision == null) "核对 Cursor 命令" else "确认${decision.label}",
-                        Modifier.weight(1f), fontWeight = FontWeight.Bold, color = if (decision == null) ink else rust)
+                    Text(if (confirmingSkip) "确认${ReviewChoice.Deny.label}" else "核对 Cursor 命令",
+                        Modifier.weight(1f), fontWeight = FontWeight.Bold, color = if (confirmingSkip) rust else ink)
                     Label("${seconds} 秒", rust)
                     TextButton({ close(false) }) { Text("关闭") }
                 }
@@ -351,21 +350,24 @@ private fun ReviewDialog(item: CommandReview, computer: String, title: String,
                 }
                 val read = scroll.value == scroll.maxValue && seconds > 0
                 if (!read) Label("请滑到末尾核对完整命令。", rust)
-                if (decision == null) {
+                if (!confirmingSkip) {
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        for (option in ReviewChoice.entries) OutlinedButton({ choice = option },
-                            Modifier.weight(1f), enabled = read) { Text(option.label) }
+                        OutlinedButton({ confirmingSkip = true }, Modifier.weight(1f), enabled = read) {
+                            Text(ReviewChoice.Deny.label)
+                        }
+                        Button({ submit(ReviewChoice.AllowOnce) }, Modifier.weight(1f), enabled = read) {
+                            Text(ReviewChoice.AllowOnce.label)
+                        }
                     }
                 } else {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Checkbox(checked, { checked = it }, enabled = read)
-                        Text(if (decision == ReviewChoice.AllowOnce) "我已核对，允许执行本次命令" else "我确认跳过本次命令",
-                            fontWeight = FontWeight.Bold, color = rust)
+                        Text("我确认跳过本次命令", fontWeight = FontWeight.Bold, color = rust)
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        TextButton({ choice = null }) { Text("返回") }
-                        Button({ submit(decision) }, Modifier.weight(1f), enabled = read && checked,
-                            colors = ButtonDefaults.buttonColors(containerColor = rust)) { Text("确认${decision.label}") }
+                        TextButton({ confirmingSkip = false }) { Text("返回") }
+                        Button({ submit(ReviewChoice.Deny) }, Modifier.weight(1f), enabled = read && checked,
+                            colors = ButtonDefaults.buttonColors(containerColor = rust)) { Text("确认${ReviewChoice.Deny.label}") }
                     }
                 }
             }
@@ -631,7 +633,12 @@ fun Conversation(app: CourierApp, pc: Pc, target: String, back: () -> Unit, tick
                 val additions = turn?.additions(confirmed).orEmpty()
                 if (!archived) additions.forEach { OutgoingMessage(it, 0L) }
                 if (!archived && (answer.isNotBlank() || pictures.isNotEmpty())) Column(Modifier.fillMaxWidth().background(Color.White, rounded).padding(16.dp)) {
-                    val split = if (recovered != null) recovered.steps to recovered.text else remember(answer) { splitAnswer(answer) }
+                    val split = when {
+                        // Keep explanations interleaved with public step summaries visible while paused.
+                        approvalKind == Approval.Cursor -> "" to answer
+                        recovered != null -> recovered.steps to recovered.text
+                        else -> remember(answer) { splitAnswer(answer) }
+                    }
                     if (split.first.isNotBlank()) {
                         key(draftId, turn?.turnId, prompt) {
                             ExecutionSteps(split.first, replying, turn?.turnId.orEmpty())
@@ -640,9 +647,14 @@ fun Conversation(app: CourierApp, pc: Pc, target: String, back: () -> Unit, tick
                     if (split.second.isNotBlank()) {
                         val at = recovered?.finishedAt?.takeIf { it > 0 }
                             ?: turn?.finishedAt?.takeIf { it > 0 && !useTask } ?: currentTask?.takeIf { it.prompt.trim() == prompt.trim() }?.at ?: 0
-                        Label((if (replying) "AI 回复中" else if (turn?.question.isNullOrBlank()) "最终结果" else "AI 回答")
-                            + "  " + messageTime(at), pine)
-                        key(draftId, turn?.turnId, prompt) { Body(split.second) }
+                        val label = when {
+                            approvalKind == Approval.Cursor -> "审批前的进展"
+                            replying -> "AI 回复中"
+                            turn?.question.isNullOrBlank() -> "最终结果"
+                            else -> "AI 回答"
+                        }
+                        Label(label + "  " + messageTime(at), pine)
+                        key(draftId, turn?.turnId, prompt, approvalKind) { Body(split.second) }
                     }
                     ReplyImages(app, pc, pictures)
                 } else if (live && replying && turn.question.isBlank() && turn.questionHint.isBlank()) {
