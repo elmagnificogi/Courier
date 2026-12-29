@@ -4,6 +4,14 @@ import { TextSecurityGuard } from "../security/TextSecurityGuard";
 export type TaskStatus = "queued" | "tracking" | "running" | "done" | "question" | "stopped" | "failed" | "interrupted";
 const clean = (s: string) => TextSecurityGuard.sanitizeOutbound(s);
 
+// Desktop completion can precede the last public message on disk. This grace
+// period only applies once an identified turn is idle, never to a running task.
+export const replyGraceMs = 9000;
+export const awaitingReply = (agent: "Cursor" | "Codex") => agent + " 已接收，正在同步回复…";
+export function missingReply(agent: "Cursor" | "Codex", ended = true) {
+  return agent + " 已接收这条消息。" + (ended ? "本轮已结束，尚未同步到回复。" : "尚未确认执行结果。") + "请勿重复发送。";
+}
+
 export function previewText(event: AgentProgressEvent) {
   return clean((event.display || event.content || event.text).trim());
 }
@@ -12,6 +20,8 @@ export function finalDisplay(event: AgentProgressEvent | undefined, reply: strin
   if (!event) return reply;
   const prior = previewText(event).slice(-120000);
   if (!prior || reply.startsWith(prior)) return reply;
+  // A transient receipt is replaced by the final answer in a streaming IM bubble.
+  if (!event.content && (prior === awaitingReply("Cursor") || prior === awaitingReply("Codex"))) return reply;
   if (event.display && event.content && reply.startsWith(event.content)) {
     return prior + reply.slice(event.content.length);
   }
@@ -71,8 +81,16 @@ export class TaskFlow {
 
   finish(response: BridgeResponse, completeSnapshot = false) {
     this.terminal = true;
-    const reply = clean(response.text).trim() || this.lastContent || this.rendered || "本轮未捕获到正文。";
-    const status = resultStatus(reply, response.metadata);
+    let reply = clean(response.text).trim() || this.lastContent;
+    let status = resultStatus(reply, response.metadata);
+    if (!reply && status === "done") {
+      // A progress label is not a final answer or a delivery receipt.
+      status = "interrupted";
+      reply = response.metadata?.turnId || response.metadata?.status === "delivered"
+        ? "客户端已接收，尚未同步到回复。请勿重复发送。"
+        : "尚未确认客户端已接收，请勿重复发送。";
+    }
+    reply ||= this.rendered || "任务已结束。";
     const text = completeSnapshot || status === "queued" ? reply : finalDisplay(this.latest, reply);
     return { status, text: text.slice(-160000), reply };
   }

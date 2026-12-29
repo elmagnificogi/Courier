@@ -121,7 +121,7 @@ internal fun taskStatus(o: JSONObject): String {
 data class Task(val id: String, val target: String, val session: String, val title: String, val prompt: String,
     val text: String, val status: String, val at: Long, val startedAt: Long = at, val seq: Long = 0,
     val turnId: String = "", val revision: String = "", val artifacts: List<Artifact> = emptyList(),
-    val images: List<String> = emptyList()) {
+    val images: List<String> = emptyList(), val steers: List<String> = emptyList()) {
     val desktopPending get() = status == "queued" || status == "tracking"
     val inFlight get() = desktopPending || status == "running" || status == "sending"
     val unfinished get() = inFlight || status == "question"
@@ -163,7 +163,8 @@ data class Task(val id: String, val target: String, val session: String, val tit
             o.getString("title"), o.getString("prompt"), o.getString("text"), taskStatus(o), o.getLong("at"), o.optLong("startedAt", o.getLong("at")),
             o.optLong("seq"), o.optString("turnId"), o.optString("revision"),
             o.optJSONArray("artifacts")?.mapRows { Artifact(it.getString("key"), it.getString("name"),
-                it.getLong("size"), it.getLong("at")) }.orEmpty(), o.imageKeys())
+                it.getLong("size"), it.getLong("at")) }.orEmpty(), o.imageKeys(),
+            o.optJSONArray("steers")?.let { a -> List(a.length()) { a.getString(it) } }.orEmpty())
     }
 }
 data class Pc(val endpoint: Endpoint, val status: String = "正在连接", val online: Boolean = false, val code: String = "",
@@ -277,6 +278,34 @@ internal fun Pc.clearIssue(key: String): Pc {
     return copy(clearedIssues = (listOf(key) + clearedIssues).take(512).toSet())
 }
 
+// A native Codex turn with a persisted prompt is a receipt. Old services
+// sometimes reported "done" with no assistant output. Keep this a display
+// decision only: never alter the stored task, retry it, or advance a queue.
+private fun Turn.emptyCodexTurn(task: Task?): Boolean {
+    if (target != "codex:local" || session.isBlank() || turnId.isBlank() || prompt.isBlank() ||
+        text.isNotBlank() || images.isNotEmpty() || readOnly || minimized || busy ||
+        question.isNotBlank() || questionHidden || state !in setOf("", "idle", "done")) return false
+    return task == null || (task.target == target && task.session == session && task.turnId == turnId &&
+        task.status == "done" && task.images.isEmpty())
+}
+
+internal fun Task.hasCodexAnswer() = text.isNotBlank() && text != "本轮没有返回正文，请查看 Codex。" &&
+    text != "本轮没有返回正文，请查看桌面 Codex。"
+
+// Old PC releases can send an empty live snapshot when we switch back to a
+// completed thread. Only use the matching receipt from this PC as a last resort.
+internal fun Turn.savedCodexReply(task: Task?): String? {
+    if (task == null || !emptyCodexTurn(task) || !task.hasCodexAnswer() ||
+        task.prompt.trim() != prompt.trim() || questionHint.isNotBlank()) return null
+    return task.text
+}
+
+internal fun Turn.codexReceipt(task: Task?): String? {
+    if (!emptyCodexTurn(task) || savedCodexReply(task) != null) return null
+    return if (finishedAt > 0) "Codex 已接收。本轮已结束，暂未读到回复。"
+        else "Codex 已接收。暂未确认执行结果，请勿重复发送。"
+}
+
 internal data class ActivityState(val task: Task?, val state: String, val issueKey: String? = null) {
     val pending get() = state == "question"
     val busy get() = state == "sending" || state == "running" || state == "queued" || state == "tracking"
@@ -286,6 +315,7 @@ internal data class ActivityState(val task: Task?, val state: String, val issueK
         "cached" -> "只读缓存"
         "readonly" -> "只读"
         "idle" -> "空闲"
+        "received" -> "已接收"
         "answered" -> "已回复"
         "handled" -> "已处理"
         "failed" -> if (task?.status == "failed") "发送失败" else "执行失败"
@@ -305,6 +335,7 @@ internal fun Pc.activity(turn: Turn): ActivityState {
         task?.desktopPending == true -> task.status
         turn.busy || turn.state == "running" || task?.inFlight == true -> "running"
         turn.state == "failed" || turn.state == "stopped" -> turn.state
+        turn.codexReceipt(task) != null -> "received"
         task != null && task.status != "question" -> task.status
         turn.text.isNotBlank() || turn.state == "done" -> "answered"
         else -> "idle"

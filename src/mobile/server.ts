@@ -12,9 +12,10 @@ import { claimLocalTask, queueBoundary, localTasksActive } from "../tasks/localO
 import { MobileStore, name, recoveryTask, sha, Task } from "./store";
 import { openLocalAccess } from "./localAccess";
 import { NativeCursor } from "./nativeCursor";
+import { CursorNotSubmitted } from "./cursorUIA";
 import { CursorHistory } from "./cursorHistory";
 import { MobilePaths } from "./relay";
-import { TaskFlow, viewState } from "../tasks/TaskFlow";
+import { awaitingReply, missingReply, replyGraceMs, TaskFlow, viewState } from "../tasks/TaskFlow";
 import { taskHistory } from "./conversationHistory";
 import { computerMaintenance, Maintenance, version } from "./maintenance";
 import { TextStream } from "./stream";
@@ -44,6 +45,9 @@ const command = z.discriminatedUnion("type", [
   z.object({ type: z.literal("switch"), target, revision: hex, key: z.string().min(1).max(2048).optional() }),
   z.object({ type: z.literal("control"), target, revision: hex, id: z.string().uuid().optional(),
     index: z.number().int().min(-5).max(50), reply: z.string().trim().min(1).max(16000).optional() }),
+  z.object({ type: z.literal("steer"), target: z.literal("codex:local"), id: z.string().uuid(),
+    session: z.string().min(1).max(2048), turnId: z.string().min(1).max(256), revision: hex,
+    text: z.string().trim().min(1).max(16000) }).strict(),
   z.object({ type: z.literal("send"), target, revision: hex, id: z.string().uuid(), text: z.string().trim().min(1).max(16000) })
 ]);
 
@@ -153,6 +157,26 @@ export async function serveMobile(store: MobileStore, host: string, port: number
     if (closed || browsers.get(pin) !== b) return;
     const project = native.get(view.target)?.project;
     if (project) view = { ...view, workspace: "cursor:" + sha(project) };
+    // The phone normally renders the desktop view, not the task log. Surface
+    // the receipt in its hint area without inserting a fake assistant message.
+    if ((view.target === "codex:local" || native.has(view.target)) &&
+        !view.readOnly && !view.question && !view.questionHidden && !view.questionHint &&
+        !view.text.trim() && !view.images?.length && !view.failed && !view.stopped) {
+      const task = running.get(scopeOf(view.target, view.session)) ??
+        queued.get(scopeOf(view.target,view.session));
+      if (task && !task.awaitingReceipt && task.status !== "queued" &&
+          (task.turnId ? task.turnId === view.turnId : task.revision === view.revision && task.prompt === view.prompt)) {
+        view = { ...view, questionHint: awaitingReply(view.target === "codex:local" ? "Codex" : "Cursor") };
+      } else if (!task && !view.busy && view.turnId) {
+        // A different chat can finish while this tab is away. Only use the exact
+        // turn's answer, and never promote legacy empty-result notices to replies.
+        const saved = store.completedTurn(view.target, view.session, view.turnId);
+        if (saved && (saved.text.trim() || saved.images?.length) &&
+            !["本轮没有返回正文，请查看桌面 Codex。", "本轮没有返回正文，请查看 Codex。", "Cursor 本轮没有返回正文。"].includes(saved.text)) {
+          view = { ...view, text: saved.text, ...(saved.images?.length ? { images: saved.images } : {}) };
+        }
+      }
+    }
     const old = b.views.get(view.target);
     if (!force && JSON.stringify(old) === JSON.stringify(view)) return;
     b.views.set(view.target, view);
@@ -318,17 +342,18 @@ export async function serveMobile(store: MobileStore, host: string, port: number
   // Follow desktop-owned tasks independently of the phone's selected conversation.
   function follow(task: Task) {
     if (!local || !task.queue || closed) return;
-    queued.set(task.session, task);
+    const scope = scopeOf(task.target,task.session);
+    queued.set(scope, task);
     const check = async () => {
-      if (closed || queued.get(task.session) !== task) return;
+      if (closed || queued.get(scope) !== task) return;
       const next = await local.follow(task).catch(() => {
         // Keep the pinned ID and retry. A transient reader failure cannot
         // authorize submitting the next draft.
         return undefined;
       });
-      if (closed || queued.get(task.session) !== task) return;
+      if (closed || queued.get(scope) !== task) return;
       if (next) {
-        queued.delete(task.session);
+        queued.delete(scope);
         save(next);
         if (!next.queue) {
           reservations.get(task.session)?.();
@@ -343,7 +368,7 @@ export async function serveMobile(store: MobileStore, host: string, port: number
   }
   async function dispatch(socket: WebSocket, pin: string, msg: z.infer<typeof command>) {
     if (msg.type === "pair") return;
-    if (restarting && ["send", "launch", "control", "switch", "file", "outbox","tracking"].includes(msg.type))
+    if (restarting && ["send", "steer", "launch", "control", "switch", "file", "outbox","tracking"].includes(msg.type))
       throw new Error("服务正在重启，请等待电脑重新上线。");
     if (msg.type === "file") {
       if (msg.op === "preview") {
@@ -404,6 +429,16 @@ export async function serveMobile(store: MobileStore, host: string, port: number
       await refresh(true);
       return;
     }
+    // A steer has its own receipt, never a task or an outbox entry. Keep a
+    // tombstone on ambiguous failures so reconnects cannot inject it twice.
+    if (msg.type === "steer" || msg.type === "receipt" || msg.type === "send") {
+      const state = store.receipt("steer:" + pin + ":" + msg.id);
+      if (state) {
+        if (msg.type === "send" || (msg.type === "steer" && state !== sha(JSON.stringify([msg.session, msg.turnId, msg.text]))))
+          throw new Error("该编号已用于追加，请先核对原任务。");
+        return emit(socket, { type: "receipt", id: msg.id, accepted: state !== "pending" });
+      }
+    }
     if (msg.type === "receipt" || msg.type === "send") {
       const existing = store.task(msg.id);
       if (existing) return emit(socket, { type: "task", task: { ...existing, queue: undefined }, replay: true });
@@ -414,8 +449,9 @@ export async function serveMobile(store: MobileStore, host: string, port: number
       const task = store.task(msg.task);
       if (!task) throw new Error("找不到任务。");
       if (msg.action === "detach") {
-        if (queued.get(task.session)?.id === task.id) {
-          queued.delete(task.session);
+        const taskScope = scopeOf(task.target, task.session);
+        if (queued.get(taskScope)?.id === task.id) {
+          queued.delete(taskScope);
           reservations.get(task.session)?.();
           reservations.delete(task.session);
         } else if (monitors.has(task.id)) {
@@ -426,7 +462,7 @@ export async function serveMobile(store: MobileStore, host: string, port: number
         save({ ...task, status: "interrupted" });
       } else {
         const recovered = recoveryTask(task);
-        if (task.status !== "interrupted" || !recovered || queued.has(task.session) ||
+        if (task.status !== "interrupted" || !recovered || queued.has(scopeOf(task.target,task.session)) ||
             running.has(scopeOf(task.target, task.session))) throw new Error("没有可安全恢复的轮次。");
         if (recovered.queue && local) {
           reservations.set(task.session, claimLocalTask(task));
@@ -485,7 +521,8 @@ export async function serveMobile(store: MobileStore, host: string, port: number
     if (msg.type === "outbox") {
       if (!view || view.session !== msg.session || (msg.op === "resume" && view.revision !== msg.revision))
         throw new Error("请核对当前会话后再操作。");
-      const task = running.get(scopeOf(view.target, view.session)) ?? queued.get(view.session);
+      const scope = scopeOf(view.target, view.session);
+      const task = running.get(scope) ?? queued.get(scope);
       if (!task && !view.busy && !view.question && view.revision !== msg.revision)
         throw new Error("当前轮次已经变化，请核对后再加入队列。");
       outbox.change(pin, view, msg, task);
@@ -493,6 +530,28 @@ export async function serveMobile(store: MobileStore, host: string, port: number
       return emit(socket, { type: "outboxResult", id: msg.id });
     }
     if (!view || view.revision !== msg.revision) throw new Error("桌面已变化，请刷新后重试。");
+    if (msg.type === "steer") {
+      const writer = writers.get(msg.session);
+      const task = running.get(scopeOf(msg.target, msg.session));
+      if (!writer || !(agent instanceof LocalCodex) || agent.selectedSession !== msg.session ||
+          !task || task.turnId !== msg.turnId || view.session !== msg.session || view.turnId !== msg.turnId ||
+          !view.busy || !view.stop || view.readOnly || view.question || view.questionHidden ||
+          active.has(selectionLock(pin, msg.target))) throw new Error("当前任务无法追加，请核对会话和轮次。");
+      const policy = TextSecurityGuard.evaluatePrompt(msg.text);
+      if (!policy.allowed) throw new Error(policy.reason);
+      if (store.accepted(msg.id)) throw new Error("该编号已用于其他任务。");
+      const key = "steer:" + pin + ":" + msg.id;
+      store.markReceipt(key, "pending");
+      await writer.steer(msg.session, msg.turnId, msg.text, msg.id);
+      store.markReceipt(key, sha(JSON.stringify([msg.session, msg.turnId, msg.text])));
+      const original = running.get(scopeOf(msg.target, msg.session)) === task ? task : store.task(task.id);
+      if (original?.turnId === msg.turnId) {
+        original.steers = [...(original.steers ?? []), TextSecurityGuard.sanitizeOutbound(msg.text)];
+        while (original.steers.length > 1 && original.steers.join("").length > 48000) original.steers.shift();
+        save(original);
+      }
+      return toDevice(pin, { type: "receipt", id: msg.id, accepted: true });
+    }
     if (msg.type === "control") {
       if (msg.reply && !TextSecurityGuard.evaluatePrompt(msg.reply).allowed) throw new Error("回答被安全策略拦截。");
       if (browser.archive.has(msg.target)) throw new Error("历史记录仅供查看。");
@@ -532,9 +591,9 @@ export async function serveMobile(store: MobileStore, host: string, port: number
         if (text) emit(socket, { type: "notice", text });
         if (agent instanceof LocalCodex) {
           store.select(pin, msg.target, msg.key);
-          const reader = writers.get(agent.selectedSession ?? "") ?? agent;
-          const next = await reader.view(true);
-          if (agent.selectedSession === (next.session || undefined)) show(pin, browser, next, true);
+          // Use the same writer/selection checks as a normal refresh. A writer
+          // may finish or publish a newer frame while the switch is in flight.
+          await refreshDevice(pin, browser, msg.target, true);
         } else await refresh(true);
       } finally { release?.(); active.delete(switchKey); }
       return;
@@ -549,7 +608,7 @@ export async function serveMobile(store: MobileStore, host: string, port: number
     let scope = scopeOf(target, view.session);
     const browseKey = agent instanceof LocalCodex ? selectionLock(initiator,target) : target;
     const key = agent instanceof LocalCodex && view.session ? scope : browseKey;
-    if (active.has(key) || running.has(scope) || queued.has(view.session) || (active.has(browseKey) && !lane))
+    if (active.has(key) || running.has(scope) || queued.has(scope) || (active.has(browseKey) && !lane))
       throw new Error("此会话仍有任务执行中。");
     if (view.readOnly || view.busy || view.question || view.questionHidden) throw new Error("此会话尚未就绪。");
     const policy = TextSecurityGuard.evaluatePrompt(prompt);
@@ -563,7 +622,7 @@ export async function serveMobile(store: MobileStore, host: string, port: number
     if (agent instanceof NativeCursor && agent.project) task.cursorProject = agent.project;
     const monitor = agent instanceof LocalCodex ? undefined : new AbortController();
     if (monitor) monitors.set(id, monitor);
-    let submitted = false;
+    let submitted = false, replyTimedOut = false;
     let locked = true;
     active.add(key);
     running.set(scope, task);
@@ -586,7 +645,26 @@ export async function serveMobile(store: MobileStore, host: string, port: number
       try {
         const response = await agent.send(revision, prompt, {
           ...(monitor ? { signal: monitor.signal } : {}),
-          onSubmitting: () => { submitted = true; },
+          ...(agent instanceof NativeCursor ? { waitForDesktop: () => {
+            const owner = lane?.owner ?? initiator;
+            if (closed || !owner || !store.authorized(owner) || monitor?.signal.aborted) return false;
+            if (task.status !== "queued") {
+              submitted = false;
+              task.status = "queued";
+              task.text = "Cursor 尚未发送，等待 Windows 解锁或重新连接桌面。点「结束跟踪」可取消。";
+              save(task);
+            }
+            return true;
+          } } : {}),
+          onSubmitting: () => {
+            if (agent instanceof NativeCursor && task.status === "queued") {
+              task.status = "running";
+              task.text = "";
+              task.startedAt = Date.now();
+              save(task);
+            }
+            submitted = true;
+          },
           onProgress: event => {
             const step = flow.progress(event);
             if (!step || closed) return;
@@ -617,23 +695,28 @@ export async function serveMobile(store: MobileStore, host: string, port: number
           save(task);
         });
         if (closed) return;
+        replyTimedOut = response.metadata?.noReply === true;
         const final = flow.finish(response, agent instanceof LocalCodex || agent instanceof NativeCursor);
         const turnId = response.metadata?.turnId;
         if (typeof turnId === "string" && turnId) task.turnId = turnId;
         task.text = final.text;
         task.status = final.status;
         if (task.status === "failed") task.failure = "execution";
-        if (agent instanceof LocalCodex && final.status === "queued") task.queue = queueBoundary(response, prompt);
+        if (agent instanceof LocalCodex && (final.status === "queued" || final.status === "tracking"))
+          task.queue = queueBoundary(response, prompt);
       } catch (error) {
         if (closed) return;
         const message = flow.fail(error).reply;
-        if (task.turnId || !task.awaitingReceipt) {
+        if (agent instanceof NativeCursor && task.status === "queued" && monitor?.signal.aborted) {
+          task.status = "stopped";
+          task.text = "已取消等待，Cursor 未发送。";
+        } else if (task.turnId || !task.awaitingReceipt) {
           task.status = "interrupted";
           if (task.turnId && agent instanceof LocalCodex) Object.assign(task, recoveryTask(task));
           if (!task.queue) task.text = [task.text, message].filter(Boolean).join("\n\n");
         } else {
           task.status = "failed";
-          task.failure = submitted ? "unconfirmed" : "delivery";
+          task.failure = submitted && !(error instanceof CursorNotSubmitted) ? "unconfirmed" : "delivery";
           task.text = message;
         }
       }
@@ -644,7 +727,7 @@ export async function serveMobile(store: MobileStore, host: string, port: number
         if (release) reservations.set(task.session, release);
         release = undefined;
         follow(task);
-      } else if (task.status === "interrupted" && !monitor?.signal.aborted && task.turnId && task.cursorProject) {
+      } else if (task.status === "interrupted" && !replyTimedOut && !monitor?.signal.aborted && task.turnId && task.cursorProject) {
         task.status = "tracking";
         save(task);
         watchCursor(task);
@@ -664,7 +747,13 @@ export async function serveMobile(store: MobileStore, host: string, port: number
   }
 
   function recordView(task: Task, view: View) {
-    if (task.session !== view.session || !view.turnId || !running.has(scopeOf(task.target, task.session))) return;
+    if (task.session !== view.session || !running.has(scopeOf(task.target, task.session))) return;
+    if (!view.turnId) {
+      // Agents-only windows expose a message element but no transcript ID.
+      // onView is called after the adapter verified the new row and pinned tab.
+      if (!task.turnId && native.has(view.target)) task.revision = view.revision;
+      return;
+    }
     const waiting = !!view.question;
     if (task.turnId && task.turnId !== view.turnId) return;
     const newImages = view.images && view.images.length > (task.images?.length ?? 0);
@@ -674,7 +763,8 @@ export async function serveMobile(store: MobileStore, host: string, port: number
     task.liveForm = waiting;
     task.status = waiting ? "question" : "running";
     task.awaitingReceipt = false;
-    task.text = waiting ? view.text + "\n\n" + view.question : view.text;
+    task.text = waiting ? view.text + "\n\n" + view.question :
+      view.text || awaitingReply(view.target === "codex:local" ? "Codex" : "Cursor");
     save(task);
   }
 
@@ -684,6 +774,7 @@ export async function serveMobile(store: MobileStore, host: string, port: number
     const history = new CursorHistory("Courier - " + task.cursorProject + " - Cursor");
     cursorWatch.set(task.id, task);
     let misses = 0;
+    let emptySince: number | undefined;
     const poll = async () => {
       if (closed || cursorWatch.get(task.id) !== task) return;
       const turn = await history.list().then(rows => {
@@ -699,12 +790,26 @@ export async function serveMobile(store: MobileStore, host: string, port: number
         }
       } else {
         misses = 0;
-        if (turn.ended) {
+        if (turn.ended && !turn.stopped && !turn.failed && (!turn.text.trim() || turn.stepsOnly)) {
+          if (emptySince === undefined) {
+            emptySince = Date.now();
+            task.text = awaitingReply("Cursor");
+            save(task);
+          } else if (Date.now() - emptySince >= replyGraceMs) {
+            cursorWatch.delete(task.id);
+            save({ ...task, text: missingReply("Cursor"), status: "interrupted" });
+            return;
+          }
+        } else if (turn.ended) {
           cursorWatch.delete(task.id);
-          save({ ...task, text: turn.text, status: turn.stopped ? "stopped" : turn.failed ? "failed" : "done" });
+          const text = turn.text || (turn.stopped ? "任务已停止。" : "Cursor 已接收，但执行失败。");
+          save({ ...task, text, status: turn.stopped ? "stopped" : turn.failed ? "failed" : "done",
+            ...(turn.failed ? { failure: "execution" as const } : {}) });
           return;
+        } else {
+          emptySince = undefined;
+          if (turn.text && turn.text !== task.text) { task.text = turn.text; save(task); }
         }
-        if (turn.text && turn.text !== task.text) { task.text = turn.text; save(task); }
       }
       setTimeout(poll, 3000).unref();
     };
@@ -719,7 +824,7 @@ export async function serveMobile(store: MobileStore, host: string, port: number
     if (!first || probes.has(scope)) return;
     const previous = after ? store.task(after) : undefined;
     if (after && previous?.status !== "done") return explain(lane, queueReason(lane,previous));
-    if (running.has(scope) || queued.has(session) || active.has(target)) return explain(lane, "等待窗口空闲");
+    if (running.has(scope) || queued.has(scope) || active.has(target)) return explain(lane, "等待窗口空闲");
     if (!windows.some(w => w.target === target) && target !== local?.info.target)
       return explain(lane, "等待原窗口上线");
     probes.add(scope);
@@ -751,7 +856,7 @@ export async function serveMobile(store: MobileStore, host: string, port: number
       clients.set(socket, pin);
       browse(pin);
       emit(socket, { type: "ready", v: 1, version, maintenance: maintenanceText, name, pin: identity.pin, ...(host ? {} : { routes: paths.routes }),
-        features: [...(streams.has(socket) ? ["fileResume", "queueActions", "outbox", "parallel", "tracking", "stream", "delivery"] : []), "history", "receipts", "delta", "files", "imagePreview", "codexProjects", ...(launch ? ["launchDesktop"] : []),
+        features: [...(streams.has(socket) ? ["fileResume", "queueActions", "outbox", "parallel", "tracking", "stream", "delivery", ...(local ? ["steer"] : [])] : []), "history", "receipts", "delta", "files", "imagePreview", "codexProjects", ...(launch ? ["launchDesktop"] : []),
           ...(launch && access?.cursor ? ["launchAgents"] : []), ...(maintenance ? ["restart"] : []),
           ...(maintenance?.upgrade ? ["upgrade"] : [])] });
       snapshot(socket);

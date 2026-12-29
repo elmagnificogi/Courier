@@ -27,6 +27,7 @@ export interface Task {
   session: string;
   title: string;
   prompt: string;
+  steers?: string[];
   text: string;
   status: TaskStatus;
   startedAt?: number;
@@ -38,7 +39,7 @@ export interface Task {
   artifacts?: Array<{ name: string; key: string; size: number; at: number }>;
   turnId?: string;
   revision?: string;
-  queue?: { since: number; after: string; digest: string; turn?: string; missingSince?: number };
+  queue?: { since: number; after: string; digest: string; turn?: string; missingSince?: number; emptySince?: number };
   at: number;
 }
 
@@ -64,6 +65,8 @@ export class MobileStore {
       "CREATE TABLE IF NOT EXISTS question_receipts(id TEXT PRIMARY KEY, state TEXT, created INTEGER);" +
       "CREATE TABLE IF NOT EXISTS tickets(hash TEXT PRIMARY KEY, expires INTEGER, pin TEXT, label TEXT, code TEXT);" +
       "CREATE TABLE IF NOT EXISTS tasks(seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE, data TEXT);" +
+      "CREATE INDEX IF NOT EXISTS task_turn ON tasks(json_extract(data,'$.target')," +
+      "json_extract(data,'$.session'),json_extract(data,'$.turnId')) WHERE json_extract(data,'$.status')='done';" +
       "CREATE TABLE IF NOT EXISTS task_receipts(id TEXT PRIMARY KEY);" +
       "INSERT OR IGNORE INTO task_receipts SELECT id FROM tasks;");
   }
@@ -119,6 +122,10 @@ export class MobileStore {
   }
 
   markQuestion(id: string, state: string) {
+    this.markReceipt(id, state);
+  }
+
+  markReceipt(id: string, state: string) {
     if (!state) { this.db.prepare("DELETE FROM question_receipts WHERE id=?").run(id); return; }
     this.db.prepare("INSERT OR REPLACE INTO question_receipts VALUES(?,?,?)").run(id, state, Date.now());
   }
@@ -178,6 +185,14 @@ export class MobileStore {
     return row && JSON.parse(String(row.data));
   }
 
+  completedTurn(target: string, session: string, turnId: string): Task | undefined {
+    if (!session || !turnId) return;
+    const row = this.db.prepare(`SELECT data FROM tasks WHERE json_extract(data,'$.status')='done'
+      AND json_extract(data,'$.target')=? AND json_extract(data,'$.session')=? AND json_extract(data,'$.turnId')=?
+      ORDER BY seq DESC LIMIT 1`).get(target, session, turnId);
+    return row && JSON.parse(String(row.data));
+  }
+
   pendingQuestions(target: string, session: string) {
     return this.db.prepare(`SELECT data FROM tasks WHERE json_extract(data,'$.status')='question'
       AND json_extract(data,'$.target')=? AND json_extract(data,'$.session')=?`)
@@ -190,6 +205,12 @@ export class MobileStore {
 
   interrupt() {
     for (const task of this.history()) {
+      // A deferred UIA action has no IDE receipt. Never replay a keyboard
+      // operation after a restart, even if a replacement window has the same title.
+      if (task.target.startsWith("cursor:uia-") && task.status === "queued" && task.awaitingReceipt && !task.queue) {
+        this.save({ ...task, status: "interrupted", awaitingReceipt: false, text: "服务已重启，已取消等待解锁，Cursor 未发送。" });
+        continue;
+      }
       if (task.status === "running" || (task.status === "question" && task.awaitingReceipt === false && task.liveForm)) {
         const resume = recoveryTask(task);
         this.save(resume ?? { ...task, status: "interrupted", awaitingReceipt: false });

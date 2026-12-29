@@ -13,11 +13,11 @@ const clean = (s: string) => TextSecurityGuard.sanitizeOutbound(s);
 const labels = new Map([["Shell","执行命令"],["Read","读取文件"],["Grep","搜索"],["WebSearch","搜索资料"],
   ["Write","写入文件"],["StrReplace","修改文件"],["ReadLints","检查代码"]]);
 export interface CursorRecord { id: string; title: string; file: string; time: number }
-export interface Transcript { prompt: string; text: string; ended: boolean; failed: boolean; stopped?: boolean; at: number; startedAt?: number; finishedAt?: number; turnId?: string }
+export interface Transcript { stepsOnly?: true; prompt: string; text: string; ended: boolean; failed: boolean; stopped?: boolean; at: number; startedAt?: number; finishedAt?: number; turnId?: string }
 
 // Only public assistant text and safe step summaries. Never include raw tool data.
 export function readTranscript(lines: string, at: number, offset = 0): Transcript {
-  let startedAt = 0, finishedAt = 0;
+  let startedAt = 0, finishedAt = 0, hasReply = false;
   let prompt = "", ended = false, failed = false, stopped = false, turnId = "";
   const output: string[] = [];
   for (const line of lines.split("\n")) {
@@ -48,11 +48,15 @@ export function readTranscript(lines: string, at: number, offset = 0): Transcrip
             const key = row.uuid ?? row.message?.id ?? row.id;
             turnId = createHash("sha256").update(typeof key === "string" && key ? key : position + ":" + line).digest("hex");
             output.length = 0;
+            hasReply = false;
             ended = failed = stopped = false;
           }
         } else if (prompt && row.role === "assistant") {
           finishedAt = timestamp(row.timestamp ?? row.createdAt) || finishedAt;
-          if (block?.type === "text" && typeof block.text === "string" && block.text.trim()) output.push(block.text.trim());
+          if (block?.type === "text" && typeof block.text === "string" && block.text.trim()) {
+            output.push(block.text.trim());
+            hasReply = true;
+          }
           if (block?.type === "tool_use") {
             let label = labels.get(block.name);
             if (block.name === "Shell") label = commandLabel(block.input?.command);
@@ -67,6 +71,7 @@ export function readTranscript(lines: string, at: number, offset = 0): Transcrip
     } catch { /* A single incomplete line does not invalidate the preceding snapshot. */ }
   }
   return { prompt: clean(prompt).slice(0,16000), text: clean(output.join("\n\n")).slice(-120000), ended, failed, ...(stopped ? { stopped } : {}), at, turnId,
+    ...(!hasReply && output.length ? { stepsOnly: true } : {}),
     ...(startedAt ? { startedAt } : {}), ...(finishedAt ? { finishedAt } : {}) };
 }
 

@@ -1,5 +1,10 @@
 package io.courier.mobile
 
+import android.view.ActionMode
+import android.view.Menu
+import android.view.MenuItem
+import android.view.MotionEvent
+import android.view.textclassifier.TextClassifier
 import android.widget.TextView
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
@@ -82,23 +87,80 @@ fun codeBlocks(text: String): List<String> {
     return result
 }
 
+internal fun isCopyAction(id: Int) = id == android.R.id.copy || id == android.R.id.selectAll
+
+private class CopyActions(private val selecting: (Boolean) -> Unit) : ActionMode.Callback {
+    private fun filter(menu: Menu): Boolean {
+        val size = menu.size()
+        for (i in size - 1 downTo 0) {
+            val id = menu.getItem(i).itemId
+            if (!isCopyAction(id)) menu.removeItem(id)
+        }
+        return menu.size() != size
+    }
+
+    override fun onCreateActionMode(mode: ActionMode, menu: Menu): Boolean {
+        filter(menu)
+        selecting(true)
+        return true
+    }
+
+    override fun onPrepareActionMode(mode: ActionMode, menu: Menu) = filter(menu)
+    override fun onActionItemClicked(mode: ActionMode, item: MenuItem) = false
+    override fun onDestroyActionMode(mode: ActionMode) = selecting(false)
+}
+
 @Composable
-internal fun Body(text: String, prompt: String = "", full: String = text) {
-    val menu = LocalMessageMenu.current
+internal fun Body(text: String) {
+    // Replacing a TextView's spans clears its selection. Hold the displayed
+    // Markdown until the user finishes selecting, then render the latest text.
+    var selectedBody by remember { mutableStateOf<String?>(null) }
+    val shown = selectedBody ?: text
     val size = LocalChatSize.current
     val context = LocalContext.current
     val markdown = remember(context) { Markwon.builder(context).usePlugin(TablePlugin.create(context)).build() }
-    AndroidView(factory = { ctx -> TextView(ctx).apply {
-        setTextColor(ink.toArgb()); textSize = 16f; setLineSpacing(4f, 1.1f); setTextIsSelectable(true)
+    AndroidView(factory = { ctx -> object : TextView(ctx) {
+        private var touching = false
+        private var selecting = false
+
+        private fun holdText() {
+            selectedBody = if (touching || selecting) tag as? String else null
+        }
+
+        init {
+            customSelectionActionModeCallback = CopyActions { active ->
+                selecting = active
+                holdText()
+            }
+        }
+
+        // Selection starts after the long-press timeout. A streamed update
+        // between DOWN and that timeout would otherwise cancel the gesture.
+        override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+            if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+                touching = true
+                holdText()
+            }
+            val handled = super.dispatchTouchEvent(event)
+            if (!handled || event.actionMasked == MotionEvent.ACTION_UP || event.actionMasked == MotionEvent.ACTION_CANCEL) {
+                touching = false
+                holdText()
+            }
+            return handled
+        }
+    }.apply {
+        setTextColor(ink.toArgb())
+        setLineSpacing(4f, 1.1f)
+        setTextIsSelectable(true)
+        setTextClassifier(TextClassifier.NO_OP)
     } }, modifier = Modifier.fillMaxWidth(), update = { view ->
         view.textSize = size.toFloat()
-        if (menu != null) view.setOnLongClickListener { menu(ChatMessage(full,prompt)); true }
-        if (view.tag != text) {
-            view.tag = text
-            runCatching { markdown.setMarkdown(view, text) }.onFailure { view.text = text }
+        if (view.tag != shown) {
+            view.tag = shown
+            runCatching { markdown.setMarkdown(view, shown) }.onFailure { view.text = shown }
         }
     })
-    val blocks = remember(text) { codeBlocks(text) }
+    val blocks = remember(shown) { codeBlocks(shown) }
     if (blocks.isNotEmpty()) Row(Modifier.horizontalScroll(rememberScrollState())) {
         blocks.forEachIndexed { index, code ->
             TextButton({
@@ -111,33 +173,36 @@ internal fun Body(text: String, prompt: String = "", full: String = text) {
     }
 }
 
-@OptIn(ExperimentalFoundationApi::class)
 @Composable
 internal fun OutgoingMessage(prompt: String, at: Long) {
     Column(Modifier.fillMaxWidth().padding(start = 32.dp), horizontalAlignment = Alignment.End,
         verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Label(if (at > 0) "我  " + messageTime(at) else "我")
-        val menu = LocalMessageMenu.current
-        Text(prompt, Modifier.background(mint, rounded)
-            .combinedClickable(onLongClick = { menu?.invoke(ChatMessage(prompt,prompt)) }, onClick = {})
-            .padding(15.dp), color = ink, fontSize = LocalChatSize.current.sp)
+        SelectionContainer {
+            Text(prompt, Modifier.background(mint, rounded).padding(15.dp), color = ink, fontSize = LocalChatSize.current.sp)
+        }
     }
 }
 
 @Composable
 fun TaskCard(task: Task, computer: String, showOpen: Boolean = true, pc: Pc? = null, open: () -> Unit) {
     var expanded by rememberSaveable(task.id) { mutableStateOf(false) }
+    val receipt = pc?.takeIf { it.live(task.target) }?.turns?.get(task.target)?.codexReceipt(task)
     Column(Modifier.fillMaxWidth().background(Color.White, rounded).padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Label(computer + "  /  " + task.title, modifier = Modifier.weight(1f))
             val handled = pc != null && task.issueKey() in pc.clearedIssues
-            Badge(statusText(task.status) + if (handled) " · 已处理" else "",
+            Badge((if (receipt != null) "已接收" else statusText(task.status)) + if (handled) " · 已处理" else "",
                 !handled && task.status in issueStates || task.status == "question")
         }
-        Text(task.prompt, fontWeight = FontWeight.Medium, maxLines = if (expanded) Int.MAX_VALUE else 2, overflow = TextOverflow.Ellipsis)
-        if (expanded) Body(task.text.ifBlank { "等待回复…" })
-        else Text(task.text.ifBlank { "等待回复…" }, maxLines = 3, overflow = TextOverflow.Ellipsis, color = muted)
+        SelectionContainer {
+            Text(task.prompt, fontWeight = FontWeight.Medium, maxLines = if (expanded) Int.MAX_VALUE else 2, overflow = TextOverflow.Ellipsis)
+        }
+        // Replace only the two legacy placeholders, and only with an independent desktop receipt.
+        val body = if (receipt != null && !task.hasCodexAnswer()) receipt else task.text.ifBlank { "等待回复…" }
+        if (expanded) Body(body)
+        else SelectionContainer { Text(body, maxLines = 3, overflow = TextOverflow.Ellipsis, color = muted) }
         if (pc != null) key(task.id) {
             val app = LocalContext.current.applicationContext as CourierApp
             val key = task.issueKey()
@@ -222,14 +287,20 @@ fun Conversation(app: CourierApp, pc: Pc, target: String, back: () -> Unit, tick
         }
         answerId = ""; answerText = ""
     }
-    fun submit(ticket: String, outgoing: Draft = saved) {
+    fun submit(ticket: String, steer: Boolean = false) {
         // A second tap may arrive before Compose has disabled the send button.
         if (app.drafts[draftId] != saved) return
-        if (!app.drafts.put(draftId, outgoing.copy(ticket = ticket, retry = false), immediate = true)) {
+        if (saved.steer && !steer) return
+        val message = command(if (steer) "steer" else "send").put("id", ticket).put("text", saved.text.trim())
+        if (steer) {
+            if (turn == null || primary != ComposerAction.Steer || saved.revision != turn.revision) return
+            message.put("session", turn.session).put("turnId", turn.turnId)
+        }
+        if (!app.drafts.put(draftId, saved.copy(ticket = ticket, retry = false, steer = steer), immediate = true)) {
             app.drafts.put(draftId, saved)
             return
         }
-        if (!app.send(id, command("send").put("id", ticket).put("text", outgoing.text.trim())))
+        if (!app.send(id, message))
             app.drafts.receipt(id, ticket, false)
     }
     LaunchedEffect(id, target, turn?.draftScope, live) {
@@ -238,7 +309,7 @@ fun Conversation(app: CourierApp, pc: Pc, target: String, back: () -> Unit, tick
     LaunchedEffect(pending, saved.retry, pc.online) {
         val ticket = pending ?: return@LaunchedEffect
         if (saved.retry || !pc.online) return@LaunchedEffect
-        kotlinx.coroutines.delay(9000)
+        kotlinx.coroutines.delay(if (saved.steer) 22000L else 9000L)
         if ("receipts" in pc.features) {
             app.send(id, obj("type" to "receipt", "id" to ticket))
             kotlinx.coroutines.delay(9000)
@@ -257,7 +328,6 @@ fun Conversation(app: CourierApp, pc: Pc, target: String, back: () -> Unit, tick
         }
     }
 
-    var menu by remember(draftId) { mutableStateOf<ChatMessage?>(null) }
     var favorites by remember(draftId) { mutableStateOf(false) }
     var commands by remember(draftId) { mutableStateOf(false) }
     var options by remember(draftId) { mutableStateOf(false) }
@@ -268,12 +338,7 @@ fun Conversation(app: CourierApp, pc: Pc, target: String, back: () -> Unit, tick
         edit(text, if (cur.text.isBlank()) turn?.revision.orEmpty() else cur.revision)
     }
     val canEdit = live && turn?.readOnly == false && !answering && pending == null
-    if (favorites) MessageShelf(app,id,{menu=it}) { favorites = false }
-    menu?.let { item ->
-        val initial = remember(item) { turn?.revision }
-        MessageMenu(app,id,item,canEdit,canEdit && idle && lane == null && draft.isBlank() && initial == turn?.revision,
-            ::insert,{ submit(UUID.randomUUID().toString(), Draft(it,turn?.revision.orEmpty())) }) { menu = null }
-    }
+    if (favorites) MessageShelf(app, id) { favorites = false }
     Column(Modifier.fillMaxSize()) {
         Row(Modifier.fillMaxWidth().padding(end = 6.dp, top = 6.dp, bottom = 6.dp), verticalAlignment = Alignment.CenterVertically) {
             IconButton(back) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "返回") }
@@ -284,7 +349,7 @@ fun Conversation(app: CourierApp, pc: Pc, target: String, back: () -> Unit, tick
                     !live -> "等待窗口"
                     turn?.minimized == true -> "窗口已最小化"
                     turn?.readOnly == true -> "只读"
-                    activity?.pending == true || activity?.busy == true -> activity.label
+                    activity?.pending == true || activity?.busy == true || activity?.state == "received" -> activity.label
                     failure != null -> statusText(failure.status)
                     activity?.problem == true || activity?.state == "stopped" -> activity.label
                     local && turn?.session.isNullOrEmpty() -> "新对话"
@@ -304,8 +369,8 @@ fun Conversation(app: CourierApp, pc: Pc, target: String, back: () -> Unit, tick
         }
         val useTask = task?.showsCurrentTurn(turn) == true
         val prompt = if (useTask) task!!.prompt else turn?.prompt.orEmpty()
-        val answer = if (useTask) task!!.text else turn?.text.orEmpty()
-        val pictures = if (useTask) task!!.images + task.imageArtifacts()
+        val liveAnswer = if (useTask) task!!.text else turn?.text.orEmpty()
+        val livePictures = if (useTask) task!!.images + task.imageArtifacts()
             else (turn?.images.orEmpty() + task?.takeIf { it.turnId == turn?.turnId }?.images.orEmpty() +
                 task?.imageArtifacts().orEmpty()).distinct()
         // Start at the newest message until a previously saved reading anchor is available.
@@ -340,7 +405,7 @@ fun Conversation(app: CourierApp, pc: Pc, target: String, back: () -> Unit, tick
             }
         }
         DisposableEffect(reading) { onDispose { reading.save() } }
-        CompositionLocalProvider(LocalMessageMenu provides { menu = it }, LocalReading provides reading,
+        CompositionLocalProvider(LocalReading provides reading,
             LocalChatSize provides reading.font) {
         Box(Modifier.weight(1f).onGloballyPositioned { reading.viewport = it.positionInRoot().y.toInt() }) {
             Column(Modifier.fillMaxSize().conversationScroll(scroll, anchor, follow).padding(16.dp),
@@ -348,9 +413,12 @@ fun Conversation(app: CourierApp, pc: Pc, target: String, back: () -> Unit, tick
                 if (!live && turn != null) Label("只读缓存")
                 val seeking = ticket.isNotBlank() && task?.id != ticket && ticket != "turn:" + turn?.turnId
                 val canLoad = turn != null && turn.session.isNotBlank() && "history" in pc.features
-                if (turn != null && canLoad) key(turn.session, turn.turnId, prompt) {
-                    History(app, pc, turn, task, prompt, scroll, anchor, if (seeking) ticket else "", consumed) { follow = false }
-                }
+                val history = if (turn != null && canLoad) key(id, target, turn.session, turn.turnId, prompt) {
+                    conversationHistory(app, pc, turn, task, prompt, scroll, anchor, if (seeking) ticket else "", consumed) { follow = false }
+                } else null
+                val recovered = history?.reply?.takeUnless { useTask || running }
+                val answer = recovered?.text ?: liveAnswer.ifBlank { turn?.savedCodexReply(task).orEmpty() }
+                val pictures = if (recovered == null) livePictures else (livePictures + recovered.images).distinct()
                 if (seeking && !canLoad && !pc.replaying) TaskFallback(pc, ticket, target, turn?.draftScope, consumed)
                 if (!seeking && ticket.isNotBlank()) LaunchedEffect(ticket) {
                     selectedMessage = true
@@ -364,23 +432,38 @@ fun Conversation(app: CourierApp, pc: Pc, target: String, back: () -> Unit, tick
                         OutgoingMessage(prompt, at)
                     }
                 }
-                if (answer.isNotEmpty() || pictures.isNotEmpty()) Column(Modifier.fillMaxWidth().background(Color.White, rounded).padding(16.dp)) {
-                    val split = remember(answer) { answer.split("\n\n").let { parts ->
+                if (task != null && task.turnId.isNotBlank() && task.turnId == turn?.turnId) {
+                    task.steers.forEach { OutgoingMessage(it, 0L) }
+                }
+                if (answer.isNotBlank() || pictures.isNotEmpty()) Column(Modifier.fillMaxWidth().background(Color.White, rounded).padding(16.dp)) {
+                    val split = if (recovered != null) recovered.steps to recovered.text else remember(answer) { answer.split("\n\n").let { parts ->
                         val index = parts.indexOfLast { it.startsWith("› ") } + 1
                         parts.take(index).joinToString("\n\n") to parts.drop(index).joinToString("\n\n")
                     } }
                     if (split.first.isNotBlank()) {
-                        ExecutionSteps(split.first, turn?.busy == true || running, turn?.turnId.orEmpty())
+                        key(draftId, turn?.turnId, prompt) {
+                            ExecutionSteps(split.first, turn?.busy == true || running, turn?.turnId.orEmpty())
+                        }
                     }
                     if (split.second.isNotBlank()) {
-                        val at = turn?.finishedAt?.takeIf { it > 0 && !useTask } ?: task?.takeIf { it.prompt.trim() == prompt.trim() }?.at ?: 0
+                        val at = recovered?.finishedAt?.takeIf { it > 0 }
+                            ?: turn?.finishedAt?.takeIf { it > 0 && !useTask } ?: task?.takeIf { it.prompt.trim() == prompt.trim() }?.at ?: 0
                         Label((if (turn?.busy == true || running) "AI 回复中" else if (turn?.question.isNullOrBlank()) "最终结果" else "AI 回答")
                             + "  " + messageTime(at), pine)
-                        Body(split.second, prompt)
+                        key(draftId, turn?.turnId, prompt) { Body(split.second) }
                     }
                     ReplyImages(app, pc, pictures)
                 } else if (live && (turn.busy || running) && turn.question.isBlank() && turn.questionHint.isBlank()) {
                     Label("等待回复…")
+                } else if (live && history != null && !useTask && (local || nativeCursor) &&
+                    !turn.readOnly && !turn.questionHidden && turn.question.isBlank() && turn.questionHint.isBlank() &&
+                    !running && prompt.isNotBlank() && turn.state !in setOf("failed", "stopped") &&
+                    task?.status !in setOf("failed", "unconfirmed", "stopped", "executionFailed", "question")) {
+                    if (failure == null) Label(turn.codexReceipt(task) ?:
+                        if (local) "暂未读取到 Codex 回复，请先核对原会话。" else "电脑会话里已有这条消息，暂未读到回复。")
+                    TextButton(history.reload, enabled = !history.loading) {
+                        Text(if (history.loading) "正在读取…" else "重新读取回复")
+                    }
                 }
                 if (task != null) key(task.id) {
                     ArtifactCards(app, pc, task)
@@ -391,13 +474,14 @@ fun Conversation(app: CourierApp, pc: Pc, target: String, back: () -> Unit, tick
                 if (live && turn.minimized) OutlinedButton({ action(-5) }) { Text("还原 Cursor 窗口") }
                 if (live && turn.questionHidden) OutlinedButton({ action(-5) }) { Text("展开问题") }
                 if (!live && turn != null && turn.question.isNotBlank() && !answer.endsWith(turn.question)) {
-                    Text(turn.question, fontWeight = FontWeight.Medium)
+                    SelectionContainer { Text(turn.question, fontWeight = FontWeight.Medium) }
                 }
                 if (live && turn.question.isNotBlank()) {
                     Column(Modifier.fillMaxWidth().background(Color.White, rounded).padding(16.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Badge(if (nativeCursor) "Cursor 提问" else if (turn.asyncQuestion) "Codex 提问" else "等待回答", true)
-                        if (turn.asyncQuestion || nativeCursor || !answer.endsWith(turn.question)) Text(turn.question, fontWeight = FontWeight.Medium)
+                        if (turn.asyncQuestion || nativeCursor || !answer.endsWith(turn.question))
+                            SelectionContainer { Text(turn.question, fontWeight = FontWeight.Medium) }
                         if (turn.questionHint.isNotBlank()) Label(turn.questionHint)
                         turn.choices.forEachIndexed { i, option ->
                             OutlinedButton({ action(i) }, Modifier.fillMaxWidth(), enabled = answerId.isEmpty() && !turn.readOnly) {
@@ -451,16 +535,20 @@ fun Conversation(app: CourierApp, pc: Pc, target: String, back: () -> Unit, tick
         if (turn != null && turn.stop && live) TextButton({ confirm = "stop" }, Modifier.align(Alignment.End)) { Text("停止桌面任务", color = rust) }
         if (pending != null) {
             Column(Modifier.fillMaxWidth().background(mint).padding(horizontal = 16.dp, vertical = 6.dp)) {
-                Label(if (!saved.retry) "等待电脑回执…" else "未确认接收。请先核对原任务，恢复编辑后再发会创建新任务。")
+                Label(when {
+                    !saved.retry -> "等待电脑回执…"
+                    saved.steer -> "追加尚未确认，请先核对原任务。"
+                    else -> "未确认接收。请先核对原任务，恢复编辑后再发会创建新任务。"
+                })
                 if (saved.retry) Row {
-                    TextButton({ submit(pending) }, enabled = idle && draftRevision == turn?.revision && "receipts" in pc.features) {
+                    if (!saved.steer) TextButton({ submit(pending) }, enabled = idle && draftRevision == turn?.revision && "receipts" in pc.features) {
                         Text("用原编号重试")
                     }
                     TextButton({ edit(draft, draftRevision) }) { Text("恢复编辑") }
                 }
             }
         }
-        if (pending == null && (primary == ComposerAction.Answer || primary == ComposerAction.Send) &&
+        if (pending == null && (primary == ComposerAction.Answer || primary == ComposerAction.Send || primary == ComposerAction.Steer) &&
             draft.isNotBlank() && draftRevision != turn?.revision) {
             TextButton({ edit(draft) }) { Text("桌面已更新，点此确认向当前会话发送", color = rust) }
         }
@@ -471,7 +559,8 @@ fun Conversation(app: CourierApp, pc: Pc, target: String, back: () -> Unit, tick
                     if (canEdit) DropdownMenuItem({ Text(if (commands) "隐藏快捷指令" else "快捷指令") }, {
                         commands = !commands; options = false
                     })
-                    DropdownMenuItem({ Text("消息收藏") }, { favorites = true; options = false })
+                    if (app.drafts.favorites(id).isNotEmpty())
+                        DropdownMenuItem({ Text("消息收藏") }, { favorites = true; options = false })
                     HorizontalDivider()
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         TextButton({ reading.resize(-1) }) { Text("A−") }
@@ -500,14 +589,21 @@ fun Conversation(app: CourierApp, pc: Pc, target: String, back: () -> Unit, tick
                     placeholder = {
                         Text(when (primary) {
                             ComposerAction.Answer -> if (nativeCursor) "填写其他答案" else "输入回答"
+                            ComposerAction.Steer -> "补充当前任务"
                             ComposerAction.Queue -> if (queueFull) "队列已满" else "输入下一项任务"
                             ComposerAction.Send -> "回复或下发任务"
                             null -> "等待窗口就绪"
                         })
                     }, maxLines = 5)
                 Spacer(Modifier.width(8.dp))
+                if (primary == ComposerAction.Steer && turn != null && pc.canQueue(turn, idle, lane)) {
+                    TextButton({ queueRequest = QueueRequest(saved, turn.turnId, lane?.version) },
+                        enabled = queueRequest == null && answerId.isEmpty() && ComposerAction.Queue.enabled(saved, turn, lane),
+                        contentPadding = PaddingValues(horizontal = 6.dp)) { Text("排队") }
+                }
                 Button({
                     when (primary) {
+                        ComposerAction.Steer -> submit(UUID.randomUUID().toString(), steer = true)
                         ComposerAction.Answer -> action(-3, draft.trim())
                         ComposerAction.Queue -> turn?.let { queueRequest = QueueRequest(saved, it.turnId, lane?.version) }
                         ComposerAction.Send -> submit(UUID.randomUUID().toString())

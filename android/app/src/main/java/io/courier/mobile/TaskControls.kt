@@ -17,7 +17,7 @@ import kotlinx.coroutines.*
 import java.util.UUID
 
 internal enum class ComposerAction(val label: String) {
-    Send("发送"), Queue("排队"), Answer("回答");
+    Send("发送"), Steer("追加"), Queue("排队"), Answer("回答");
 
     fun enabled(draft: Draft, turn: Turn, lane: JobLane?): Boolean {
         if (draft.text.isBlank() || draft.ticket.isNotEmpty()) return false
@@ -32,9 +32,14 @@ internal fun Pc.composerAction(turn: Turn?, idle: Boolean, lane: JobLane?): Comp
     turn.canWriteAnswer -> ComposerAction.Answer
     turn.question.isNotBlank() || turn.questionHidden -> null
     idle && !turn.busy && turn.state != "running" && lane == null -> ComposerAction.Send
+    "steer" in features && turn.target == "codex:local" && turn.busy && turn.stop &&
+        turn.session.isNotBlank() && turn.turnId.isNotBlank() -> ComposerAction.Steer
     "outbox" in features && turn.session.isNotBlank() -> ComposerAction.Queue
     else -> null
 }
+
+internal fun Pc.canQueue(turn: Turn, idle: Boolean, lane: JobLane?) =
+    "outbox" in features && composerAction(turn, idle, lane) in setOf(ComposerAction.Queue, ComposerAction.Steer)
 
 internal data class QueueRequest(val draft: Draft, val turnId: String, val version: String?) {
     fun matches(turn: Turn, lane: JobLane?, saved: Draft) =
@@ -82,7 +87,7 @@ internal fun QueueControls(app: CourierApp, pc: Pc, turn: Turn?, lane: JobLane?,
         }
     }
     if (request != null && turn != null) {
-        val valid = pc.composerAction(turn, idle, lane) == ComposerAction.Queue &&
+        val valid = pc.canQueue(turn, idle, lane) &&
             request.matches(turn, lane, app.drafts[draftId])
         AlertDialog(onDismissRequest = { if (!busy) closeRequest() },
             title = { Text("加入队列？") },

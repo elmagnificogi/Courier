@@ -7,7 +7,13 @@ export function promptDigest(text: string) {
 }
 
 export function queueBoundary(response: BridgeResponse, prompt: string) {
-  return { since: Date.now(), after: String(response.metadata?.after ?? ""), digest: promptDigest(prompt) };
+  const meta = response.metadata;
+  const since = Date.now();
+  // A writer may close before its reply is readable. Reuse the read-only
+  // follower, pinned by ID rather than searching for another identical prompt.
+  const pin = meta?.status === "tracking" && typeof meta.turnId === "string" && meta.turnId
+    ? { turn: meta.turnId, emptySince: since } : {};
+  return { since, after: String(meta?.after ?? ""), digest: promptDigest(prompt), ...pin };
 }
 
 // An identical prompt on a desktop-owned thread has no unique receipt. Never
@@ -16,7 +22,10 @@ const owners = new Set<string>();
 export const localTasksActive = () => owners.size > 0;
 
 export function claimLocalTask(view: Pick<View, "target" | "session">) {
-  const key = view.target === "codex:local" ? view.session : view.target;
+  // Codex owns a thread, Cursor owns a window. IDs from different clients
+  // must never collide even when the underlying session strings match.
+  const thread = view.target === "codex:local";
+  const key = thread ? view.session && JSON.stringify([view.target, view.session]) : view.target;
   if (key && owners.has(key)) throw new Error("另一个客户端正在操作此会话，请等当前任务结束。");
   if (key) owners.add(key);
   return () => { owners.delete(key); };

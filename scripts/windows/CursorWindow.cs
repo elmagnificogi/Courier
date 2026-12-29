@@ -13,7 +13,7 @@ using System.Web.Script.Serialization;
 using System.Windows.Automation;
 using E = System.Windows.Automation.AutomationElement;
 
-class CursorWindow {
+partial class CursorWindow {
     const string Form = "composer-questionnaire-toolbar";
     static readonly JavaScriptSerializer Json = new JavaScriptSerializer { MaxJsonLength = 2000000 };
     static readonly Regex NewChat = new Regex(@"^(New (Agent|Chat)|新建(对话|聊天|智能体)|新对话)(\s*[\(\[].*)?$", RegexOptions.IgnoreCase);
@@ -24,6 +24,12 @@ class CursorWindow {
     [DllImport("user32.dll")] static extern bool IsIconic(IntPtr w);
     [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr window);
+    [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
+    [DllImport("user32.dll")] static extern IntPtr GetThreadDesktop(uint thread);
+    [DllImport("user32.dll")] static extern bool GetUserObjectInformationW(IntPtr handle,int index,out int value,int size,out int needed);
+    [DllImport("wtsapi32.dll")] static extern bool WTSQuerySessionInformationW(IntPtr server,int session,int info,out IntPtr buffer,out int size);
+    [DllImport("wtsapi32.dll")] static extern void WTSFreeMemory(IntPtr buffer);
+    [DllImport("user32.dll")] static extern bool AttachThreadInput(uint thread, uint other, bool attach);
     [DllImport("user32.dll")] static extern short GetAsyncKeyState(int key);
     [DllImport("user32.dll")] static extern uint SendInput(uint count, KeyInput[] inputs, int size);
     // x64 INPUT with the KEYBDINPUT member of the native union.
@@ -45,8 +51,12 @@ class CursorWindow {
         public string text {get;set;}
         public string stoppedPrompt {get;set;}
         public int index {get;set;}
+        [ScriptIgnore] public bool submitAttempted;
     }
     class Fault:Exception { public Fault(string text):base(text){} }
+    class DesktopRequired:Fault {
+        public DesktopRequired():base("Windows 桌面当前无法接收键盘输入，Cursor 尚未提交。"){}
+    }
     static void Require(bool value, string msg) { if(!value) throw new Fault(msg); }
     static string Hash(params object[] values) {
         using(var hash=SHA256.Create()) {
@@ -141,7 +151,7 @@ class CursorWindow {
     class Frame {
         public string stamp="",tab="",tabId="",prompt="",question="",hint="",text="",messageKey="",editorKey="";
         [ScriptIgnore] public string context="";
-        public bool busy,stop,submit,freeform,minimized,available;
+        public bool busy,stop,submit,freeform,minimized,available,keyboardAvailable;
         public string[] choices=new string[0];
         public int[] selected=new int[0];
         public object[] tabs=new object[0];
@@ -298,26 +308,81 @@ class CursorWindow {
         Require(v!=null && !v.Current.IsReadOnly,"Cursor 输入框不可写。");
         return v.Current.Value??"";
     }
-    static void TypeDraft(Host h, E field,string text,string existing) {
+    static readonly int[] HeldKeys={1,2,4,16,17,18,91,92};
+    // Check our own desktop, not the console user's. A disconnected RDP
+    // session can still have a default desktop but cannot receive keystrokes.
+    static bool KeyboardAvailable() {
+        const int UOI_IO=6, WTSConnectState=8, WTS_CURRENT_SESSION=-1, WTSActive=0;
+        int input,needed,size;
+        var desk=GetThreadDesktop(GetCurrentThreadId());
+        if(desk==IntPtr.Zero || !GetUserObjectInformationW(desk,UOI_IO,out input,4,out needed) || input==0)return false;
+        IntPtr buffer;
+        if(!WTSQuerySessionInformationW(IntPtr.Zero,WTS_CURRENT_SESSION,WTSConnectState,out buffer,out size))return false;
+        try {return buffer!=IntPtr.Zero && size>=4 && Marshal.ReadInt32(buffer)==WTSActive;}
+        finally {if(buffer!=IntPtr.Zero)WTSFreeMemory(buffer);}
+    }
+    static void RequireKeyboard() {if(!KeyboardAvailable())throw new DesktopRequired();}
+    static bool InputFree() {return !HeldKeys.Any(key=>GetAsyncKeyState(key)<0);}
+    static bool Focused(Host h,E field) {
+        if(GetForegroundWindow()!=h.handle || !field.Current.HasKeyboardFocus)return false;
+        var focused=E.FocusedElement;
+        return focused!=null && Automation.Compare(focused,field) && GetForegroundWindow()==h.handle;
+    }
+    static void Activate(Host h,bool retry) {
+        RequireKeyboard();
+        var front=GetForegroundWindow();
+        if(front==h.handle || SetForegroundWindow(h.handle) || !retry || front==IntPtr.Zero)return;
+        // A background helper can be denied foreground activation. Share input
+        // only during activation, never while polling UIA, selecting or typing.
+        int unused;
+        var other=GetWindowThreadProcessId(front,out unused);
+        var self=GetCurrentThreadId();
+        if(other==0 || self==other || GetForegroundWindow()!=front || !InputFree() ||
+           !AttachThreadInput(self,other,true))return;
+        try {
+            if(GetForegroundWindow()==front && Valid(h.handle,h.pid) && !IsIconic(h.handle))
+                SetForegroundWindow(h.handle);
+        } finally { AttachThreadInput(self,other,false); }
+    }
+    static void RequestFocus(E field) {
+        if(!KeyboardAvailable())return;
+        try { field.SetFocus(); }
+        catch(InvalidOperationException) { /* Electron can still be activating the window. */ }
+        catch(COMException) { /* Check the actual focus before using keyboard input. */ }
+    }
+    const int FocusTimeout=2600;
+    static bool AcquireFocus(Host h,E field,Stopwatch clock,int attempt) {
+        Require(Valid(h.handle,h.pid) && !IsIconic(h.handle),"Cursor 窗口已变化，未发送。");
+        while(!InputFree() && clock.ElapsedMilliseconds<FocusTimeout)Thread.Sleep(45);
+        RequireKeyboard();
+        if(!InputFree() || clock.ElapsedMilliseconds>=FocusTimeout)return false;
+        if(!Focused(h,field)) {
+            Activate(h,attempt==1);
+            RequestFocus(field);
+        }
+        var until=Math.Min(FocusTimeout,clock.ElapsedMilliseconds+240+attempt*80);
+        do {
+            Thread.Sleep(40);
+            if(InputFree() && Focused(h,field))return true;
+        } while(clock.ElapsedMilliseconds<until);
+        return false;
+    }
+    static void SelectDraft(E field,string existing) {
+        // Only replace a verified range of the same editor. Never use a
+        // global Select All or a clipboard operation.
+        var pattern=Pattern<TextPattern>(field,TextPattern.Pattern);
+        Require(pattern!=null && Draft(pattern.DocumentRange.GetText(-1))==existing,
+            "无法核对已停止任务的草稿，未修改。");
+        pattern.DocumentRange.Select();
+        Thread.Sleep(100);
+        var ranges=pattern.GetSelection();
+        Require(ranges.Length==1 && Draft(ranges[0].GetText(-1))==existing,
+            "未能选中已停止的任务草稿，未修改。");
+    }
+    static void TypeDraft(Host h,E field,string text,string existing,Func<E> checkEditor) {
         // Lexical may discard ValuePattern.SetValue. Only type literal text into
         // the verified foreground composer. Never inject Enter to submit.
         Require(!text.Any(c=>char.IsControl(c)&&c!='\n'&&c!='\r'),"输入含有不支持的控制字符。");
-        if(GetForegroundWindow()!=h.handle)SetForegroundWindow(h.handle);
-        field.SetFocus();
-        Thread.Sleep(120);
-        Require(Draft(Value(field))==existing,"输入已变化，请检查电脑上的草稿。");
-        if(existing.Length>0) {
-            // Lexical can ignore SetValue. Only replace a verified range of the
-            // same editor, never a global Select All or a clipboard operation.
-            var pattern=Pattern<TextPattern>(field,TextPattern.Pattern);
-            Require(pattern!=null && Draft(pattern.DocumentRange.GetText(-1))==existing,
-                "无法核对已停止任务的草稿，未修改。");
-            pattern.DocumentRange.Select();
-            Thread.Sleep(100);
-            var ranges=pattern.GetSelection();
-            Require(ranges.Length==1 && Draft(ranges[0].GetText(-1))==existing,
-                "未能选中已停止的任务草稿，未修改。");
-        }
         var keys=new List<KeyInput>();
         foreach(char c in text.Replace("\r\n","\n").Replace('\r','\n')) {
             if(c=='\n'){
@@ -331,29 +396,76 @@ class CursorWindow {
             }
         }
         var input=keys.ToArray();
-        Require(Draft(Value(field))==existing && Valid(h.handle,h.pid)&&field.Current.HasKeyboardFocus&&Automation.Compare(E.FocusedElement,field)&&
-            !new[]{16,17,18,91,92}.Any(key=>GetAsyncKeyState(key)<0)&&GetForegroundWindow()==h.handle,
-            "Cursor 输入框未获得焦点，请将 Cursor 切到前台后重试。");
+        if(!PrepareKeyboard(h,field,text,existing,checkEditor))return;
+        RequireKeyboard();
+        Require(Focused(h,field) && InputFree(),"输入窗口已变化，未发送。");
         Require(SendInput((uint)input.Length,input,40)==input.Length,"输入未完成，请检查电脑上的草稿。");
         Thread.Sleep(320);
+    }
+    static bool PrepareKeyboard(Host h,E field,string text,string existing,Func<E> checkEditor) {
+        // Only retry before writing. A late SetValue can still complete while
+        // waiting, but a partial SendInput or an uncertain submit must not repeat.
+        RequireKeyboard();
+        var clock=Stopwatch.StartNew();
+        for(int attempt=0;attempt<5 && clock.ElapsedMilliseconds<FocusTimeout;attempt++) {
+            if(Draft(Value(field))==Draft(text))return false;
+            if(!AcquireFocus(h,field,clock,attempt))continue;
+            var ready=checkEditor();
+            var current=Draft(Value(ready));
+            if(current==Draft(text))return false;
+            Require(current==existing,"输入已变化，请检查电脑上的草稿。");
+            if(!Focused(h,ready) || !InputFree())continue;
+            RequireKeyboard();
+            if(existing.Length>0)SelectDraft(ready,existing);
+            Require(Draft(Value(ready))==existing,"输入已变化，请检查电脑上的草稿。");
+            if(Focused(h,ready) && InputFree())return true;
+        }
+        RequireKeyboard();
+        throw new Fault("暂时无法安全输入，消息未发送。");
     }
     static bool CanFill(string existing,string stoppedPrompt) {
         return existing.Length==0 || (!string.IsNullOrEmpty(stoppedPrompt) && existing==Draft(stoppedPrompt));
     }
-    static void Fill(Host h,E field,string text,string stoppedPrompt=null) {
+    // UIA can set a value on a background control without changing foreground
+    // windows. Some Electron editors ignore it, so read it back before submit.
+    static void SetEmptyEditor(E field,string text,Func<E> checkEditor,bool interactive) {
+        if(interactive && InputFree()) {
+            RequestFocus(field);
+            Thread.Sleep(100);
+        }
+        var editor=checkEditor();
+        Require(Draft(Value(editor))=="","输入框已有内容，未修改。");
+        var value=Pattern<ValuePattern>(editor,ValuePattern.Pattern);
+        Require(value!=null && !value.Current.IsReadOnly,"Cursor 输入框不可写。");
+        try { value.SetValue(text); }
+        catch(InvalidOperationException) { /* Verify before trying literal input. */ }
+        catch(COMException) { /* The provider may already have accepted the value. */ }
+        for(int i=0;i<(interactive?3:10);i++){
+            Thread.Sleep(80);
+            if(i>=2 && Draft(Value(editor)).Length>0)break;
+        }
+    }
+    static void Fill(Host h,Frame before,string text,bool reply,string stoppedPrompt=null) {
+        var field=reply?before.other:before.editor;
         Require(field!=null && field.Current.IsEnabled && !field.Current.IsOffscreen &&
             !string.IsNullOrWhiteSpace(text) && text.Length<=16000,"输入框不可用或内容为空。");
         var existing=Draft(Value(field));
         if(existing==Draft(text)) return;
         Require(CanFill(existing,stoppedPrompt),"电脑上有未发送的草稿，操作已取消。");
-        field.SetFocus();
-        Thread.Sleep(100);
-        Require(Draft(Value(field))==existing,"输入框已有内容，未修改。");
-        if(existing.Length==0) {
-            Pattern<ValuePattern>(field,ValuePattern.Pattern).SetValue(text);
-            Thread.Sleep(220);
+        Func<E> checkEditor=delegate {
+            var ready=Inspect(h);
+            Require(ready.available && SameDraftContext(before,ready,stoppedPrompt),"Cursor 会话已变化，未发送。");
+            var editor=reply?ready.other:ready.editor;
+            Require(editor!=null && Automation.Compare(field,editor) && editor.Current.IsEnabled &&
+                !editor.Current.IsOffscreen && !editor.Current.IsPassword && Valid(h.handle,h.pid) && !IsIconic(h.handle),
+                "Cursor 输入框已变化，未发送。");
+            return editor;
+        };
+        if(existing.Length==0)SetEmptyEditor(field,text,checkEditor,KeyboardAvailable());
+        if(Draft(Value(field))==existing) {
+            RequireKeyboard();
+            TypeDraft(h,field,text,existing,checkEditor);
         }
-        if(Draft(Value(field))==existing)TypeDraft(h,field,text,existing);
         Require(Draft(Value(field))==Draft(text),"未能核实输入内容，未提交。请检查电脑上的草稿。");
     }
     // Focusing the editor after Stop can make Cursor render the cancelled
@@ -391,7 +503,7 @@ class CursorWindow {
         var h=windows.SingleOrDefault(i=>i.target==r.target);
         Require(h!=null,"Cursor 窗口已关闭。");
         var f=Inspect(h);
-        if(r.op=="read")return f;
+        if(r.op=="read"){f.keyboardAvailable=KeyboardAvailable();return f;}
         Require(f.stamp==r.expected,"窗口、会话或选项已变化，请重新核对。");
         if(r.op=="restore"&&f.minimized){
             var w=Pattern<WindowPattern>(E.FromHandle(h.handle),WindowPattern.Pattern);
@@ -400,7 +512,7 @@ class CursorWindow {
         }else if(r.op=="choose"&&r.index>=0&&r.index<f.options.Length) {
             Invoke(f.options[r.index]);
         }else if(r.op=="reply"&&f.freeform) {
-            Fill(h,f.other,r.text);
+            Fill(h,f,r.text,true);
         }else if(r.op=="submit"&&f.question!=""&&f.submit){
             Invoke(f.ok);
         }else if(r.op=="stop"&&f.stop&&f.question=="") {
@@ -413,11 +525,14 @@ class CursorWindow {
         }else if(r.op=="new"&&!f.busy) {
             Invoke(f.create);
         }else if(r.op=="send"&&f.available&&!f.busy&&f.question=="") {
-            Fill(h,f.editor,r.text,r.stoppedPrompt);
+            Fill(h,f,r.text,false,r.stoppedPrompt);
             var ready=Inspect(h);
-            Require(SameDraftContext(f,ready,r.stoppedPrompt) && ready.editor!=null && Draft(Value(ready.editor))==Draft(r.text),
+            Require(ready.available && !ready.busy && ready.question=="" && SameDraftContext(f,ready,r.stoppedPrompt) &&
+                ready.editor!=null && Automation.Compare(f.editor,ready.editor) && Valid(h.handle,h.pid) &&
+                !IsIconic(h.handle) && Draft(Value(ready.editor))==Draft(r.text),
                 "Cursor 对话或草稿已变化，未发送。");
             Require(ready.run!=null,"找不到 Cursor 发送按钮，已保留草稿。");
+            r.submitAttempted=true;
             Invoke(ready.run);
         }else throw new Fault("当前会话不支持此操作。");
         Thread.Sleep(180);
@@ -434,8 +549,16 @@ class CursorWindow {
         Console.OutputEncoding=new UTF8Encoding(false);
         string line;
         while((line=Console.ReadLine())!=null) {
-            try {Console.WriteLine(Json.Serialize(new {ok=true,data=Dispatch(Json.Deserialize<Request>(line))}));}
-            catch(Fault err){Console.WriteLine(Json.Serialize(new{ok=false,error=err.Message}));}
+            Request request=null;
+            try {
+                request=Json.Deserialize<Request>(line);
+                Console.WriteLine(Json.Serialize(new {ok=true,data=Dispatch(request)}));
+            }
+            catch(Fault err){
+                bool notSubmitted=request!=null && request.op=="send" && !request.submitAttempted;
+                Console.WriteLine(Json.Serialize(new{ok=false,error=err.Message,notSubmitted,
+                    needsDesktop=notSubmitted && err is DesktopRequired}));
+            }
             catch(Exception err){Console.WriteLine(Json.Serialize(new{ok=false,error="无法读取 Cursor 控件，请重试。"+err.GetType().Name}));}
         }
     }

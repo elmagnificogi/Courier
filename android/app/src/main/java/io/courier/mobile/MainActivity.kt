@@ -433,7 +433,8 @@ private fun DeviceCard(app: CourierApp, pc: Pc, hideIp: Boolean, reconnect: () -
                     turn.minimized -> Label("已最小化")
                     turn.readOnly -> Label("只读")
                     activity?.pending == true || activity?.problem == true -> Badge(activity.label, true)
-                    activity?.busy == true -> Badge(activity.label)
+                    activity?.busy == true || activity?.state == "received" -> Badge(activity.label)
+                    activity?.state == "stopped" -> Label(activity.label)
                     w.target == "codex:local" && turn.session.isEmpty() -> Label("未选会话")
                     else -> Label("空闲")
                 }

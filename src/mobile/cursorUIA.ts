@@ -9,8 +9,14 @@ import { TextSecurityGuard } from "../security/TextSecurityGuard";
 import { sha, mobileDir } from "./store";
 import type { WindowInfo } from "./desktop";
 
+// Only a definitive pre-submit failure can rule out a duplicate delivery.
+export class CursorNotSubmitted extends Error {}
+// Emitted only before SendInput and before invoking Send, never on a timeout.
+export class CursorDesktopRequired extends CursorNotSubmitted {}
+
 export interface NativeTab { key: string; title: string; selected: boolean }
 export interface CursorFrame {
+  keyboardAvailable?: boolean;
   tabId?: string;
   messageKey?: string; editorKey?: string;
   stamp: string; tab: string; prompt: string; text: string; question: string; choices: string[];
@@ -76,7 +82,9 @@ export class CursorUIA {
         const response = await worker.responses.next();
         if (response.done) throw new Error("Cursor 无障碍服务未响应，请核对桌面状态。");
         const row = JSON.parse(response.value);
-        if (!row.ok) throw new Error(row.error);
+        if (!row.ok && row.notSubmitted === true && row.needsDesktop === true)
+          throw new CursorDesktopRequired(row.error);
+        if (!row.ok) throw row.notSubmitted === true ? new CursorNotSubmitted(row.error) : new Error(row.error);
         return row.data as T;
       } finally { clearTimeout(timer); }
     };

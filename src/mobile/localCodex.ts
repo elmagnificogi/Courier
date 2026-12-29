@@ -12,14 +12,16 @@ import { CodexQuestions, type QuestionDelivery, displayPrompt, itemPrompt, openQ
 import { sha, type MobileStore, type Task } from "./store";
 
 import { activityLabel, type StepDetails } from "./steps";
-import { resultStatus } from "../tasks/TaskFlow";
+import { legacyAnswers } from "./codexHistory";
+import { awaitingReply, missingReply, replyGraceMs, resultStatus } from "../tasks/TaskFlow";
 import { promptDigest } from "../tasks/localOwnership";
 export { promptDigest };
 import { ConversationPage, historyRow, timestamp } from "./conversationHistory";
 
 const target = "codex:local";
 const sanitize = (value: string) => TextSecurityGuard.sanitizeOutbound(value);
-type Thread = { id: string; name?: string; preview?: string; cwd: string; status?: {type: string} };
+type Thread = { id: string; name?: string; preview?: string; cwd: string; status?: {type: string};
+  historyMode?: "legacy" | "paginated"; path?: string | null };
 type Project = { key: string; cwd: string; label: string };
 type Session = { key: string; project: string; title: string; selected: boolean; projectKey?: string; projectLabel?: string };
 
@@ -39,7 +41,8 @@ function projectsOf(threads: Thread[]) {
   return projects;
 }
 type Item = QuestionItem & StepDetails & { result?: unknown; status?: string; phase?: string; text?: string; completedAtMs?: number | null };
-type Turn = { id: string; status: string; items: Item[]; startedAt?: number | null; completedAt?: number | null };
+type Turn = { id: string; status: string; items: Item[]; startedAt?: number | null; completedAt?: number | null;
+  error?: { codexErrorInfo?: unknown } | null };
 type Question = { id: string; question: string; isSecret?: boolean; options?: Array<{ label: string }> };
 type RequestId = number | string;
 interface Event {
@@ -185,6 +188,23 @@ function itemText(item: Item) {
   }
 }
 
+function isReply(item: Item) {
+  return (item.type === "agentMessage" || item.type === "plan") && !!item.text?.trim();
+}
+
+function emptyCompletion(turn: Turn) {
+  return turn.status === "completed" && !!turn.id && !turn.error &&
+    !turn.items.some(i => isReply(i) || i.type === "imageGeneration" || i.questions?.length);
+}
+
+function codexFailure(turn: Turn, progress: string) {
+  const reason = turn.error?.codexErrorInfo;
+  const message = reason === "contextWindowExceeded" ? "Codex 已接收，但会话超出上下文上限。请在电脑上压缩上下文或新建会话。" :
+    reason === "modelNotFound" ? "Codex 已接收，但原会话使用的模型不可用。请在电脑上重新选择模型。" : "";
+  if (!message) return progress || "Codex 已接收，但执行失败。";
+  return progress ? progress + "\n\n" + message : message;
+}
+
 function turnPrompt(turn?: Turn) {
   const user = turn?.items.find(i => i.type === "userMessage");
   return user ? itemPrompt(user) : "";
@@ -299,11 +319,44 @@ export class LocalCodex {
     if (this.threads.has(id)) return this.readHistory(id, cursor);
   }
 
+  // Never resume a thread or submit input to recover an answer. The turn list
+  // is authoritative for identity and status, even if it omitted the final item.
+  private async recoverAnswers(thread: Thread, turns: Turn[]): Promise<Turn[]> {
+    const missing = turns.filter(emptyCompletion);
+    if (!missing.length || !thread.historyMode) return turns;
+    const answers = thread.historyMode === "legacy"
+      ? await legacyAnswers(thread, missing.map(t => t.id))
+      : new Map<string, string>();
+    if (thread.historyMode === "paginated") {
+      for (const turn of missing) {
+        // The final message is normally among the newest items. Keep this
+        // lookup bounded and never inspect command output or private items.
+        const page = await this.rpc.call<{data: {turnId: string; item: Item}[]}>("thread/items/list", {
+          threadId: thread.id, turnId: turn.id, limit: 32, sortDirection: "desc",
+          deferOutput: { commandExecution: true, mcpToolCall: true }
+        }).catch(() => undefined);
+        const entry = page?.data?.find(({turnId, item}) => turnId === turn.id &&
+          item?.type === "agentMessage" && (!item.phase || item.phase === "final_answer") &&
+          item.delivery !== "async" && !item.questions?.length && !!item.text?.trim());
+        if (entry?.item.text) answers.set(turn.id, entry.item.text);
+      }
+    }
+    if (!answers.size) return turns;
+    return turns.map(turn => {
+      const text = answers.get(turn.id);
+      if (!text || !emptyCompletion(turn)) return turn;
+      const reply: Item = { type: "agentMessage", id: "recovered:" + turn.id, phase: "final_answer", text };
+      return { ...turn, items: [...turn.items, reply] };
+    });
+  }
+
   private async readHistory(session: string, cursor: string): Promise<ConversationPage> {
     const page = await this.rpc.call<{ data: Turn[]; nextCursor?: string }>("thread/turns/list", {
       threadId: session, limit: 6, sortDirection: "desc", itemsView: "full", ...(cursor ? { cursor } : {})
     });
-    const rows = page.data.map(turn => {
+    const thread = this.threads.get(session) ?? (this.selected?.id === session ? this.selected : undefined);
+    const turns = thread ? await this.recoverAnswers(thread, page.data) : page.data;
+    const rows = turns.map(turn => {
       const visible = turn.items.filter(i => !i.questions?.some(q => q.isSecret) && itemText(i));
       const last = visible.at(-1);
       const final = last?.type === "agentMessage" && last.phase !== "commentary" ? visible.pop() : undefined;
@@ -320,9 +373,10 @@ export class LocalCodex {
     if (!force && thread && this.lastRead?.id === thread.id && Date.now() - this.lastRead.time < 2000)
       return this.forms.decorate(this.lastRead.view, this.lastRead.turn, this.lastRead.questions);
     const version = this.readVersion;
-    const turn = thread ? (await this.rpc.call<{data: Turn[]}>("thread/turns/list", {
+    const page = thread ? await this.rpc.call<{data: Turn[]}>("thread/turns/list", {
       threadId: thread.id, limit: 1, sortDirection: "desc", itemsView: "full"
-    })).data[0] : undefined;
+    }) : undefined;
+    const turn = thread && page ? (await this.recoverAnswers(thread, page.data))[0] : undefined;
     if (thread !== this.selected || this.active || version !== this.readVersion) return this.view();
     return this.readTurn(thread, turn);
   }
@@ -358,8 +412,8 @@ export class LocalCodex {
   // Pages are newest first. The CLI returns a receipt, not a turn ID. Until
   // pinned, use the first identical prompt *after* the pre-enqueue boundary.
   // null means a previously known ID was missing from a complete search.
-  private async queuedTurn(session: string, queue: NonNullable<Task["queue"]>): Promise<Turn | null | undefined> {
-    const version = this.readVersion;
+  private async queuedTurn(session: string, queue: NonNullable<Task["queue"]>,
+    onHead: (turn: Turn) => void): Promise<Turn | null | undefined> {
     const visited = new Set<string>();
     let candidate: Turn | undefined;
     let cursor: string | undefined;
@@ -368,9 +422,7 @@ export class LocalCodex {
         threadId: session, limit: 6, sortDirection: "desc", itemsView: "full", ...(cursor ? { cursor } : {})
       });
       // Historical pages are only for task recovery. Never roll the chat UI back.
-      if (!cursor && this.selected?.id === session && !this.active && version === this.readVersion && page.data[0]) {
-        this.onView?.(this.readTurn(this.selected, page.data[0]));
-      }
+      if (!cursor && page.data[0]) onHead(page.data[0]);
       for (const turn of page.data) {
         if (turn.id === queue.after) return queue.turn ? null : candidate;
         if (queue.turn) {
@@ -391,7 +443,33 @@ export class LocalCodex {
   }
 
   private async pollTask(task: Task, queue: NonNullable<Task["queue"]>): Promise<Task | undefined> {
-    const turn = await this.queuedTurn(task.session, queue);
+    const version = this.readVersion;
+    let head: Turn | undefined;
+    let turn = await this.queuedTurn(task.session, queue, latest => { head = latest; });
+    if (turn && emptyCompletion(turn)) {
+      // The phone can be reading a different session or have just reconnected.
+      // Resolve the pinned thread via the account list, never via the active tab.
+      if (!this.threads.has(task.session) && this.selected?.id !== task.session)
+        await this.sessions().catch(() => undefined);
+      const thread = this.threads.get(task.session) ?? (this.selected?.id === task.session ? this.selected : undefined);
+      if (thread) turn = (await this.recoverAnswers(thread, [turn]))[0];
+    }
+    // Publish only after recovery. Never cache the raw, empty head over a
+    // recovered reply, or publish an old page after switching sessions.
+    const selected = this.selected;
+    if (head && this.onView && selected?.id === task.session && !this.active && version === this.readVersion) {
+      const latest = turn && turn.id === head.id ? turn : (await this.recoverAnswers(selected, [head]))[0];
+      if (this.selected === selected && !this.active && version === this.readVersion)
+        this.onView(this.readTurn(selected, latest));
+    }
+    // A completion receipt is stronger than a temporary gap in desktop history.
+    const missing = (): Task | undefined => {
+      if (queue.emptySince === undefined || Date.now() - queue.emptySince < replyGraceMs) return;
+      const next: Task = { ...task, status: "interrupted", text: missingReply("Codex") };
+      delete next.queue;
+      return next;
+    };
+    if (!turn && queue.emptySince !== undefined) return missing();
     if (turn === null) {
       // Allow temporary holes during desktop startup/compaction. Never fall
       // back to a different turn or resubmit a possibly accepted command.
@@ -410,13 +488,23 @@ export class LocalCodex {
     const waiting = this.forms.pending(task.session, turn.id, openQuestions(turn.items));
     if (unfinished(turn)) {
       const status = waiting ? "question" : "tracking";
-      const display = text || "桌面 Codex 正在执行，等待回复…";
-      if (!queue.missingSince && task.status === status && task.text === display && queue.turn === turn.id &&
+      delete recovered.emptySince;
+      const display = text || awaitingReply("Codex");
+      if (queue.emptySince === undefined && !queue.missingSince && task.status === status && task.text === display && queue.turn === turn.id &&
           pictures?.images?.length === task.images?.length) return;
       return { ...task, ...pictures, turnId: turn.id, status, text: display, queue: { ...recovered, turn: turn.id } };
     }
-    const done: Task = { ...task, ...pictures, turnId: turn.id, status: turn.status === "failed" ? "failed" : turn.status === "interrupted" ? "stopped" :
-      resultStatus(text, { status: waiting ? "question" : "done" }), text: text || (pictures?.images ? "图片已生成" : "本轮没有返回正文，请查看桌面 Codex。") };
+    const status = turn.status === "failed" ? "failed" : turn.status === "interrupted" ? "stopped" :
+      resultStatus(text, { status: waiting ? "question" : "done" });
+    if (status === "done" && !pictures?.images?.length && !turn.items.some(isReply)) {
+      if (queue.emptySince !== undefined) return missing();
+      return { ...task, turnId: turn.id, status: "tracking", text: awaitingReply("Codex"),
+        queue: { ...recovered, turn: turn.id, emptySince: Date.now() } };
+    }
+    const done: Task = { ...task, ...pictures, turnId: turn.id, status,
+      text: status === "failed" ? codexFailure(turn, text) : text || (status === "stopped" ? "任务已停止。" :
+        waiting ? "Codex 正在等待回答。" : "图片已生成") };
+    if (status === "failed") done.failure = "execution";
     delete done.queue;
     return done;
   }
@@ -445,6 +533,32 @@ export class LocalCodex {
       choices: q?.options?.map(o => sanitize(o.label)) ?? [],
       revision: sha(JSON.stringify([this.turnId, ask?.id, q?.id])) };
     this.onView?.(this.activeView());
+  }
+
+  private steering = false;
+
+  // A reader, even with the correct thread ID, cannot write to another
+  // process's active turn. Never resume, enqueue or start a turn as a fallback.
+  async steer(session: string, turnId: string, text: string, id: string) {
+    const writer = this.writer;
+    if (!writer || !this.active?.stop || this.active.session !== session || !turnId || this.turnId !== turnId)
+      throw new Error("当前任务已变化，未追加。");
+    const view = this.activeView();
+    if (this.asking || view.question || view.questionHidden || view.readOnly)
+      throw new Error("请先处理当前提问。");
+    if (this.steering) throw new Error("上一条追加指令仍在确认中。");
+    this.steering = true;
+    try {
+      const result = await writer.call<{turnId: string}>("turn/steer", {
+        threadId: session, expectedTurnId: turnId, clientUserMessageId: id,
+        input: [{ type: "text", text, text_elements: [] }]
+      });
+      if (result?.turnId !== turnId) throw new Error("轮次不匹配");
+    } catch {
+      throw new Error("未确认 Codex 收到追加指令，请先核对原任务。");
+    } finally {
+      this.steering = false;
+    }
   }
 
   async control(revision: string, index: number, reply?: string) {
@@ -530,14 +644,16 @@ export class LocalCodex {
       this.onView?.(this.activeView());
       const entries = new Map<string, string>();
       const cards = new Set<string>();
-      let lastUpdate = 0, retries = 0;
+      let lastUpdate = 0, retries = 0, hasReply = false;
       return await new Promise<BridgeResponse>((done, fail) => {
-        const finish = done;
-        const failed = fail;
+        let complete = false;
+        const finish = (result: BridgeResponse) => { complete = true; done(result); };
+        const failed = (error: unknown) => { complete = true; fail(error); };
         writer.onExit = () => failed(new Error("Codex 本地连接已断开。"));
-        writer.onEvent = ({ method, params: p, id }) => {
+        const receive = ({ method, params: p, id }: Event) => {
+          if (complete) return;
           if (id !== undefined) {
-            if (method === "item/tool/requestUserInput" && p.threadId === thread.id && (!this.turnId || p.turnId === this.turnId) && p.questions?.length &&
+            if (method === "item/tool/requestUserInput" && p.threadId === thread.id && p.turnId === this.turnId && p.questions?.length &&
                 !p.questions.some(q => q.isSecret) && !this.asking) {
               this.asking = { id, questions: p.questions, answers: {} };
               this.showQuestion();
@@ -548,15 +664,12 @@ export class LocalCodex {
             return;
           }
           if (p?.threadId !== thread.id || !this.active) return;
+          if ((p.turnId && p.turnId !== this.turnId) || (p.turn?.id && p.turn.id !== this.turnId)) return;
+          if (method === "turn/completed" && !p.turn?.id && !p.turnId) return;
           if (method === "serverRequest/resolved" && this.asking && this.asking.id === p.requestId) {
             this.asking = undefined;
             this.showQuestion();
           }
-          if (method === "turn/started" && p.turn && !this.turnId) {
-            this.turnId = p.turn.id;
-            this.onView?.(this.activeView());
-          }
-          if (this.turnId && (p.turnId ?? p.turn?.id ?? this.turnId) !== this.turnId) return;
           if (method === "error" && p.willRetry === true && p.turnId === this.turnId && !this.asking) {
             // Retry metadata is transient. Never include raw network errors in a
             // forwarded message, nor a retry label in the final transcript.
@@ -590,16 +703,28 @@ export class LocalCodex {
           }
           if (method === "item/agentMessage/delta" && p.itemId) {
             if (cards.has(p.itemId)) return;
+            if (p.delta?.trim()) hasReply = true;
             entries.set(p.itemId, (entries.get(p.itemId) ?? "") + (p.delta ?? ""));
           } else if ((method === "item/started" || method === "item/completed") && p.item && (asyncItem || itemText(p.item))) {
+            if (!cards.has(p.item.id) && isReply(p.item)) hasReply = true;
             entries.set(p.item.id, itemText(p.item));
           } else if (method === "turn/completed" && p.turn) {
             for (const item of p.turn.items ?? []) if (itemText(item)) entries.set(item.id, itemText(item));
             const result = sanitize([...entries.values()].join("\n\n"));
             const stopped = p.turn.status === "interrupted";
-            const waiting = this.forms.pending(thread.id, p.turn.id, openQuestions(p.turn.items ?? this.liveItems));
-            finish({ text: stopped ? result + "\n任务已停止。" : result || (this.active.images ? "图片已生成" : "本轮没有返回正文，请查看 Codex。"),
-              metadata: { turnId: p.turn.id, stopped, status: p.turn.status === "failed" ? "failed" : waiting ? "question" : "delivered" } });
+            const turnId = this.turnId;
+            const waiting = this.forms.pending(thread.id, turnId, openQuestions(p.turn.items ?? this.liveItems));
+            const failed = p.turn.status === "failed";
+            if (!stopped && !failed && !waiting && !this.active.images?.length &&
+                (!result.trim() || (!hasReply && !p.turn.items?.some(isReply)))) {
+              // Close the writer normally so the desktop can flush its history.
+              // Only follow this turn, never submit the prompt a second time.
+              finish({ text: awaitingReply("Codex"), metadata: { turnId, status: "tracking" } });
+              return;
+            }
+            finish({ text: stopped ? result + "\n任务已停止。" : failed ? codexFailure(p.turn, result) :
+                result || (waiting ? "Codex 正在等待回答。" : "图片已生成"),
+              metadata: { turnId, stopped, status: failed ? "failed" : waiting ? "question" : "delivered" } });
             return;
           } else return;
           const text = sanitize([...entries].filter(([id]) => !cards.has(id)).map(([, value]) => value).join("\n\n")).slice(-120000);
@@ -610,16 +735,29 @@ export class LocalCodex {
           if (this.asking || (asyncItem && p.item && cards.has(p.item.id))) return;
           void options.onProgress?.({ phase: "working", text: "执行中", display: text });
         };
+        // Resuming a thread can interleave old notifications with the new
+        // start response. Only the response to our own RPC identifies our turn.
+        const early: Event[] = [];
+        writer.onEvent = event => {
+          if (event.params?.threadId === thread.id &&
+              (event.id === undefined || event.method === "item/tool/requestUserInput")) early.push(event);
+          else receive(event);
+        };
         options.onSubmitting?.();
         writer.call<{turn: Turn}>("turn/start", { threadId: thread.id, input: [{ type: "text", text: prompt, text_elements: [] }] })
           .then(({ turn }) => {
-            if (this.writer !== writer || !this.active) return;
+            if (complete || this.writer !== writer || !this.active) return;
+            if (!turn?.id) throw new Error("尚未确认 Codex 接收的轮次，请勿重复发送。");
             this.turnId = turn.id;
             this.active.stop = true;
+            writer.onEvent = receive;
             this.onView?.(this.activeView());
-          }, failed);
+            for (const event of early) receive(event);
+            early.length = 0;
+          }).catch(failed);
       });
     } finally {
+      if (this.active) this.active.stop = false;
       if (this.writer) {
         delete this.writer.onEvent;
         delete this.writer.onExit;

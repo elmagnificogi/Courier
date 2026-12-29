@@ -1,9 +1,10 @@
 import { setTimeout as delay } from "node:timers/promises";
 import type { BridgeResponse, SendPromptOptions } from "../types";
+import { awaitingReply, missingReply, replyGraceMs } from "../tasks/TaskFlow";
 import { TextSecurityGuard } from "../security/TextSecurityGuard";
 import type { View, WindowInfo } from "./desktop";
 import { sha, type Task } from "./store";
-import type { CursorCall, CursorFrame } from "./cursorUIA";
+import { CursorDesktopRequired, CursorNotSubmitted, type CursorCall, type CursorFrame } from "./cursorUIA";
 import { CursorHistory, type Transcript } from "./cursorHistory";
 
 const stale = "Cursor 窗口、会话或提问已变化，请核对后再操作。";
@@ -14,6 +15,12 @@ function activeTab(frame: CursorFrame) {
   const selected = frame.tabs.filter(t => t.selected);
   if (selected.length > 1 || (frame.tabs.length > 1 && !selected.length)) return "";
   return frame.tabId || selected[0]?.key || frame.tab;
+}
+
+// Only clients with a cancellable, visible wait and a live authorization
+// check may defer a send. IM calls still get the same background UIA attempt.
+interface CursorSendOptions extends SendPromptOptions {
+  waitForDesktop?: () => boolean;
 }
 
 interface CursorOrigin {
@@ -83,7 +90,10 @@ export class NativeCursor {
     const prompt=clean(f.prompt||turn?.prompt||"").slice(0,16000);
     let text=turn?.text||clean(f.text);
     const live=clean(f.text);
-    if (live && text && !text.endsWith(live) && live.startsWith(text)) text=live;
+    if (live && text && !text.endsWith(live)) {
+      if (live.startsWith(text)) text=live;
+      else if (turn?.stepsOnly && f.prompt) text += "\n\n" + live;
+    }
     const question=clean(f.question);
     const choices=f.choices.map(clean);
     // Don't publish the same structured prompt a second time in the transcript.
@@ -198,9 +208,32 @@ export class NativeCursor {
     });
   }
 
-  async send(revision:string,prompt:string,options:SendPromptOptions,onSelected?:(id:string,title:string)=>void):Promise<BridgeResponse> {
+  private async waitForInput(view:View, stamp:string, options:CursorSendOptions) {
+    const { signal, waitForDesktop } = options;
+    if (!signal || !waitForDesktop) throw new CursorDesktopRequired("Windows 桌面不可用，Cursor 尚未发送。请解锁或重新连接桌面后再试。");
+    const check = () => {
+      if (signal.aborted || this.closed || !waitForDesktop())
+        throw new CursorNotSubmitted("已取消等待，Cursor 未发送。");
+    };
+    for (;;) {
+      check();
+      await delay(2000, undefined, { signal });
+      check();
+      const frame = await this.inspect();
+      if (frame.keyboardAvailable === false && frame.stamp === stamp && frame.available && !frame.minimized &&
+          !frame.busy && !frame.question && activeTab(frame) === view.tabKey) continue;
+      const now = (await this.snapshot(frame)).view;
+      check();
+      if (!frame.keyboardAvailable || now.readOnly || now.busy || now.question ||
+          now.session !== view.session || now.tabKey !== view.tabKey || now.revision !== view.revision)
+        throw new CursorNotSubmitted("等待期间 Cursor 会话已变化，消息未发送。");
+      return;
+    }
+  }
+
+  async send(revision:string,prompt:string,options:CursorSendOptions,onSelected?:(id:string,title:string)=>void):Promise<BridgeResponse> {
     const tracking=new AbortController();
-    const start=Date.now();
+    let start=Date.now();
     const before=await this.exclusive(revision,async (f,v,turn)=>{
       const identity=activeTab(f);
       if(this.tracking||v.busy||v.question||v.readOnly||!identity)throw new Error(stale);
@@ -216,7 +249,19 @@ export class NativeCursor {
       // and the message element returned by the click, not just its text.
       const firstEditor = this.info.agentWindow && !f.tabs.length && !f.prompt && !f.text ? f.editorKey : undefined;
       options.onSubmitting?.();
-      const sent = await this.call("send",f.stamp,undefined,prompt,stopped);
+      let sent: CursorFrame;
+      try {
+        sent = await this.call("send",f.stamp,undefined,prompt,stopped);
+      } catch (error) {
+        // Never retry a click, a partial keyboard write, or a lost UIA response.
+        if (!(error instanceof CursorDesktopRequired)) throw error;
+        await this.waitForInput(v, f.stamp, options);
+        options.signal?.throwIfAborted();
+        start = Date.now();
+        options.onSubmitting?.();
+        sent = await this.call("send", f.stamp, undefined, prompt,
+          stopped && last && start-last.at < 600000 ? stopped : undefined);
+      }
       this.tracking=tracking;
       return { view:v, tab:identity, transcript:turn, messageKey:f.messageKey,
         firstChat:firstEditor ? { editor:firstEditor, receipt:same(sent.prompt,prompt) ? sent.messageKey : undefined } : undefined };
@@ -232,11 +277,39 @@ export class NativeCursor {
   private async followCursor(signal:AbortSignal,start:number,origin:CursorOrigin,prompt:string,options:SendPromptOptions,
     onSelected?: (id:string,title:string)=>void):Promise<BridgeResponse> {
     const before=origin.view;
-    let seen=false, previous="",stable=0,misses=0;
+    let seen=false, previous="", lastDisplay="", stable=0, misses=0;
+    let emptySince: number | undefined;
+    let endedSeen = false;
     let session=origin.transcript ? before.session : undefined;
     let turnId: string | undefined;
     let pinnedTab=origin.tab, reportedSession=before.session, reportedTitle=before.title;
     let first=origin.firstChat;
+    const progress = async (display: string, hasBody: boolean) => {
+      if (hasBody) previous=display;
+      const text = display.trim() ? display : previous || awaitingReply("Cursor");
+      if (text === lastDisplay) return;
+      lastDisplay=text;
+      stable=0;
+      await options.onProgress?.({phase:"working", text:display.trim() ? "Cursor 正在处理" : text, display:text});
+    };
+    const finish = (turn?: Transcript): BridgeResponse | undefined => {
+      const id=turnId ?? "";
+      if (turn?.stopped) return {text:previous || "任务已停止。",metadata:{turnId:id,status:"delivered",stopped:true}};
+      if (turn?.failed) return {text:previous || "Cursor 已接收，但执行失败。",metadata:{turnId:id,status:"failed"}};
+      if (previous) {
+        if (turn?.ended || ++stable>=5) return {text:previous,metadata:{turnId:id,status:"delivered"}};
+        return;
+      }
+      // An empty final frame can arrive before the transcript or markdown.
+      // Keep reading the same turn. A busy frame or a question resets this timer.
+      if (turn?.ended && !endedSeen) {
+        endedSeen=true;
+        emptySince=undefined;
+      }
+      emptySince ??= Date.now();
+      if (Date.now()-emptySince >= replyGraceMs)
+        return {text:missingReply("Cursor", endedSeen),metadata:{turnId:id,status:"interrupted",noReply:endedSeen || !id}};
+    };
     while(!this.closed) {
       try {
         await delay(1000,undefined,{signal});
@@ -260,14 +333,19 @@ export class NativeCursor {
           const row = (await this.history.list().catch(() => [])).find(r => r.id === session);
           const snapshot = row && await this.history.findTurn(row,turnId).catch(() => undefined);
           if (snapshot?.turnId === turnId) {
-            if (snapshot.ended) return { text: snapshot.text, metadata: { turnId, stopped: !!snapshot.stopped, status: snapshot.failed ? "failed" : "delivered" } };
-            if (snapshot.text && snapshot.text !== previous) {
-              previous = snapshot.text;
-              await options.onProgress?.({ phase: "working", text: "Cursor 正在处理", display: previous });
+            await progress(snapshot.text, !!snapshot.text.trim() && !snapshot.stepsOnly);
+            if (snapshot.ended) {
+              const result=finish(snapshot);
+              if (result) return result;
+              continue;
             }
+            emptySince=undefined;
           }
         }
-        if (view.minimized) continue;
+        if (view.minimized) {
+          if (!seen && Date.now()-start>14000) throw new Error("尚未确认 Cursor 已接收，请勿重复发送。");
+          continue;
+        }
       }
       // Verify the original tab before accepting even the first progress event.
       // A repeated prompt ("继续") is not an identity.
@@ -285,13 +363,16 @@ export class NativeCursor {
       const oldTurn = !!turn?.turnId && turn.turnId===origin.transcript?.turnId;
       const matches=tab===pinnedTab && !view.readOnly && !oldTurn && same(view.prompt,prompt);
       const newMessage=!!frame.messageKey && frame.messageKey!==origin.messageKey;
-      if(!seen && matches && (newMessage||view.busy||view.text!==before.text||view.prompt!==before.prompt||!!(turn&&turn.at>=start))) seen=true;
+      const newTurn=!!turn?.turnId && turn.at>=start;
+      if(!seen && matches && (newMessage || newTurn || !same(view.prompt,before.prompt) ||
+          (!frame.messageKey && !!view.text && view.text!==before.text))) seen=true;
       if(!seen) {
         if(Date.now()-start>14000)throw new Error("尚未确认 Cursor 已接收，请先在电脑检查，避免重复发送。");
         continue;
       }
       if(!matches) {
         stable=0;
+        emptySince=undefined;
         if (view.busy && (!view.prompt || oldTurn) && tab===pinnedTab) continue;
         if (++misses>=4) break;
         continue;
@@ -314,17 +395,17 @@ export class NativeCursor {
       }
       if (turn?.turnId) turnId=turn.turnId;
       this.onView?.(view);
-      if(view.text!==previous && !view.question) {
-        previous=view.text;stable=0;
-        await options.onProgress?.({phase:"working",text:"Cursor 正在处理",display:previous});
+      if(!view.question) {
+        const hasBody=!!view.text.trim() && (!turn?.stepsOnly || (!!frame.prompt && !!frame.text.trim()));
+        await progress(view.text,hasBody);
       }
-      if (view.busy || view.question) {stable=0;continue;}
-      if(turn?.stopped)return {text:previous||"任务已停止。",metadata:{turnId:turnId ?? "",status:"delivered",stopped:true}};
-      if(turn?.failed)return {text:previous||"Cursor 执行失败。",metadata:{turnId:turnId ?? "",status:"failed"}};
-      if((turn?.ended && turn.at>=start)|| (previous&&++stable>=5))return {text:previous||"Cursor 本轮没有返回正文。",metadata:{turnId:turnId ?? "",status:"delivered"}};
+      if (view.busy || view.question) {stable=0;emptySince=undefined;continue;}
+      const result=finish(turn);
+      if (result) return result;
     }
     if (options.signal?.aborted) return {text:"已取消等待，桌面任务可能仍在执行。",metadata:{turnId:turnId ?? "",status:"interrupted"}};
     if (signal.aborted) return {text:previous+"\n任务已停止。",metadata:{turnId:turnId ?? "",status:"delivered",stopped:true}};
-    return {text:previous+"\n会话已切换或跟踪中断，请查看桌面任务。",metadata:{turnId:turnId ?? "",status:"interrupted"}};
+    const notice=seen ? missingReply("Cursor",endedSeen) : "尚未确认 Cursor 已接收，请先核对原会话，避免重复发送。";
+    return {text:[previous,notice].filter(Boolean).join("\n\n"),metadata:{turnId:turnId ?? "",status:"interrupted"}};
   }
 }

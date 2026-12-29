@@ -17,11 +17,12 @@ import javax.crypto.spec.GCMParameterSpec
 fun draftKey(pin: String, target: String, session: String) =
     pin + "." + pinOf((target + "\u0000" + session).toByteArray())
 
-data class Draft(val text: String = "", val revision: String = "", val ticket: String = "", val retry: Boolean = false) {
-    fun encoded() = obj("text" to text, "revision" to revision, "ticket" to ticket, "retry" to retry).toString()
+data class Draft(val text: String = "", val revision: String = "", val ticket: String = "", val retry: Boolean = false,
+                 val steer: Boolean = false) {
+    fun encoded() = obj("text" to text, "revision" to revision, "ticket" to ticket, "retry" to retry, "steer" to steer).toString()
     companion object {
         fun decode(raw: String) = JSONObject(raw).run {
-            Draft(getString("text"), getString("revision"), optString("ticket"), optBoolean("retry"))
+            Draft(getString("text"), getString("revision"), optString("ticket"), optBoolean("retry"), optBoolean("steer"))
         }
     }
 }

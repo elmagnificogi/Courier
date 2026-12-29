@@ -1,7 +1,7 @@
 import { strict as assert } from "node:assert";
 import { NativeCursor } from "../mobile/nativeCursor";
 import { CursorHistory, readTranscript } from "../mobile/cursorHistory";
-import type { CursorCall, CursorFrame } from "../mobile/cursorUIA";
+import { CursorDesktopRequired, CursorNotSubmitted, type CursorCall, type CursorFrame } from "../mobile/cursorUIA";
 import { sha, type Task } from "../mobile/store";
 
 async function testCursorBinding() {
@@ -78,9 +78,100 @@ async function testAgentDelivery() {
   }));
 }
 
+async function testCursorReceipt() {
+  await Promise.all(["late", "empty", "cleared", "steps"].map(async scenario => {
+    const history = new CursorHistory("demo - Cursor");
+    let sends = 0, reads = 0;
+    let frame: CursorFrame = {
+      stamp: sha("start"), tab: "A", tabId: "tab-A", tabs: [{ key:"a", title:"A", selected:true }],
+      prompt:"prior", text:"old", question:"", choices:[], selected:[], busy:false, stop:false,
+      submit:false, freeform:false, hint:"", available:true, minimized:false
+    };
+    history.list = async () => [{ id:"history-A", title:frame.tab, file:"", time:1 }];
+    history.read = async () => ({
+      turnId: sends ? "new" : "old", prompt:frame.prompt, at:Date.now(), ended:!frame.busy, failed:false,
+      text: sends && scenario === "steps" ? "› 读取文件" : frame.text,
+      ...(sends && scenario === "steps" ? { stepsOnly:true as const } : {})
+    });
+    const agent = new NativeCursor({target:"cursor:uia-test",title:"demo - Cursor",ide:"cursor"}, async op => {
+      if (op === "send") sends++;
+      if (sends && op === "read") {
+        reads++;
+        const busy = scenario === "cleared" && reads === 1;
+        frame = { ...frame, stamp:sha(String(reads)), busy, prompt:"继续",
+          text: (busy || ((scenario === "late" || scenario === "steps") && reads > 1)) ? "晚到的回复" : "" };
+      }
+      return frame;
+    }, history);
+    const events: string[] = [];
+    const result = await agent.send((await agent.view()).revision,"继续",{
+      onProgress: event => { events.push(event.display || event.text); }
+    });
+    agent.close();
+    assert.equal(sends, 1);
+    assert.equal(result.metadata?.turnId, "new");
+    if (scenario === "late" || scenario === "empty") assert.match(events[0]!, /Cursor 已接收/);
+    if (scenario === "empty") {
+      assert.equal(events.length, 1);
+      assert.equal(result.metadata?.status, "interrupted");
+      assert.match(result.text, /已接收.*尚未同步.*请勿重复发送/);
+    } else {
+      assert.equal(result.metadata?.status, "delivered");
+      assert.match(result.text, /晚到的回复/);
+    }
+  }));
+}
+
+async function testLockedCursor() {
+  await Promise.all(["direct","unlock","changed","cancel","revoked","uncertain","manual","locked-again","im"].map(async scenario => {
+    const info = {target:"cursor:uia-locked",title:"Cursor Agents",ide:"cursor" as const,agentWindow:true};
+    let frame: CursorFrame = {stamp:sha("empty"),tab:"A",tabId:"tab",tabs:[],prompt:"",text:"",
+      busy:false,stop:false,submit:false,freeform:false,question:"",choices:[],selected:[],
+      hint:"",available:true,minimized:false,keyboardAvailable:false};
+    let calls=0, waits=0, submitted=0;
+    const controller=new AbortController();
+    const cursor=new NativeCursor(info, async (op, expected, _, text) => {
+      if(op==="read")return frame;
+      assert.equal(op,"send");
+      assert.equal(expected,frame.stamp);
+      assert.equal(text,"test");
+      calls++;
+      if (scenario==="uncertain") throw new Error("lost response");
+      if (scenario==="manual") throw new CursorNotSubmitted("draft");
+      if (scenario!=="direct" && (calls===1 || scenario==="locked-again")) throw new CursorDesktopRequired("locked");
+      submitted++;
+      return frame={...frame,stamp:sha("sent"),messageKey:"new",prompt:"test",text:"received"};
+    });
+    try {
+      const revision=(await cursor.view()).revision;
+      const work=cursor.send(revision,"test",{
+        signal:controller.signal,
+        ...(scenario==="im"?{}:{waitForDesktop:()=>{
+          waits++;
+          if (scenario==="cancel") controller.abort();
+          if (scenario==="changed") frame={...frame,stamp:sha("changed"),tabId:"new"};
+          if (scenario==="unlock" || scenario==="locked-again") frame={...frame,keyboardAvailable:true};
+          return scenario!=="revoked";
+        }})
+      });
+      if (scenario==="direct" || scenario==="unlock") {
+        assert.equal((await work).text,"received");
+        assert.equal(submitted,1);
+      } else {
+        await assert.rejects(work, scenario==="changed"?/会话已变化/:scenario==="uncertain"?/lost response/:
+          scenario==="manual"?/draft/:scenario==="im"?/尚未发送/:scenario==="cancel"?/aborted/i:
+          scenario==="revoked"?/取消等待/:/locked/);
+        assert.equal(submitted,0);
+      }
+      assert.equal(calls,scenario==="unlock" || scenario==="locked-again"?2:1);
+      if (["direct","uncertain","manual","im"].includes(scenario))assert.equal(waits,0);
+    } finally {cursor.close();}
+  }));
+  console.log("mobile: locked Cursor direct delivery, verified unlock, stale window, cancellation and no replay passed");
+}
+
 export async function testNativeCursor() {
-  await testAgentDelivery();
-  await testCursorBinding();
+  await Promise.all([testAgentDelivery(), testCursorBinding(), testCursorReceipt(), testLockedCursor()]);
   const content = (role:string,text:string) => JSON.stringify({role,message:{content:[{type:"text",text}]}});
   const log = [
     content("user","<user_query>earlier</user_query>"),content("assistant","unrelated"),
@@ -90,6 +181,7 @@ export async function testNativeCursor() {
     content("assistant","complete"),JSON.stringify({type:"turn_ended",status:"success"}),"{"
   ].join("\n");
   const transcript=readTranscript(log,4);
+  assert.equal(readTranscript(log.split("\n").slice(0,4).join("\n"),4).stepsOnly,true);
   assert.deepEqual(transcript,{prompt:"test",text:"› 读取文件\n\ncomplete",at:4,ended:true,failed:false,turnId:transcript.turnId});
   assert.ok(transcript.turnId);
   const prefix = log.split("\n").slice(0,2).join("\n")+"\n";

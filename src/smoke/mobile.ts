@@ -5,7 +5,9 @@ import { testImLocal } from "./imLocal";
 import { strict as assert } from "node:assert";
 import { execFileSync } from "node:child_process";
 import { CursorHistory } from "../mobile/cursorHistory";
-import { TaskFlow } from "../tasks/TaskFlow";
+import { legacyAnswers } from "../mobile/codexHistory";
+import { TaskFlow, replyGraceMs } from "../tasks/TaskFlow";
+import { queueBoundary } from "../tasks/localOwnership";
 import { mkdtempSync, rmSync, mkdirSync, readFileSync, writeFileSync, readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -161,7 +163,7 @@ async function testLocalCodex() {
   const calls: string[] = [];
   const replies: object[] = [];
   const turn = { id: "turn", items: [], status: "inProgress" };
-  let released = 0;
+  let released = 0, reordered = false;
   Object.assign(rpc, {
     openWriter: () => rpc,
     finishWriter: async () => { released++; },
@@ -172,7 +174,18 @@ async function testLocalCodex() {
       if (method === "thread/turns/list") return { data: [{ ...turn, status: "completed",
         items: [{ type: "agentMessage", text: "已完成" }] }] };
       if (method === "thread/start" || method === "thread/resume") return { thread };
-      if (method === "turn/start") return { turn };
+      if (method === "turn/start") {
+        if (reordered) {
+          const fire = (method: string, name: string) => rpc.onEvent!({ method, params: { threadId: thread.id,
+            turn: { id:name, items:[], status:"completed" } } });
+          fire("turn/started", "stale");
+          fire("turn/completed", "stale");
+          rpc.onEvent!({ method:"item/agentMessage/delta", params:{ threadId:thread.id,
+            turnId:turn.id, itemId:"early", delta:"新一轮的回复" } });
+          fire("turn/completed", turn.id);
+        }
+        return { turn };
+      }
       if (method === "turn/interrupt") return {};
       throw new Error(method);
     }
@@ -203,6 +216,7 @@ async function testLocalCodex() {
   ] } });
   const question = await local.view();
   assert.equal(question.question, "继续？");
+  await assert.rejects(local.steer(thread.id, turn.id, "test", randomUUID()), /提问/);
   await local.control(question.revision, 0);
   await assert.rejects(local.control(question.revision, 0));
   await local.control((await local.view()).revision, -3, "手机测试");
@@ -212,6 +226,7 @@ async function testLocalCodex() {
   rpc.onEvent!({ method: "turn/completed", params: { ...ids, turn: { ...turn, status: "completed",
     items: [{ type: "agentMessage", id: "a", text: "第一步完成" }] } } });
   assert.equal((await task).text, "第一步完成");
+  await assert.rejects(local.steer(thread.id, turn.id, "test", randomUUID()), /变化/);
   assert.equal(released, 1);
   await local.switch((await local.view()).revision);
   let session = "";
@@ -235,6 +250,28 @@ async function testLocalCodex() {
   rpc.onEvent!({ method: "turn/completed", params: { ...ids, turn: { ...turn, status: "interrupted" } } });
   assert.match((await next).text, /已停止/);
   assert.equal(released, 2);
+  // The completion notification can be empty even when the persisted turn has an answer.
+  const early = local.send((await local.view(true)).revision, "late reply", {});
+  await delay(0);
+  rpc.onEvent!({ method: "turn/completed", params: { ...ids, turn: { ...turn, status: "completed" } } });
+  const ack = await early;
+  assert.equal(ack.metadata?.status, "tracking");
+  assert.match(ack.text, /Codex 已接收/);
+  const boundary = queueBoundary(ack, "late reply");
+  assert.equal(boundary.turn, turn.id);
+  const recovered = await local.follow({ id: "late", target: "codex:local", session: thread.id,
+    title: thread.name, prompt: "late reply", status: "tracking", at: Date.now(), text: ack.text, queue: boundary });
+  assert.equal(recovered?.text, "已完成");
+  assert.equal(recovered?.status, "done");
+  assert.equal(calls.filter(method => method === "turn/start").length, 3);
+  reordered = true;
+  frames.length = 0;
+  const race = await local.send((await local.view(true)).revision, "乱序通知", {});
+  assert.equal(race.metadata?.turnId, turn.id);
+  assert.equal(race.text, "新一轮的回复");
+  assert.equal(race.metadata?.status, "delivered");
+  assert.ok(frames.every(frame => frame.turnId !== "stale"));
+  assert.equal(calls.filter(method => method === "turn/start").length, 4);
   let submitted = 0;
   const previous = { id: "old", status: "completed", items: [
     { type: "userMessage", content: [{ type: "text", text: "again" }] }
@@ -255,7 +292,7 @@ async function testLocalCodex() {
   });
   const receipt = await local.send((await local.view(true)).revision, "again", {});
   assert.equal(receipt.metadata?.status, "queued");
-  assert.equal(released, 3);
+  assert.equal(released, 5);
   assert.equal(receipt.metadata?.after, previous.id);
   const waiting: Task = { id: "task", target: "codex:local", session: thread.id, title: thread.name, prompt: "again",
     at: Date.now(), status: "queued", text: receipt.text, queue: { after: previous.id, since: Date.now(), digest: promptDigest("again") } };
@@ -290,6 +327,87 @@ async function testLocalCodex() {
   await assert.rejects(local.send((await local.view(true)).revision, "again", {}), /unrelated failure/);
   assert.equal(submitted, 1);
   console.log("mobile: local Codex sessions, progress, answers, approvals and stop passed");
+}
+
+async function testOldCodexThread(root: string) {
+  const home = process.env.CODEX_HOME;
+  process.env.CODEX_HOME = root;
+  const id = randomUUID(), turnId = randomUUID(), otherId = randomUUID();
+  const dir = join(root, "sessions", "2025", "04", "05");
+  mkdirSync(dir, { recursive: true });
+  const path = join(dir, "rollout-2025-04-05T12-00-00-" + id + ".jsonl");
+  const thread = { id, path, historyMode: "legacy", cwd: root };
+  const other = { ...thread, id: randomUUID() };
+  const user = { id: "u", type: "userMessage", content: [{ type: "text", text: "继续" }] };
+  const turn = { id: turnId, status: "completed", items: [user], completedAt: 1725000000 };
+  const receipt: Task = { id:"check", target:"codex:local", session:id, title:"old", prompt:"继续", status:"tracking",
+    at: Date.now(), text:"", queue:{ turn:turnId, after:"", digest:"", since:Date.now() } };
+  const done = (turn_id: string, last_agent_message: string) =>
+    JSON.stringify({ type:"event_msg", payload:{ type:"task_complete", turn_id, last_agent_message } });
+  const meta = JSON.stringify({ type:"session_meta", payload:{ id } });
+  let active: object = turn, itemReads = 0;
+  const rpc = new CodexRpc("mock");
+  const local = new LocalCodex(rpc);
+  Object.assign(rpc, { call: async (method: string, args: { threadId: string; turnId?: string }) => {
+    if (method === "thread/list") return { data:[thread, other] };
+    if (method === "thread/turns/list") return { data:args.threadId === id ? [active] : [] };
+    if (method === "thread/items/list") {
+      itemReads++;
+      assert.equal(args.threadId, id);
+      assert.equal(args.turnId, turnId);
+      const row = (turnId: string, text: string, phase: string) =>
+        ({turnId, item:{ id:"a", type:"agentMessage", text, phase }});
+      return {data:[row(otherId, "其他轮次", "final_answer"), row(turnId, "仅进度", "commentary"),
+        row(turnId, "分页结果", "final_answer")]};
+    }
+    throw new Error("unexpected write: " + method);
+  } });
+  try {
+    writeFileSync(path, [meta, "x".repeat(5 * 1024 * 1024),
+      JSON.stringify({ type:"response_item", payload:{type:"reasoning", text:"hidden"} }),
+      done(turnId,"旧对话结果 ghp_123456789abcd"), done(otherId,"不同轮次"), "{partial"].join("\n"));
+    await local.sessions();
+    await local.select(id);
+    const expected = "旧对话结果 [REDACTED_TOKEN]";
+    assert.equal((await local.view(true)).text,expected);
+    assert.equal((await local.historyPage(id, "")).rows[0]?.text,expected);
+    const updates: string[] = [];
+    local.onView = view => updates.push(view.text);
+    assert.equal((await local.follow(receipt))?.text,expected);
+    assert.deepEqual(updates, [expected]);
+    assert.equal((await local.view()).text,expected);
+    await local.select(other.id);
+    assert.equal((await local.follow(receipt))?.text,expected);
+    assert.deepEqual(updates, [expected]);
+    assert.equal(local.selectedSession,other.id);
+    assert.equal(itemReads,0);
+    assert.equal((await legacyAnswers(other,[turnId])).size,0);
+    assert.equal((await legacyAnswers({id, path:join(root,"wrong.jsonl")},[turnId])).size,0);
+    assert.equal((await legacyAnswers(thread,[randomUUID()])).size,0);
+    writeFileSync(path, [JSON.stringify({ type:"session_meta", payload:{ id:other.id } }), done(turnId,"错位")].join("\n"));
+    assert.equal((await legacyAnswers(thread,[turnId])).size,0);
+    writeFileSync(path, [meta, done(turnId,"已失效的回复")].join("\n"));
+    active = { ...turn, status:"failed", error:{codexErrorInfo:"contextWindowExceeded",message:"private"} };
+    const failed = (await local.follow(receipt))!;
+    assert.equal(failed.status,"failed");
+    assert.match(failed.text,/上下文上限/);
+    assert.doesNotMatch(failed.text,/private|已失效/);
+    active = { ...turn, status:"failed", items:[user, {type:"webSearch",id:"s"}], error:{codexErrorInfo:"modelNotFound"} };
+    assert.match((await local.follow(receipt))!.text, /搜索资料[\s\S]+模型不可用/);
+    active = { ...turn, status:"inProgress" };
+    assert.equal((await local.follow(receipt))?.status,"tracking");
+    active = { ...turn, items:[user,{ type:"agentMessage", id:"a", text:"原生答案" }] };
+    assert.equal((await local.follow(receipt))?.text,"原生答案");
+    active = turn;
+    thread.historyMode = "paginated";
+    assert.equal((await local.follow(receipt))?.text,"分页结果");
+    assert.equal(itemReads,1);
+    console.log("mobile: missing legacy answer, pinned recovery, invalid files, context limit and paginated fallback passed");
+  } finally {
+    if (home === undefined) delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME = home;
+    local.close();
+  }
 }
 
 async function testProjectHandoff(root: string) {
@@ -425,12 +543,47 @@ async function testQueuedHistory() {
   const stillRunning = (await local.follow(restored))!;
   assert.equal(stillRunning.status, "tracking");
   assert.equal(stillRunning.queue?.turn, pending.id);
+  // Do not confuse the newer identical prompt with the delayed answer, even after a restart.
+  const empty = make("mine", "again");
+  empty.items.splice(1);
+  rows.splice(-2, 1, empty);
+  const ack = (await local.follow(restored))!;
+  assert.equal(ack.status, "tracking");
+  assert.match(ack.text, /Codex 已接收/);
+  assert.ok(ack.queue?.emptySince);
+  assert.equal(ack.queue.turn, pending.id);
+  empty.items.push({ type: "webSearch", text: "" });
+  assert.equal(await local.follow(ack), undefined);
+  const expired = { ...ack, queue: { ...ack.queue, emptySince: Date.now() - replyGraceMs } };
+  const noReply = (await local.follow(expired))!;
+  assert.equal(noReply.status, "interrupted");
+  assert.match(noReply.text, /已接收.*尚未同步.*请勿重复发送/);
+  assert.equal(noReply.queue, undefined);
+  rows.splice(-2, 1);
+  assert.equal(await local.follow(ack), undefined);
+  rows.splice(-1, 0, pending);
+  const resumed = (await local.follow(expired))!;
+  assert.equal(resumed.status, "tracking");
+  assert.equal(resumed.queue?.emptySince, undefined);
+  rows.splice(-2, 1, make("mine", "again"));
+  assert.equal((await new LocalCodex(rpc).follow(JSON.parse(JSON.stringify(ack))))?.text, "reply-mine");
   badCursor = true;
   await assert.rejects(local.follow(task), /游标重复/);
   console.log("mobile: paginated Codex history, pinned turn, gap recovery and stuck cursor passed");
 }
 
 async function testTimeline(dir: string) {
+  const streamed = new TaskFlow();
+  streamed.progress({ phase:"working",text:"Codex 已接收，正在同步回复…" });
+  assert.equal(streamed.finish({text:"补读结果"}).text, "补读结果");
+  const unknown = new TaskFlow().finish({ text: "" });
+  assert.equal(unknown.status, "interrupted");
+  assert.match(unknown.reply, /尚未确认客户端已接收/);
+  const receipt = new TaskFlow();
+  receipt.progress({ phase: "working", text: "执行中" });
+  const empty = receipt.finish({ text: " ", metadata: { turnId: "seen" } });
+  assert.equal(empty.status, "interrupted");
+  assert.match(empty.reply, /客户端已接收，尚未同步到回复/);
   const flow = new TaskFlow();
   const update = { phase: "working" as const, text: "step", content: "答案", display: "› 检查\n\n答案" };
   assert.equal(flow.progress(update)?.text, update.display);
@@ -482,6 +635,7 @@ async function test() {
   await testLocalCodex();
   await testQueuedHistory();
   const tmp = mkdtempSync(join(tmpdir(), "courier-mobile-"));
+  await testOldCodexThread(tmp);
   await testProjectHandoff(tmp);
   await testTimeline(tmp);
   const db = new MobileStore(tmp);

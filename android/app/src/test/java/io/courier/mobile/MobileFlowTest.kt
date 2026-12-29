@@ -24,6 +24,29 @@ class MobileFlowTest {
         assertFalse(earlier.isCurrent("", "其他任务", "完成"))
     }
 
+    @Test fun sameTurnHistoryFillsEmptyLiveAnswerWithoutRepeatingPrompt() {
+        val turn = Turn("codex:local", "Project", "s", "rev", "继续", "", false, false,
+            "", emptyList(), false, turnId = "new")
+        val row = PastTurn("new", 10L, "继续", "› 读取文件", "补读到的结果", 20L)
+        // The current history row is hidden as a duplicate of the live question.
+        assertTrue(row.isCurrent(turn.turnId, turn.prompt, turn.text))
+        assertEquals(row, turn.historyReply("codex", row))
+        assertEquals(row, turn.copy(target = "cursor:uia-a").historyReply("cursor", row))
+        assertNull(turn.historyReply("cursor", row))
+        assertNull(turn.historyReply("tasks", row))
+        assertNull(turn.historyReply("codex", row.copy(id = "old")))
+        assertNull(turn.historyReply("codex", row.copy(prompt = "另一轮")))
+        assertNull(turn.copy(turnId = "").historyReply("codex", row.copy(id = "")))
+        assertNull(turn.historyReply("codex", row.copy(text = "")))
+        assertNull(turn.copy(text = "正式结果").historyReply("codex", row))
+        assertNull(turn.copy(busy = true).historyReply("codex", row))
+        assertNull(turn.copy(question = "继续？").historyReply("codex", row))
+        assertNull(turn.copy(questionHidden = true).historyReply("codex", row))
+        assertNull(turn.copy(state = "failed").historyReply("codex", row))
+        val picture = row.copy(text = "", images = listOf("b".repeat(64)))
+        assertEquals(picture, turn.historyReply("codex", picture))
+    }
+
     @Test fun pictureOnlyRepliesKeepSafeReferencesAcrossScreens() {
         val id = "a".repeat(64)
         val payload = obj("id" to "t", "target" to "codex:local", "session" to "s", "title" to "test",
@@ -80,7 +103,16 @@ class MobileFlowTest {
         assertNull(readingTarget(marks,800,true))
     }
 
-    @Test fun projectShortcutsAndQuotedMessages() {
+    @Test fun selectingChatTextOnlyOffersCopyAndSelectAll() {
+        assertTrue(isCopyAction(android.R.id.copy))
+        assertTrue(isCopyAction(android.R.id.selectAll))
+        assertFalse(isCopyAction(android.R.id.shareText))
+        assertFalse(isCopyAction(android.R.id.cut))
+        assertFalse(isCopyAction(android.R.id.paste))
+        assertFalse(isCopyAction(0))
+    }
+
+    @Test fun projectShortcuts() {
         val turn = Turn("codex:local","t","a","r","","",false,false,"",emptyList(),false,workspace="project:x")
         assertEquals(commandKey("pc",turn),commandKey("pc",turn.copy(session="b")))
         assertEquals(commandKey("pc",turn),commandKey("pc",turn.copy(session="",workspace="",projectKey="project:x")))
@@ -89,7 +121,6 @@ class MobileFlowTest {
         assertEquals(standardCommands,readCommands("invalid"))
         assertEquals(emptyList<Shortcut>(),readCommands("[]"))
         assertEquals(listOf(Shortcut("测试","执行单测")), readCommands("""[{"name":"测试","text":"执行单测"}]"""))
-        assertEquals("> 一\n> 二\n\n",quoteMessage("一\n二"))
     }
 
     @Test fun chunkDigestIsLowercaseAndZeroPadded() {
@@ -115,6 +146,31 @@ class MobileFlowTest {
         assertNull(pc.composerAction(turn.copy(session = ""),false,null))
         assertNull(pc.copy(online = false).composerAction(turn,true,null))
         assertNull(pc.copy(features = emptySet()).composerAction(turn,false,null))
+    }
+
+    @Test fun steerIsBoundToAnOwnedCodexTurnAndDoesNotConsumeQueueCapacity() {
+        val turn = Turn("codex:local","t","a","r","","",true,true,"",emptyList(),false,turnId = "one")
+        val pc = Pc(Endpoint("10.1.2.3",8790,"a".repeat(64),"PC"), online = true,
+            windows = listOf(Window(turn.target,"codex","Codex")), synced = setOf(turn.target),
+            turns = mapOf(turn.target to turn), features = setOf("outbox","steer"))
+        val full = JobLane(turn.target,"a","v",List(20) { PendingJob("job$it","later") })
+        val draft = Draft("先运行测试","r")
+        assertEquals(ComposerAction.Steer,pc.composerAction(turn,false,full))
+        assertTrue(pc.canQueue(turn,false,null))
+        assertTrue(ComposerAction.Steer.enabled(draft,turn,full))
+        assertFalse(ComposerAction.Queue.enabled(draft,turn,full))
+        assertFalse(ComposerAction.Steer.enabled(draft,turn.copy(revision = "changed"),null))
+        assertEquals(ComposerAction.Queue,pc.composerAction(turn.copy(stop = false),false,null))
+        assertEquals(ComposerAction.Queue,pc.composerAction(turn.copy(turnId = ""),false,null))
+        assertEquals(ComposerAction.Queue,pc.copy(features=setOf("outbox")).composerAction(turn,false,null))
+        assertEquals(ComposerAction.Answer,pc.composerAction(turn.copy(question = "继续？"),false,full))
+        assertNull(pc.composerAction(turn.copy(questionHidden = true),false,null))
+        val pending = draft.copy(ticket = "id", steer = true)
+        assertEquals(pending,Draft.decode(pending.encoded()))
+        assertFalse(ComposerAction.Steer.enabled(pending,turn,null))
+        val task = Task.read(obj("id" to "id","target" to turn.target,"session" to "a","title" to "t",
+            "prompt" to "go","text" to "","at" to 0,"status" to "running","steers" to JSONArray().put(draft.text)))
+        assertEquals(listOf(draft.text),task.steers)
     }
 
     @Test fun queueConfirmationOnlyAcceptsTheOriginalDraftTurnAndQueue() {

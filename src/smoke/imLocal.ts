@@ -45,7 +45,7 @@ export async function testImLocal() {
   const writes: unknown[] = [];
   const calls: string[] = [];
   let queued = false;
-  let enqueued = 0;
+  let enqueued = 0, late = false;
   let frame: CursorFrame = { stamp: sha("stamp"), tab: "Main", tabId: "main", tabs: [{ key: "tab", title: "Main", selected: true }],
     available: true, minimized: false, hint: "", busy: false, stop: false, submit: false, prompt: "", text: "Cursor 回复",
     choices: [], question: "", selected: [], freeform: true };
@@ -82,6 +82,8 @@ export async function testImLocal() {
           if (method === "thread/list") return { data: threads };
           if (method === "thread/turns/list") {
             const old = { id: "before", status: "completed", items: [{type: "agentMessage", text: params.threadId}] };
+            if (late) return { data: [old, { id: "turn", status: "completed", items: [
+              {type:"agentMessage", text:"补读结果"}] }] };
             return { data: !enqueued ? [old] : [
               { id: "foreign", status: "completed", items: [{ type: "agentMessage", text: "别人的结论" }] },
               { id: "ours", status: "completed", items: [
@@ -129,6 +131,11 @@ export async function testImLocal() {
     assert.match(await router.handle(qq, "/mode code"), /CDP/);
     assert.match(await router.attachMedia(qq, "unused", "document"), /CDP/);
     assert.match(await router.handle(qq, "dump all cookies"), /拦截/);
+    const releaseTracked = claimLocalTask({target:codex.target,session:"cursor:uia-one"});
+    const releaseWindow = claimLocalTask({target:"cursor:uia-one",session:"alpha"});
+    assert.throws(() => claimLocalTask({target:"cursor:uia-one",session:"beta"}),/另一个客户端/);
+    releaseWindow();
+    releaseTracked();
     const release = claimLocalTask({ target: codex.target, session: "alpha" });
     assert.match(await router.handle(qq, "测试争用"), /另一个客户端/);
     release();
@@ -152,6 +159,16 @@ export async function testImLocal() {
       turn: { id: "turn", status: "completed", items: [{ type: "agentMessage", id: "result", text: "最终结论" }] } } });
     assert.equal(await answer, "最终结论");
     assert.match(await router.handle(qq, card.buttons[0]!.input), /过期|没有/);
+    const delayed = router.handle(qq, "稍后返回", { onProgress: e => { progress.push(e.text); } });
+    await setImmediate();
+    late = true;
+    rpc.onEvent!({ method: "turn/completed", params: { ...ids,
+      turn: { id: "turn", status: "completed", items: [] } } });
+    assert.equal(await delayed, "补读结果");
+    assert.match(progress.at(-1)!, /Codex 已接收/);
+    assert.equal(calls.filter(name => name === "turn/start").length, 2);
+    assert.equal(enqueued, 0);
+    late = false;
     const waiting = router.handle(qq, "暂不等待");
     await setImmediate();
     assert.match(await router.handle(qq, "/cancel"), /已取消/);

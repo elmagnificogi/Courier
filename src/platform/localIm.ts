@@ -313,8 +313,8 @@ export class LocalChat {
         task.session = session;
         task.title = title;
       });
-      if (result.metadata?.status === "queued" && this.agent.follow) {
-        task.status = "queued";
+      if ((result.metadata?.status === "queued" || result.metadata?.status === "tracking") && this.agent.follow) {
+        task.status = result.metadata.status;
         task.text = result.text;
         task.queue = queueBoundary(result, prompt);
         await options.onProgress?.({ phase: "working", text: task.text });
@@ -331,7 +331,7 @@ export class LocalChat {
           if (!next) continue;
           if (!next.queue) return { text: next.text, metadata: { status: next.status } };
           Object.assign(task, next);
-          if (next.status !== "question") await options.onProgress?.({ phase: "working", text: "桌面执行中", display: task.text });
+          if (next.status !== "question") await options.onProgress?.({ phase: "working", text: "执行中", display: task.text });
         }
       }
       if (result.metadata?.stopped) this.lastTask = { ...task, status: "stopped", at: Date.now() };

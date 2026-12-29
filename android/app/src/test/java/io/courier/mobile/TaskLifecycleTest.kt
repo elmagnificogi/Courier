@@ -25,6 +25,47 @@ class TaskLifecycleTest {
         assertEquals(1, dashboard(queued).single().rank)
     }
 
+    @Test fun emptyCodexTurnAcknowledgesDeliveryWithoutClaimingSuccess() {
+        val empty = view.copy(text = "", state = "idle")
+        val legacy = task.copy(text = "本轮没有返回正文，请查看桌面 Codex。")
+        val company = pc.copy(turns = mapOf(target to empty), tasks = listOf(legacy))
+        assertEquals("已接收", company.activity(empty).label)
+        assertEquals("已接收", dashboard(company).single().status)
+        assertTrue(empty.codexReceipt(legacy)!!.contains("本轮已结束"))
+        assertTrue(empty.copy(finishedAt = 0).codexReceipt(legacy)!!.contains("暂未确认执行结果"))
+        assertEquals("done", company.tasks.single().status)
+        assertEquals("done", company.activity(view).state)
+        assertEquals("stopped", company.activity(empty.copy(state = "stopped")).state)
+        assertEquals("failed", company.activity(empty.copy(state = "failed")).state)
+        assertEquals("cached", company.disconnected("离线").activity(empty).state)
+        assertTrue(company.activity(empty.copy(busy = true)).busy)
+        assertTrue(company.activity(empty.copy(question = "请确认")).pending)
+        assertNull(empty.codexReceipt(legacy.copy(turnId = "other")))
+        assertNull(empty.codexReceipt(legacy.copy(session = "other")))
+        assertNull(empty.codexReceipt(legacy.copy(status = "interrupted")))
+        assertNull(empty.copy(turnId = "").codexReceipt(null))
+        assertNull(empty.copy(prompt = "").codexReceipt(null))
+        assertNull(empty.copy(images = listOf("a".repeat(64))).codexReceipt(legacy))
+        assertNull(empty.copy(target = "cursor:uia-1").codexReceipt(null))
+        assertNull(empty.copy(text = legacy.text).codexReceipt(legacy))
+    }
+
+    @Test fun switchingBackFindsOnlyTheOriginalCodexTurnOnThisPc() {
+        val blank = view.copy(text = "", state = "idle")
+        val other = task.copy(id = "b", session = "b", text = "另一会话的回复", at = 5000)
+        val back = pc.copy(turns = mapOf(target to blank), tasks = listOf(other, task))
+        assertEquals(task.text, blank.savedCodexReply(back.activity(blank).task))
+        assertEquals("done", back.activity(blank).state)
+        assertNull(blank.savedCodexReply(other))
+        assertNull(blank.savedCodexReply(task.copy(turnId = "later")))
+        assertNull(blank.savedCodexReply(task.copy(status = "tracking")))
+        assertNull(blank.savedCodexReply(task.copy(text = "本轮没有返回正文，请查看 Codex。")))
+        assertNull(blank.savedCodexReply(task.copy(prompt = "其他提问")))
+        assertNull(blank.copy(question = "确认？").savedCodexReply(task))
+        assertNull(blank.copy(busy = true).savedCodexReply(task))
+        assertNull(view.savedCodexReply(task))
+    }
+
     @Test fun samePromptDoesNotResurrectAnOlderFailure() {
         val old = task.copy(status = "failed", turnId = "turn1")
         assertNull(pc.copy(tasks = listOf(old)).activity(view).task)
