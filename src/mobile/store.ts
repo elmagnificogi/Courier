@@ -131,10 +131,15 @@ export class MobileStore {
   }
 
   // Local administration only. Pairing a phone never grants terminal review.
-  setCursorReview(pin: string, enabled: boolean) {
-    if (!this.authorized(pin)) throw new Error("请使用已配对手机的完整指纹。");
-    if (enabled) this.db.prepare("INSERT OR REPLACE INTO cursor_review_devices SELECT pin,created FROM devices WHERE pin=?").run(pin);
-    else this.db.prepare("DELETE FROM cursor_review_devices WHERE pin=?").run(pin);
+  setCursorReview(pin: string, enabled: boolean, paired?: number) {
+    const device = this.db.prepare("SELECT created FROM devices WHERE pin=?").get(pin);
+    if (!device) throw new Error("请使用已配对手机的完整指纹。");
+    if (paired !== undefined && paired !== device.created) throw new Error("配对已变化，请重新选择设备。");
+    if (enabled) {
+      const result = this.db.prepare("INSERT OR REPLACE INTO cursor_review_devices SELECT pin,created FROM devices WHERE pin=? AND created=?")
+        .run(pin,device.created!);
+      if (!result.changes) throw new Error("配对已变化，请重新选择设备。");
+    } else this.db.prepare("DELETE FROM cursor_review_devices WHERE pin=? AND paired=?").run(pin,device.created!);
   }
 
   receipt(id: string) {

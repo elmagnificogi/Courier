@@ -68,6 +68,9 @@ internal fun CourierApp.cancelFile(pin: String, id: String) {
 
 @Composable
 internal fun Transfers(app: CourierApp, pin: String? = null) {
+    app.downloadedFiles.completed?.takeIf { pin == null || it.pin == pin }?.let { link ->
+        key(link.tag) { DownloadComplete(app, link) }
+    }
     for (item in app.transfers.values.filter { pin == null || pin == it.pin }) {
         Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp), verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {

@@ -69,4 +69,55 @@ class ConversationContextTest {
         assertNotNull(cursor.copy(turnId = "").historyScope("旧窗口"))
         assertNotNull(old.copy(target = "other").historyScope(old.prompt))
     }
+
+    @Test fun cursorWritingItsTranscriptKeepsOnlyTheReadingScope() {
+        val prior = old.copy(target = "cursor:uia-window", tabKey = "tab", workspace = "work")
+        val task = send.copy(target = prior.target, status = "running")
+        val temp = next.copy(target = prior.target, session = "a".repeat(64), tabKey = prior.tabKey,
+            workspace = prior.workspace, turnId = "")
+        val frame = temp.keepHistory(prior, listOf(task))
+        assertEquals(prior.session, frame.historySession)
+        assertEquals(temp.session, frame.draftScope)
+        assertFalse(task.matches(frame))
+        assertEquals(prior.session, temp.copy(text = "进行中").keepHistory(frame, listOf(task)).historySession)
+        assertEquals(prior.session, prior.copy(turnId = "new").keepHistory(frame, listOf(task)).historySession)
+        for (other in listOf(temp.copy(tabKey = "else"), temp.copy(target = "cursor:uia-other"),
+            temp.copy(workspace = "else"), temp.copy(turnId = "other"), temp.copy(session = "other"),
+            temp.copy(prompt = "另一个问题"), temp.copy(busy = false), temp.copy(readOnly = true))) {
+            assertEquals(other.session, other.keepHistory(prior, listOf(task)).historySession)
+        }
+        assertEquals(temp.session, temp.keepHistory(prior, emptyList()).historySession)
+        assertEquals(temp.session, temp.keepHistory(prior, listOf(task.copy(status = "done"))).historySession)
+    }
+
+    @Test fun idlessWindowPreservesTheLastVisibleReplyThroughAnEmptyOrLatePage() {
+        val view = old.copy(target = "cursor:uia-agents", turnId = "")
+        val draft = Draft("继续", view.revision, ticket = "outgoing")
+        val saved = view.beforeSend(draft, null)!!
+        assertFalse(saved.replaced(view, null))
+        assertTrue(saved.replaced(next.copy(target = view.target, turnId = ""), null))
+        assertNull(view.beforeSend(draft.copy(steer = true), null))
+        assertNull(view.copy(busy = true).beforeSend(draft, null))
+        val visible = saved.row
+        assertEquals(prev.copy(id = visible.id), visible)
+        assertEquals(listOf(visible), saved.mergePrevious(emptyList()))
+        val current = prev.copy(id = draft.ticket, text = "")
+        val withSnapshot = listOf(earlier, visible, current)
+        assertEquals(withSnapshot, saved.mergePrevious(listOf(earlier, current)))
+        assertEquals(withSnapshot, saved.mergePrevious(withSnapshot))
+        val latePage = listOf(earlier, prev, current)
+        assertEquals(latePage, saved.mergePrevious(latePage))
+        val another = saved.copy(row = visible.copy(id = "real-task"))
+        assertEquals(listOf(earlier, prev, another.row, current), another.mergePrevious(latePage))
+    }
+
+    @Test fun debugWindowReceiptKeepsPreviousNativeRowUntilWindowCatchesUp() {
+        val view = old.copy(target = "cursor:debug")
+        val receipt = send.copy(target = view.target)
+        val saved = view.beforeSend(Draft(receipt.prompt, view.revision, ticket = receipt.id,
+            previousTurn = view.turnId), null)!!
+        assertTrue(saved.receiptAhead(view, receipt))
+        assertFalse(saved.receiptAhead(view, receipt.copy(id = "another")))
+        assertFalse(saved.receiptAhead(next.copy(target = view.target), receipt))
+    }
 }

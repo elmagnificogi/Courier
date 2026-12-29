@@ -17,7 +17,22 @@ import java.util.UUID
 data class PastTurn(val id: String, val at: Long, val prompt: String, val steps: String, val text: String, val finishedAt: Long,
     val images: List<String> = emptyList(), val steers: List<String> = emptyList())
 
-// ID-less windows can only re-read history using the current snapshot.
+// Cursor can publish the UIA tab hash while its transcript still describes
+// the previous prompt. Keep only the display history under the original ID.
+// Sending, approvals, drafts and queue operations always use the actual session.
+internal val Turn.historySession get() = historyOrigin.ifEmpty { session }
+
+internal fun Turn.keepHistory(previous: Turn?, tasks: List<Task>): Turn {
+    if (!cursorWindow || previous == null || target != previous.target || readOnly || !busy ||
+        turnId.isNotBlank() || tabKey.isBlank() || previous.tabKey != tabKey || workspace != previous.workspace ||
+        previous.historySession.isBlank() || previous.historySession == session || !session.isFingerprint()) return this
+    if (previous.historyOrigin.isNotEmpty() && previous.session != session) return this
+    val receipt = tasks.firstOrNull { it.target == target && it.session == previous.historySession } ?: return this
+    if (!receipt.inFlight || receipt.waitingForDesktop || prompt.isBlank() || receipt.prompt.trim() != prompt.trim()) return this
+    return copy(historyOrigin = previous.historySession)
+}
+
+// ID-less windows need a new page when the prompt changes, not a fresh list.
 internal fun Turn.historyScope(prompt: String) =
     if (target == "codex:local" || cursorWindow && turnId.isNotBlank()) null else turnId to prompt
 
@@ -41,6 +56,40 @@ internal fun Turn.finishedRow(task: Task?): PastTurn? {
     val (steps, body) = splitAnswer(answer)
     return PastTurn(turnId, startedAt, prompt.ifBlank { confirmed?.prompt.orEmpty() }, steps, body,
         finishedAt, images, additions(confirmed))
+}
+
+// A Cursor Agents window may only have task receipts. A response started on
+// the PC can be visible in the window without ever appearing in that list.
+internal data class SentHistory(val draft: Draft, val row: PastTurn)
+
+internal fun Turn.beforeSend(draft: Draft, task: Task?): SentHistory? {
+    if (draft.steer || session.isBlank() || historyScope(prompt) == null || busy || readOnly ||
+        question.isNotBlank() || questionHidden || (text.isBlank() && images.isEmpty())) return null
+    val saved = task?.takeIf { !it.unfinished && it.matches(this) }
+    val (steps, body) = splitAnswer(text)
+    return SentHistory(draft, PastTurn(saved?.id ?: "visible:${draft.ticket}", startedAt, prompt, steps, body,
+        finishedAt, images, additions(saved)))
+}
+
+internal fun SentHistory.replaced(turn: Turn, task: Task?) =
+    task?.id == draft.ticket && task.showsCurrentTurn(turn) || draft.inTranscript(turn, emptyList())
+
+// A debug window uses the task as the live bubble immediately. Until the
+// window catches up, its turn ID still points at the preceding history row.
+internal fun SentHistory.receiptAhead(turn: Turn, task: Task?) =
+    task?.id == draft.ticket && task.showsCurrentTurn(turn) && !draft.inTranscript(turn, emptyList())
+
+// A delayed task page and the locally visible answer can arrive in either
+// order. Compare only the immediate predecessor. Identical prompts alone
+// never establish identity, and two real task IDs always stay distinct.
+internal fun SentHistory.mergePrevious(rows: List<PastTurn>): List<PastTurn> {
+    if (rows.any { it.id == row.id }) return rows
+    val at = rows.indexOfFirst { it.id == draft.ticket }.takeIf { it >= 0 } ?: rows.size
+    val prior = rows.getOrNull(at - 1)
+    if (row.id.startsWith("visible:") && prior != null && !prior.id.startsWith("visible:") &&
+        prior.prompt == row.prompt && prior.text == row.text && prior.steps == row.steps &&
+        prior.images == row.images && prior.steers == row.steers) return rows
+    return rows.toMutableList().apply { add(at, row) }
 }
 
 // Both lists are oldest first. Overlapping rows retain their position, even
@@ -138,24 +187,26 @@ internal fun TaskFallback(pc: Pc, ticket: String, target: String, session: Strin
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-internal fun conversationHistory(app: CourierApp, pc: Pc, turn: Turn, task: Task?, arriving: Task?, prompt: String,
+internal fun conversationHistory(app: CourierApp, pc: Pc, turn: Turn, task: Task?, arriving: Task?, prompt: String, sent: SentHistory?,
                      scroll: ScrollState, anchor: ConversationAnchor, ticket: String, consumed: () -> Unit, pause: () -> Unit): HistoryCheck {
     val pin = pc.endpoint.pin
-    val live = pc.live(turn.target)
+    val live = pc.live(turn.target) && turn.historyOrigin.isEmpty()
     val scope = rememberCoroutineScope()
     var rows by remember { mutableStateOf(emptyList<PastTurn>()) }
     var cursor by remember { mutableStateOf("") }
     var more by remember { mutableStateOf(true) }
     var loading by remember { mutableStateOf(false) }
-    var requestedHead by remember { mutableStateOf<String?>(null) }
+    val head = turn.turnId to turn.historyScope(prompt)?.second
+    var requestedHead by remember { mutableStateOf<Pair<String, String?>?>(null) }
     var updatingHead by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf("") }
     var source by remember { mutableStateOf("") }
     var query by remember { mutableStateOf<String?>(null) }
     val onPause by rememberUpdatedState(pause)
+    val previous by rememberUpdatedState(sent?.takeIf { it.replaced(turn, task) })
     fun loadPage(initial: Boolean = false, refresh: Boolean = false) {
         if (loading || (!more && !refresh && !initial) || !live) return
-        if (initial) requestedHead = turn.turnId
+        if (initial) requestedHead = head
         updatingHead = initial && source.isNotBlank()
         loading = true
         error = ""
@@ -189,6 +240,9 @@ internal fun conversationHistory(app: CourierApp, pc: Pc, turn: Turn, task: Task
                 }
                 val origin = msg.getString("source")
                 val recent = page.asReversed().filter { it.hasContent() }
+                // A transient task-only fallback has different IDs and cursors.
+                // It must never replace an already loaded native transcript.
+                if (origin == "tasks" && source.isNotBlank() && source != origin) return@launch
                 if (initial && source.isNotBlank() && source == origin) {
                     // Refresh only the newest page. The cursor still belongs to
                     // the oldest page the user has loaded.
@@ -197,7 +251,8 @@ internal fun conversationHistory(app: CourierApp, pc: Pc, turn: Turn, task: Task
                 }
                 val merged = when {
                     source == origin -> (recent + rows).distinctBy { it.id }
-                    source.isBlank() && origin != "tasks" -> mergeRecent(recent, rows)
+                    source.isBlank() && origin == "tasks" -> previous?.mergePrevious(recent) ?: recent
+                    source.isBlank() -> mergeRecent(recent, rows)
                     else -> recent
                 }
                 if (merged.size > rows.size && query.isNullOrBlank()) anchor.onPrepend()
@@ -212,13 +267,18 @@ internal fun conversationHistory(app: CourierApp, pc: Pc, turn: Turn, task: Task
             } finally { loading = false; updatingHead = false }
         }
     }
-    LaunchedEffect(live, turn.turnId, loading) {
+    LaunchedEffect(live, head, loading, turn.busy) {
         // A turn can change during pagination. Coalesce changes until the
         // outstanding request finishes, skipping the provisional empty ID.
         if (!live) requestedHead = null
-        else if (!loading && (requestedHead == null || turn.turnId.isNotBlank() && requestedHead != turn.turnId))
+        else if (!loading && (requestedHead == null || requestedHead != head &&
+                (turn.turnId.isNotBlank() || !turn.busy && head.second != null)))
             loadPage(initial = true)
     }
+    // Include the preceding answer in this very composition. Waiting for an
+    // effect to insert it would briefly collapse the scroll range on send.
+    val displayed = if (source.isEmpty() || source == "tasks") previous?.mergePrevious(rows) ?: rows else rows
+    if (displayed !== rows) SideEffect { rows = displayed }
     val finished = if (live && source != "tasks" && !turn.busy)
         remember(turn, task) { turn.finishedRow(task) } else null
     LaunchedEffect(finished) {
@@ -240,7 +300,7 @@ internal fun conversationHistory(app: CourierApp, pc: Pc, turn: Turn, task: Task
     }
     val currentId = if (source == "tasks") task?.id.orEmpty() else turn.turnId
     val current = when {
-        currentId.isNotBlank() -> rows.findLast { it.isCurrent(currentId, prompt, turn.text, turn.images) }
+        currentId.isNotBlank() -> displayed.findLast { it.isCurrent(currentId, prompt, turn.text, turn.images) }
         turn.target == "codex:local" -> null // Provisional turn, possibly repeating the previous prompt.
         else -> rows.lastOrNull()?.takeIf { it.isCurrent("", prompt, turn.text, turn.images) }
     }
@@ -305,7 +365,8 @@ internal fun conversationHistory(app: CourierApp, pc: Pc, turn: Turn, task: Task
     if (error.isNotBlank()) Label(error, rust)
     query?.let { OutlinedTextField(it, { value -> query = value }, Modifier.fillMaxWidth(), singleLine = true,
         placeholder = { Text("搜索已加载的提问、步骤和回答") }) }
-    val earlier = visibleHistory(rows, source, current, archived, arriving)
+    val includePrior = previous?.receiptAhead(turn, task) == true
+    val earlier = visibleHistory(displayed, source, current, archived || includePrior, arriving)
     val filtered = earlier.filter { needle.isBlank() ||
         it.prompt.contains(needle, true) || it.text.contains(needle, true) || it.steps.contains(needle, true) }
     if (needle.isNotBlank()) Label("匹配 " + filtered.size + " 条历史记录")

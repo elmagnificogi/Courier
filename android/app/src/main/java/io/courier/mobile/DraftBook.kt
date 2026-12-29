@@ -18,11 +18,15 @@ fun draftKey(pin: String, target: String, session: String) =
     pin + "." + pinOf((target + "\u0000" + session).toByteArray())
 
 data class Draft(val text: String = "", val revision: String = "", val ticket: String = "", val retry: Boolean = false,
-                 val steer: Boolean = false) {
-    fun encoded() = obj("text" to text, "revision" to revision, "ticket" to ticket, "retry" to retry, "steer" to steer).toString()
+                 val steer: Boolean = false, val sentAt: Long = 0, val previousTurn: String = "",
+                 val steerCount: Int = 0, val rejected: Boolean = false) {
+    fun encoded() = obj("text" to text, "revision" to revision, "ticket" to ticket, "retry" to retry,
+        "steer" to steer, "sentAt" to sentAt, "previousTurn" to previousTurn, "steerCount" to steerCount,
+        "rejected" to rejected).toString()
     companion object {
         fun decode(raw: String) = JSONObject(raw).run {
-            Draft(getString("text"), getString("revision"), optString("ticket"), optBoolean("retry"), optBoolean("steer"))
+            Draft(getString("text"), getString("revision"), optString("ticket"), optBoolean("retry"), optBoolean("steer"),
+                optLong("sentAt"), optString("previousTurn"), optInt("steerCount"), optBoolean("rejected"))
         }
     }
 }
@@ -97,9 +101,10 @@ class DraftBook(private val app: CourierApp) {
     fun outstanding(pin: String) = values.filterKeys { it.startsWith(pin + ".") }.values
         .map { it.ticket }.filter(String::isNotEmpty)
 
-    fun receipt(pin: String, ticket: String, accepted: Boolean) {
+    fun receipt(pin: String, ticket: String, accepted: Boolean, rejected: Boolean = false) {
         if (ticket.isEmpty()) return
         val entry = values.entries.firstOrNull { it.key.startsWith(pin + ".") && it.value.ticket == ticket } ?: return
-        put(entry.key, if (accepted) Draft() else entry.value.copy(retry = true), immediate = true)
+        val draft = entry.value
+        put(entry.key, if (accepted) Draft() else draft.copy(retry = true, rejected = rejected || draft.rejected), immediate = true)
     }
 }

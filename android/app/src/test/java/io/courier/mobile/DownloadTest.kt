@@ -114,6 +114,31 @@ class DownloadTest {
         assertEquals("150", many.first().key)
     }
 
+    @Test fun recentDownloadsSurviveRestartAndAChangedPcFileKey() {
+        val original = DownloadLink("pc1", "v1", "content://downloads/11", false,
+            name = "Courier.apk", savedAt = 1234)
+        val updated = original.copy(key = "v2", uri = "content://downloads/12",
+            name = "Courier (1).apk", savedAt = 5678)
+        val otherPc = original.copy(pin = "pc2", uri = "content://downloads/13")
+        val temporary = original.copy(key = "temporary", uri = "content://picker/14", picked = true, retained = false)
+        val links = listOf(original).withDownload(otherPc).withDownload(updated).withDownload(temporary)
+        val restored = readDownloads(links.persistedDownloads())
+        assertEquals(listOf(updated, otherPc, original), restored)
+        assertEquals(3, restored.map { it.tag }.distinct().size)
+        assertEquals(updated.tag, restored.first().tag)
+        assertNotEquals(original.tag, original.copy(savedAt = 9999).tag)
+        assertEquals("安装", downloadAction(updated.name))
+        assertEquals("安装", downloadAction("APP.APK"))
+        assertEquals("打开", downloadAction("example.apk.txt"))
+    }
+
+    @Test fun olderRecordsAreUsableWithoutANameAndInvalidSchemesStayExcluded() {
+        val previous = """[{"pin":"pc","key":"file","uri":"content://downloads/23","picked":false}]"""
+        assertEquals(DownloadLink("pc", "file", "content://downloads/23", false), readDownloads(previous).single())
+        assertTrue(readDownloads(previous.replace("content://", "file://")).isEmpty())
+        assertTrue(readDownloads("broken").isEmpty())
+    }
+
     @Test fun nativeViewerUsesTheFileTypeWhenThePickerReturnsAGenericType() {
         assertEquals("application/vnd.android.package-archive", downloadMime("build.APK", "application/octet-stream"))
         assertEquals("image/png", downloadMime("sample.PNG", "application/octet-stream") { if (it == "png") "image/png" else null })

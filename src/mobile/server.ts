@@ -22,6 +22,7 @@ import { taskHistory } from "./conversationHistory";
 import { computerMaintenance, Maintenance, version } from "./maintenance";
 import { TextStream } from "./stream";
 import { Lane, Outbox, queueReason, scopeOf } from "./outbox";
+import { CodexUsage } from "./usage";
 import { fileCommand, MobileFiles, FileTransfers, sharedImage, taskFiles } from "./files";
 
 const hex = z.string().regex(/^[a-f0-9]{64}$/);
@@ -38,6 +39,7 @@ const command = z.discriminatedUnion("type", [
     version: z.string().regex(/^\d{1,6}\.\d{1,6}\.\d{1,6}$/).optional(), id: z.string().uuid() }).strict(),
   z.object({ type: z.literal("pair"), token: hex, label: z.string().min(1).max(80) }),
   z.object({ type: z.literal("refresh") }),
+  z.object({ type: z.literal("usage"), target, id: z.string().uuid() }).strict(),
   z.object({ type: z.literal("launch"), ide: z.enum(["cursor", "codex", "cursorAgents"]), id: z.string().uuid() }).strict(),
   z.object({ type: z.literal("ping") }),
   z.object({ type: z.literal("receipt"), id: z.string().uuid() }),
@@ -63,13 +65,15 @@ function emit(socket: WebSocket, event: object) {
 }
 
 export async function serveMobile(store: MobileStore, host: string, port: number,
-  discover = listWindows, desktop: (target: string) => Pick<Desktop, "sessions" | "view" | "switch" | "send" | "control"> = t => new Desktop(t),
+  discover = listWindows, desktop: (target: string) => Pick<Desktop, "sessions" | "view" | "switch" | "send" | "control"> &
+    Partial<Pick<Desktop, "usage">> = t => new Desktop(t),
   launch = process.platform === "win32" && discover === listWindows ? launchDesktop : undefined,
   maintenance: Maintenance | undefined = discover === listWindows ? computerMaintenance() : undefined,
   reader?: LocalCodex) {
   const identity = await store.identity();
   const access = discover === listWindows ? openLocalAccess() : undefined;
   const local = reader ?? access?.codex(store);
+  const usage = local && new CodexUsage(() => local.rpc.call("account/rateLimits/read", {}, 10000));
   const writers = new Map<string, LocalCodex>();
   const steering = new Set<string>();
   const outbox = new Outbox(store);
@@ -427,6 +431,16 @@ export async function serveMobile(store: MobileStore, host: string, port: number
     }
     if (msg.type === "forget") { store.revoke(pin); outbox.revoke(pin); socket.close(4003, "revoked"); return; }
     if (msg.type === "ping") return emit(socket, { type: "pong" });
+    if (msg.type === "usage") {
+      const { id, target } = msg;
+      // Don't assume a separate debug window is signed into the local Codex account.
+      const window = windows.find(w => w.target === target);
+      const rows = window && target === local?.info.target ? await usage?.get() :
+        window?.ide === "cursor" ? await (native.get(target) ?? desktop(target)).usage?.().catch(() => []) : [];
+      if (!closed && allowed(socket)) emit(socket, { type: "usageResult", id, target,
+        rows: windows.some(w => w.target === target) ? rows ?? [] : [] });
+      return;
+    }
     if (msg.type === "refresh") { await refresh(true); return; }
     if (msg.type === "maintenance") {
       if (!maintenance || maintaining) throw new Error("服务维护不可用或正在执行。");
@@ -1040,8 +1054,8 @@ export async function serveMobile(store: MobileStore, host: string, port: number
       clients.set(socket, pin);
       browse(pin);
       emit(socket, { type: "ready", v: 1, version, maintenance: maintenanceText, name, pin: identity.pin, ...(host ? {} : { routes: paths.routes }),
-        features: [...(streams.has(socket) ? ["fileResume", "queueActions", "outbox", "parallel", "tracking", "stream", "delivery", ...(local ? ["steer"] : [])] : []), "history", "receipts", "delta", "files", "imagePreview", "codexProjects", ...(launch ? ["launchDesktop"] : []),
-          ...(access?.cursor && store.canReviewCursor(pin) ? ["cursorReview"] : []),
+        features: [...(streams.has(socket) ? ["fileResume", "queueActions", "outbox", "parallel", "tracking", "stream", "delivery", "usage", ...(local ? ["steer"] : [])] : []), "history", "receipts", "delta", "files", "imagePreview", "codexProjects", ...(launch ? ["launchDesktop"] : []),
+          ...(access?.cursor ? ["cursorReviewSetup", ...(reviews.accessChange(socket,pin)?.enabled ? ["cursorReview"] : [])] : []),
           ...(launch && access?.cursor ? ["launchAgents"] : []), ...(maintenance ? ["restart"] : []),
           ...(maintenance?.upgrade ? ["upgrade"] : [])] });
       snapshot(socket);
@@ -1107,7 +1121,13 @@ export async function serveMobile(store: MobileStore, host: string, port: number
         broadcast({ type: "maintenanceState", text: result });
       }
     }
-    for (const socket of clients.keys()) if (!allowed(socket)) socket.close(4003, "revoked");
+    for (const [socket,pin] of clients) {
+      if (!allowed(socket)) socket.close(4003, "revoked");
+      else if (access?.cursor) {
+        const change = reviews.accessChange(socket,pin);
+        if (change) emit(socket,change);
+      }
+    }
     void refresh().catch(() => logger.warn("手机窗口刷新失败"));
   }, 2000);
   return { server, paths, idle: () => !maintaining && !restarting && idle(), close: () => {

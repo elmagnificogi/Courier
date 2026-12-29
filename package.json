@@ -1,6 +1,6 @@
 {
   "name": "courier",
-  "version": "0.5.1",
+  "version": "0.6.0",
   "description": "Courier — local multi-platform bridge for Cursor, Codex, Windsurf, and VS Code control via Telegram, WeCom intelligent robot, WeChat, QQ, Discord, Email, Feishu, and HTTP API.",
   "main": "dist/index.js",
   "scripts": {

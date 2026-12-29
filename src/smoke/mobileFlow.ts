@@ -14,11 +14,37 @@ import { LocalCodex, CodexRpc } from "../mobile/localCodex";
 import { View } from "../mobile/desktop";
 import { Lane, Outbox, queueReason, readyForNext } from "../mobile/outbox";
 import { TextStream } from "../mobile/stream";
+import { CodexUsage, codexUsage, cursorUsage } from "../mobile/usage";
 import { activityLabel } from "../mobile/steps";
 import { CursorHistory, readTranscript } from "../mobile/cursorHistory";
 import { FileTransfers, sharedImage, taskFiles } from "../mobile/files";
 
 export async function testMobileFlow(root: string, pin: string, tls: { ca: string; key: string; cert: string; servername: string }) {
+  const reset = Math.floor(Date.now() / 1000) + 3600;
+  const limits = { primary: { usedPercent: 33, windowDurationMins: 10080, resetsAt: reset }, secondary: null };
+  const quota = { accountId: "private", rateLimits: { limitId: "other" },
+    rateLimitsByLimitId: { codex: { ...limits, credits: { balance: "private" } } } };
+  const weekly = { bucket: "primary", remaining: 67, minutes: 10080, resetsAt: reset * 1000 };
+  assert.deepEqual(codexUsage(quota), [weekly]);
+  assert.deepEqual(codexUsage(quota, reset * 1000), []);
+  assert.deepEqual(codexUsage({rateLimits:{primary:{usedPercent:101},secondary:{usedPercent:100}}}),
+    [{bucket:"secondary",remaining:0}]);
+  assert.deepEqual(codexUsage({rateLimits:{...limits,limitId:"another"}}), []);
+  assert.deepEqual(codexUsage({rateLimits:{primary:{usedPercent:0,windowDurationMins:300},secondary:limits.primary}}),
+    [{bucket:"primary",remaining:100,minutes:300},{...weekly,bucket:"secondary"}]);
+  assert.deepEqual(cursorUsage("Auto: 12% used · API: 39% used"),
+    [{bucket:"auto",remaining:88},{bucket:"api",remaining:61}]);
+  assert.deepEqual(cursorUsage("Auto + Composer：已使用 12% · 其他模型：剩余 9%"),
+    [{bucket:"autoComposer",remaining:88},{bucket:"other",remaining:9}]);
+  assert.deepEqual(cursorUsage("35% of weekly usage used"), [{bucket:"plan",remaining:65,minutes:10080}]);
+  for (const label of ["", "99% context used", "103% used", "message: 88% used", "Auto: 1% used · Auto: 22% used"])
+    assert.deepEqual(cursorUsage(label), []);
+  let polls = 0;
+  const cached = new CodexUsage(async () => { if (polls++) throw new Error("offline"); return quota; });
+  assert.deepEqual(await Promise.all([cached.get(),cached.get()]), [[weekly],[weekly]]);
+  assert.equal(polls,1);
+  assert.deepEqual(await cached.get(Date.now()+16000), []);
+  assert.equal(polls,2);
   await testTray(root);
   const store = new MobileStore(join(root, "flow"));
   const invite = store.issue();
@@ -143,6 +169,7 @@ export async function testMobileFlow(root: string, pin: string, tls: { ca: strin
   const receipts: string[] = [];
   let awaitingApproval = false;
   reader.call = async <T>(method: string, args: object) => {
+    if (method === "account/rateLimits/read") return quota as T;
     if (method === "thread/list") return { data: threads } as T;
     if (method === "thread/read") return { thread: { id:(args as {threadId:string}).threadId,
       status:{type:"active",activeFlags:awaitingApproval ? ["waitingOnApproval"] : []} } } as T;
@@ -210,8 +237,10 @@ export async function testMobileFlow(root: string, pin: string, tls: { ca: strin
   let lane: Lane | undefined;
   const errors: string[] = [];
   const approvalNotices: string[] = [];
+  const usageResults: object[] = [];
   const connectPrimary = () => new WebSocket(url, config).on("message", raw => {
     const msg = JSON.parse(raw.toString());
+    if (msg.type === "usageResult") usageResults.push(msg);
     if (msg.type === "notice" && msg.text.includes("未授权")) approvalNotices.push(msg.text);
     if (msg.type === "view") current = msg.view;
     if (msg.type === "receipt" && msg.accepted) receipts.push(msg.id);
@@ -232,6 +261,13 @@ export async function testMobileFlow(root: string, pin: string, tls: { ca: strin
   let otherSocket: WebSocket | undefined;
   try {
     await wait(() => current?.session === "a");
+    const usageId = randomUUID(), unknown = randomUUID();
+    socket.send(JSON.stringify({type:"usage",target,id:usageId}));
+    await wait(() => usageResults.length === 1);
+    assert.deepEqual(usageResults[0],{type:"usageResult",id:usageId,target,rows:[weekly]});
+    socket.send(JSON.stringify({type:"usage",target:"codex:missing",id:unknown}));
+    await wait(() => usageResults.length === 2);
+    assert.deepEqual(usageResults[1],{type:"usageResult",id:unknown,target:"codex:missing",rows:[]});
     const phone = await generate([{name:"commonName",value:"phone2"}],{algorithm:"sha256"});
     const secondPin = sha(new X509Certificate(phone.cert).raw);
     const token = store.issue();
@@ -261,7 +297,7 @@ export async function testMobileFlow(root: string, pin: string, tls: { ca: strin
     otherSocket.send(JSON.stringify(upload));
     await wait(()=>ack?.offset === 3);
     assert.ok(!service.idle());
-    assert.ok(features.includes("imagePreview") && features.includes("steer"));
+    assert.ok(features.includes("imagePreview") && features.includes("steer") && features.includes("usage"));
     for (const [key, detail] of [[imageKey, false], [file!.key, true]] as const) {
       const id = randomUUID();
       otherSocket.send(JSON.stringify({type:"file", op:"preview", key, id, detail}));

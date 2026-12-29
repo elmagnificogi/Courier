@@ -267,6 +267,9 @@ class CourierApp : Application() {
 
     fun send(id: String, data: JSONObject): Boolean {
         val target = data.optString("target")
+        // Background quota reads must not show toasts if the link drops mid-refresh.
+        if (data.optString("type") == "usage") return pcs[id]?.live(target) == true &&
+            links[id]?.socket?.send(data.toString()) == true
         val turn = pcs[id]?.turns?.get(target)
         val approval = turn?.approval
         if (data.optString("type") == "cursorReview") {
@@ -506,6 +509,10 @@ class CourierApp : Application() {
                         if (reviews.remove(id to ticket)) requests[id to ticket]?.complete(msg)
                         return@post
                     }
+                    if (kind == "usageResult") {
+                        requests[id to ticket]?.complete(msg)
+                        return@post
+                    }
                     if (kind == "outboxResult" || kind == "trackingResult" || kind == "maintenanceResult" || kind == "file" || kind == "history" || kind == "error" || kind == "launchResult") {
                         val waiter = requests[id to ticket]
                         if (waiter != null) {
@@ -521,6 +528,15 @@ class CourierApp : Application() {
                             return@post
                         }
                         "controlResult" -> {
+                            // A confirmed questionnaire may need more than one control.
+                            // Match each acknowledgement to its own request, not the last
+                            // control observed across all windows on this computer.
+                            val answer = requests[id to ticket]
+                            if (answer != null) {
+                                // A rejection is followed by the matching error with its reason.
+                                if (msg.optBoolean("ok")) answer.complete(msg)
+                                return@post
+                            }
                             val slot = pendingAnswers.entries.find { it.key.startsWith(id) && it.value.first == ticket }?.key
                             if (slot != null) {
                                 val tag = slot.removePrefix(id)
@@ -539,9 +555,9 @@ class CourierApp : Application() {
                             return@post
                         }
                         "notice", "error" -> {
-                            if (kind == "error") drafts.receipt(id, ticket, false)
+                            if (kind == "error") drafts.receipt(id, ticket, false, rejected = true)
                             val text = serviceNotice(msg.optString("text"))
-                            if (kind == "error" || showNotice(text)) note(text)
+                            if (kind == "error" || showNotice(text, visible && reading?.pin == id)) note(text)
                             return@post
                         }
                     }

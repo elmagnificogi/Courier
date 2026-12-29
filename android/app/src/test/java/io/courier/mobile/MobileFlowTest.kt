@@ -228,7 +228,8 @@ class MobileFlowTest {
             turns = mapOf(turn.target to turn), features = setOf("outbox","steer"))
         val choice = pc.composerAction(turn,false,null)
         assertEquals(ComposerAction.Choose, choice)
-        assertEquals("发送", choice?.label)
+        assertEquals("追加 / 排队", choice?.label)
+        assertNotEquals(ComposerAction.Send.label, choice?.label)
         assertEquals("排队", pc.composerAction(turn.copy(canSteer = false),false,null)?.label)
         assertEquals("立即追加", pc.copy(features = setOf("steer")).composerAction(turn,false,null)?.label)
         val draft = Draft("测试","rev")
@@ -242,6 +243,33 @@ class MobileFlowTest {
         assertFalse(request.canSteer(turn,draft.copy(text = "新消息"),choice))
         assertFalse(request.canSteer(turn,draft.copy(ticket = "sent"),choice))
         assertFalse(request.copy(offerSteer = false).canSteer(turn,draft,choice))
+    }
+
+    @Test fun sendingChoicesSurviveLateSteerAndResumeAfterApproval() {
+        val turn = Turn("codex:local","project","s","rev","task","",true,false,"",emptyList(),false,
+            turnId = "one", canSteer = false)
+        val pc = Pc(Endpoint("localhost",8790,"a".repeat(64),"PC"), online = true,
+            windows = listOf(Window(turn.target,"codex","Codex")), synced = setOf(turn.target),
+            turns = mapOf(turn.target to turn), features = setOf("outbox","steer"))
+        val draft = Draft("补充","rev")
+        val choice = SendChoice(draft,turn.turnId,null,pc.offersSteer(turn))
+        fun action(t: Turn) = pc.composerAction(t, false, null)
+        assertEquals(ComposerAction.Queue,action(turn))
+        assertTrue(choice.offerSteer)
+        assertFalse(choice.canSteer(turn,draft,action(turn)))
+        val shared = turn.copy(canSteer = true)
+        assertEquals(ComposerAction.Choose, action(shared))
+        assertTrue(choice.canSteer(shared,draft,action(shared)))
+        assertTrue(pc.canQueue(shared,false,null))
+        val approval = shared.copy(codexApproval = true)
+        assertNull(action(approval))
+        assertFalse(pc.offersSteer(approval))
+        assertFalse(choice.canSteer(approval,draft,action(approval)))
+        assertEquals("追加 / 排队", action(approval.copy(codexApproval = false))?.label)
+        assertFalse(pc.offersSteer(shared.copy(question = "请确认")))
+        assertFalse(pc.offersSteer(shared.copy(turnId = "")))
+        assertFalse(pc.copy(features = setOf("outbox")).offersSteer(shared))
+        assertFalse(pc.offersSteer(shared.copy(target = "cursor:uia-one")))
     }
 
     @Test fun queueDestructiveActionsStayBoundToTheSelectedJobAndVersion() {

@@ -7,8 +7,13 @@ import java.util.UUID
 
 fun obj(vararg values: Pair<String, Any>) = JSONObject().apply { values.forEach { put(it.first, it.second) } }
 
-// Older desktop versions still send a success toast when opening a local chat.
-internal fun showNotice(text: String) = text.isNotBlank() && text.trim().removeSuffix("。") != "已切换本机会话"
+// A confirmed answer drives these intermediate PC controls automatically.
+// Keep instructions for notification quick actions outside the conversation.
+private val intermediateAnswerNotices = setOf("请核对后点「提交选择」。", "已操作 Cursor 选项。",
+    "已填写，请核对后点「提交选择」。", "已填写，请继续回答。")
+internal fun showNotice(text: String, inConversation: Boolean = false) =
+    text.isNotBlank() && text.trim().removeSuffix("。") != "已切换本机会话" &&
+        !(inConversation && text in intermediateAnswerNotices)
 
 internal fun String.isFingerprint() = matches(Regex("[0-9a-f]{64}"))
 fun pinOf(bytes: ByteArray) = MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
@@ -80,7 +85,7 @@ internal fun JSONObject.imageKeys(): List<String> {
 }
 
 internal enum class Approval(val ide: String, val status: String, val notice: String) {
-    Cursor("Cursor", "approval", "Cursor 等待终端审批，打开会话核对。"),
+    Cursor("Cursor", "approval", "Cursor 终端命令待审批。"),
     Codex("Codex", "codexApproval", "Codex 正在等待审批，请在电脑上查看。");
 
     val label get() = "$ide 待审批"
@@ -114,7 +119,8 @@ data class Turn(val target: String, val title: String, val session: String, val 
     val images: List<String> = emptyList(), val canSteer: Boolean? = null,
     val steers: List<String> = emptyList(), val freeformGroups: List<Int> = emptyList(),
     val customAnswered: List<Int> = emptyList(), val freeformGroup: Int? = null,
-    val cursorApproval: Boolean = false, val codexApproval: Boolean = false) {
+    val cursorApproval: Boolean = false, val codexApproval: Boolean = false,
+    val tabKey: String = "", val historyOrigin: String = "") {
     internal val approval get() = Approval.of(cursorApproval, codexApproval)
     val draftScope get() = session.ifEmpty { projectKey }
     val cursorWindow get() = target.startsWith("cursor:uia-")
@@ -140,7 +146,8 @@ data class Turn(val target: String, val title: String, val session: String, val 
                     readOnly = o.optBoolean("readOnly"), minimized = o.optBoolean("minimized"), turnId = o.optString("turnId"),
                     startedAt = o.optLong("startedAt"), finishedAt = o.optLong("finishedAt"),
                     projectKey = o.optString("projectKey"), state = o.optString("state"), workspace = o.optString("workspace"),
-                    cursorApproval = approval == Approval.Cursor, codexApproval = approval == Approval.Codex)
+                    cursorApproval = approval == Approval.Cursor, codexApproval = approval == Approval.Codex,
+                    tabKey = o.optString("tabKey"))
             }
             val choices = o.getJSONArray("choices")
             fun groups(name: String) = o.optJSONArray(name)?.let { a ->
@@ -156,7 +163,7 @@ data class Turn(val target: String, val title: String, val session: String, val 
                 canSteer = if (o.has("canSteer")) o.optBoolean("canSteer") else null,
                 steers = o.optJSONArray("steers")?.let { a -> List(a.length()) { a.getString(it) } }.orEmpty(),
                 freeformGroups = groups("freeformGroups"), customAnswered = groups("customAnswered"),
-                freeformGroup = o.optInt("freeformGroup").takeIf { it in 1..50 })
+                freeformGroup = o.optInt("freeformGroup").takeIf { it in 1..50 }, tabKey = o.optString("tabKey"))
         }
     }
 }
@@ -167,7 +174,8 @@ internal data class ReviewTarget private constructor(val pin: String, val target
     val turnId: String, val revision: String, private val connection: Long, private val state: String) {
     companion object {
         fun current(pc: Pc?, target: String): ReviewTarget? {
-            if (pc == null || !pc.live(target) || "cursorReview" !in pc.features) return null
+            if (pc == null || !pc.live(target) || "cursorReview" !in pc.features ||
+                pc.windows.any { it.target == target && it.agentWindow }) return null
             val t = pc.turns.getValue(target)
             if (!t.cursorWindow || t.approval != Approval.Cursor || t.readOnly || t.minimized || !t.busy ||
                 t.session.isBlank() || t.turnId.isBlank() || !t.revision.isFingerprint()) return null
@@ -176,6 +184,18 @@ internal data class ReviewTarget private constructor(val pin: String, val target
     }
     fun message(action: String) = obj("type" to "cursorReview", "id" to UUID.randomUUID().toString(),
         "target" to target, "session" to session, "turnId" to turnId, "revision" to revision, "action" to action)
+}
+
+internal fun Pc.cursorReviewHint(turn: Turn? = null): String = when {
+    !online -> "等待电脑重新连接"
+    turn != null && !live(turn.target) -> "等待当前会话同步"
+    turn != null && windows.any { it.target == turn.target && it.agentWindow } ->
+        "独立 Agents 窗口暂不支持审批，请在 Cursor 编辑器的原会话处理。"
+    turn?.readOnly == true -> "请切回正在运行的 Cursor 会话。"
+    turn?.minimized == true -> "请先还原 Cursor 窗口。"
+    "cursorReview" in features -> if (turn == null) "已开启逐条审批" else "尚未匹配到当前命令，正在等待同步。"
+    "cursorReviewSetup" in features -> "这台手机尚未授权。请在该电脑的 Courier 托盘中选择「管理配对设备 → 本手机 → Cursor 逐条审批」。"
+    else -> "电脑未提供手机审批。请更新并重启该电脑的 Courier，再核对手机授权。"
 }
 
 internal enum class ReviewChoice(val action: String, val label: String) {
@@ -292,7 +312,7 @@ data class Task(val id: String, val target: String, val session: String, val tit
     val text: String, val status: String, val at: Long, val startedAt: Long = at, val seq: Long = 0,
     val turnId: String = "", val revision: String = "", val artifacts: List<Artifact> = emptyList(),
     val images: List<String> = emptyList(), val steers: List<String> = emptyList(), private val desktopWait: Boolean = false,
-    val cursorApproval: Boolean = false, val codexApproval: Boolean = false) {
+    val cursorApproval: Boolean = false, val codexApproval: Boolean = false, val deliveryFailed: Boolean = false) {
     internal val approval get() = if (status == "question") Approval.of(cursorApproval, codexApproval) else null
     val waitingForDesktop get() = desktopWait && status == "queued" && target.startsWith("cursor:uia-") && turnId.isEmpty()
     val noticeStatus get() = approval?.status ?: status
@@ -305,7 +325,8 @@ data class Task(val id: String, val target: String, val session: String, val tit
         if (turnId.isNotEmpty() && turn.turnId.isNotEmpty()) {
             if (turnId == turn.turnId) return true
             // A desktop queue receipt can arrive before its view.
-            return inFlight && startedAt > maxOf(turn.startedAt, turn.finishedAt) && turn.startedAt > 0
+            return inFlight && (revision.isNotBlank() && revision == turn.revision ||
+                startedAt > maxOf(turn.startedAt, turn.finishedAt) && turn.startedAt > 0)
         }
         if (inFlight) return true
         if (maxOf(turn.startedAt, turn.finishedAt) > at) return false
@@ -327,8 +348,12 @@ data class Task(val id: String, val target: String, val session: String, val tit
         if (!inFlight || !matches(turn) || (target != "codex:local" && !turn.cursorWindow)) return false
         if (waitingForDesktop) return true
         if (turnId.isNotBlank() && turn.turnId.isNotBlank()) return turnId != turn.turnId
-        if (revision.isNotBlank() && revision == turn.revision) return true
-        return !turn.busy && turn.question.isBlank() && prompt.trim() != turn.prompt.trim()
+        if (turn.question.isNotBlank() || turn.approval != null) return false
+        // A busy flag can precede the new prompt. The previous prompt is still
+        // visible in that frame, even if its revision has already changed.
+        if (turn.busy && turn.prompt.isBlank()) return false // use the receipt as the live prompt
+        if (turn.busy && turn.prompt.trim() == prompt.trim() && turn.text.isBlank()) return false
+        return revision.isNotBlank() && revision == turn.revision || prompt.trim() != turn.prompt.trim()
     }
 
     fun showsCurrentTurn(turn: Turn?): Boolean {
@@ -353,7 +378,8 @@ data class Task(val id: String, val target: String, val session: String, val tit
                     it.getLong("size"), it.getLong("at")) }.orEmpty(), o.imageKeys(),
                 o.optJSONArray("steers")?.let { a -> List(a.length()) { a.getString(it) } }.orEmpty(),
                 // Older PCs set only awaitingReceipt while a native Cursor send is waiting for the desktop.
-                o.optBoolean("waitingForDesktop", o.optBoolean("awaitingReceipt")))
+                o.optBoolean("waitingForDesktop", o.optBoolean("awaitingReceipt")),
+                deliveryFailed = o.optString("failure") == "delivery" && o.optString("status") == "failed")
         }
     }
 }
@@ -389,6 +415,8 @@ data class Pc(val endpoint: Endpoint, val status: String = "正在连接", val o
                 code = "", synced = emptySet(), firstSnapshot = true, sessions = emptyMap(),
                 controlId = "", controlOk = false)
         }
+        "cursorReviewAccess" -> if (!online || "cursorReviewSetup" !in features) this
+            else copy(features = if (m.opt("enabled") == true) features + "cursorReview" else features - "cursorReview")
         "outbox" -> copy(lanes = m.getJSONArray("lanes").mapRows { row ->
             JobLane(row.getString("target"), row.getString("session"), row.getString("version"),
                 row.getJSONArray("items").mapRows { PendingJob(it.getString("id"), it.getString("text")) }, row.optString("title"), row.optString("reason"))
@@ -417,8 +445,9 @@ data class Pc(val endpoint: Endpoint, val status: String = "正在连接", val o
                     sessions = sessions.filterKeys { it in ids }, busySince = busySince.filterKeys { it in ids }, firstSnapshot = false)
             }
         }
-        "view" -> Turn.read(m.getJSONObject("view")).let { turn ->
-            val previous = turns[turn.target]
+        "view" -> Turn.read(m.getJSONObject("view")).let { frame ->
+            val previous = turns[frame.target]
+            val turn = frame.keepHistory(previous, tasks)
             val start = if (turn.busy && previous?.session == turn.session && previous.turnId == turn.turnId)
                 busySince[turn.target] else null
             copy(turns = turns + (turn.target to turn), synced = synced + turn.target,

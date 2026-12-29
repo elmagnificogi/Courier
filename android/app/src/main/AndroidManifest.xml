@@ -27,6 +27,8 @@
             android:exported="false" android:grantUriPermissions="true">
             <meta-data android:name="android.support.FILE_PROVIDER_PATHS" android:resource="@xml/update_paths"/>
         </provider>
+        <activity android:name=".OpenDownloadActivity" android:exported="false"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
         <receiver android:name=".AnswerReceiver" android:exported="false"/>
         <service android:name=".ConnectionService" android:exported="false" android:foregroundServiceType="connectedDevice"/>
     </application>

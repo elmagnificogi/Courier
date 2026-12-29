@@ -23,8 +23,18 @@ const visibleErrors = new Set([stale, expired, submitted, "此手机未开通 Cu
 // Per TLS connection, not per device. No command text or decision is stored.
 export class CursorReviews {
   private readonly challenges = new WeakMap<object, Challenge>();
+  private readonly advertised = new WeakMap<object, boolean>();
   private readonly busy = new Set<string>();
   constructor(private readonly store: MobileStore) {}
+
+  // Only a UI hint. Every inspect and final decision still rechecks the database.
+  accessChange(channel: object, pin: string) {
+    const enabled = this.store.canReviewCursor(pin);
+    if (this.advertised.get(channel) === enabled) return;
+    this.advertised.set(channel,enabled);
+    this.challenges.delete(channel);
+    return {type:"cursorReviewAccess", enabled};
+  }
 
   async handle(channel: object, pin: string, msg: ReviewMessage, agent: Pick<NativeCursor,"reviewTerminal">,
     current: () => {view: View; task: Task} | undefined) {

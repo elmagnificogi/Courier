@@ -156,6 +156,7 @@ partial class CursorWindow {
     }
     class Frame {
         public string reviewKey;
+        public string usageLabel="";
         [ScriptIgnore] public E allowOnce,skipOnce;
         public string stamp="",tab="",tabId="",prompt="",question="",hint="",text="",messageKey="",editorKey="";
         public string formState="";
@@ -278,8 +279,17 @@ partial class CursorWindow {
     }
     // Agents has its own transcript, input and tab strip. Do not collect
     // arbitrary window text, activity groups, tool output or side panels.
+    // ComposerUsageStatusBar's clickable span is separate from the context gauge.
+    // Never search arbitrary text nodes for percentages.
+    static string UsageLabel(List<E> all) {
+        var bars=all.Where(x=>Has(x,"transition-colors")&&Has(x,"duration-100")&&
+            Has(x,"hover:text-[var(--cursor-text-primary)]")&&!x.Cached.IsOffscreen);
+        var labels=bars.Select(Read).Where(s=>s.Length>0&&s.Length<=200&&s.Contains("%")).Take(2).ToArray();
+        return labels.Length==1?labels[0]:"";
+    }
     static Frame InspectAgents(Host host,List<E> all) {
         var f=new Frame();
+        f.usageLabel=UsageLabel(all);
         var tabs=all.Where(x=>x.Cached.ControlType==ControlType.TabItem&&Has(x,"ui-tab-system-tab")).ToArray();
         var active=Only(tabs.Where(Selected))??Only(tabs);
         f.tabNodes=tabs;
@@ -422,6 +432,7 @@ partial class CursorWindow {
         var root=Snapshot(host);
         var all=Shown(root).ToList();
         if(host.agentWindow&&!all.Any(x=>Has(x,"composer-bar")))return InspectAgents(host,all);
+        f.usageLabel=UsageLabel(all);
         var bars=all.Where(x=>Has(x,"composer-bar")).ToList();
         var bar=Only(bars);
         var scope=Shown(bar).ToList();

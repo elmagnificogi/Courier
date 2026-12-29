@@ -78,6 +78,11 @@ public static class CursorFormTest {
     }
     static void Check(bool ok,string message) { if(!ok)throw new Exception(message); }
     public static void Run() {
+        var usage=new E("transition-colors duration-100 hover:text-[var(--cursor-text-primary)]", Text("Auto: 21% used"));
+        var rows=new List<E>{Text("99% used"),new E("composer-context-usage-indicator",Text("80% used")),usage};
+        Check(UsageLabel(rows)=="Auto: 21% used","Expected only the usage status bar");
+        rows.Add(usage);
+        Check(UsageLabel(rows)=="","Ambiguous usage status bars");
         var allow=new E("composer-run-button"){ControlType=ControlType.Button,Name="Run"};
         var deny=new E("composer-skip-button"){ControlType=ControlType.Button,Name="Skip"};
         var source=new E("code",Text("git status"),Text("git diff"));

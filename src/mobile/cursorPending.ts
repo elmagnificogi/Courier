@@ -14,7 +14,7 @@ const questionSet = z.object({
   })).min(1).max(20)
 });
 
-export const approvalNotice = "Cursor 等待终端审批，打开会话核对。";
+export const approvalNotice = "Cursor 终端命令待审批。";
 export type CursorApproval = { kind: "approval"; revision: string; progress: string };
 export type CursorPending = { kind: "question"; text: string } | CursorApproval;
 

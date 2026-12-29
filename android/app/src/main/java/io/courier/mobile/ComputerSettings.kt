@@ -53,6 +53,10 @@ internal fun ComputerSettings(app: CourierApp, back: () -> Unit) {
                         if (!pc.online && pc.lastOnline > 0) Label("最后在线  " + messageTime(pc.lastOnline))
                         Label("Courier " + pc.version.ifEmpty { if (pc.online) "电脑端未上报版本" else "尚未获取版本" } +
                             if (upgrade) "  ·  可更新至 " + release?.version else "")
+                        if (pc.online && ("cursorReviewSetup" in pc.features || "cursorReview" in pc.features ||
+                                pc.windows.any { it.ide.equals("cursor", true) })) {
+                            Label("Cursor 审批 · " + pc.cursorReviewHint(), if ("cursorReview" in pc.features) pine else muted)
+                        }
                         if (pc.maintenance.isNotEmpty()) Label(pc.maintenance, pine)
                         Row(Modifier.horizontalScroll(rememberScrollState())) {
                             TextButton({ name = pc.endpoint.name; dialog = "name" }) { Text("改名") }

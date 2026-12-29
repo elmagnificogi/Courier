@@ -29,7 +29,7 @@ function Confirm-Choice([string]$message) {
   return [Windows.Forms.MessageBox]::Show($message,"Courier","YesNo","Question","Button2") -eq "Yes"
 }
 function Start-MobileCommand([string]$action) {
-  if ($action -cnotmatch '^(tray-list|tray-pair|revoke [a-f0-9]{64})$') { throw "设备操作无效。" }
+  if ($action -cnotmatch '^(tray-list|tray-pair|revoke [a-f0-9]{64}|cursor-review [a-f0-9]{64} (on|off) [0-9]{1,16})$') { throw "设备操作无效。" }
   $info = [Diagnostics.ProcessStartInfo]::new()
   $info.FileName = $node
   $info.WorkingDirectory = $root
@@ -175,9 +175,25 @@ function Update-DeviceMenu {
   try {
     $list = (Invoke-MobileCommand "tray-list" | ConvertFrom-Json).devices
     foreach ($phone in $list) {
-      $row = $devices.DropDownItems.Add(("$($phone.label) · $($phone.pin.Substring(0,8)) · 撤销").Replace("&","&&"))
-      $row.Tag = $phone
-      $row.Add_Click({
+      $row = $devices.DropDownItems.Add(("$($phone.label) · $($phone.pin.Substring(0,8))").Replace("&","&&"))
+      $review = $row.DropDownItems.Add("Cursor 逐条审批")
+      $review.Checked = [bool]$phone.cursorReview
+      $review.Tag = $phone
+      $review.Add_Click({
+        $device = $this.Tag
+        $mode = if ($device.cursorReview) { "off" } else { "on" }
+        $question = if ($device.cursorReview) { "关闭这台手机的 Cursor 逐条审批？" } else {
+          "允许这台手机查看当前待审批的 Cursor 终端命令，并逐条选择仅允许一次或跳过？授权持续到关闭或重新配对。"
+        }
+        if (Confirm-Choice "$question`n$($device.label)`n$($device.pin)") {
+          try { Show-Notice (Invoke-MobileCommand ("cursor-review " + $device.pin + " " + $mode + " " + $device.created)) }
+          catch { Show-Notice $_.Exception.Message }
+        }
+      })
+      [void]$row.DropDownItems.Add("-")
+      $revoke = $row.DropDownItems.Add("撤销配对")
+      $revoke.Tag = $phone
+      $revoke.Add_Click({
         $device = $this.Tag
         if (Confirm-Choice "确认撤销 $($device.label)（$($device.pin.Substring(0,8))）的访问权限？") {
           try { Show-Notice (Invoke-MobileCommand ("revoke " + $device.pin)) } catch { Show-Notice $_.Exception.Message }

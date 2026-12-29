@@ -9,7 +9,6 @@ import android.os.Bundle
 import android.os.Environment
 import android.os.SystemClock
 import android.provider.MediaStore
-import android.provider.OpenableColumns
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.RequiresApi
@@ -69,8 +68,8 @@ private fun CourierApp.startDownload(pin: String, file: Artifact, destination: U
     transferScope.launch {
         val id = UUID.randomUUID().toString()
         var requested = false
-        val message = try {
-            val saved = transfer(pin, id, "下载 · " + file.name, file.key) { item ->
+        val saved = try {
+            transfer(pin, id, "下载 · " + file.name, file.key) { item ->
                 if (pcs[pin]?.online != true) {
                     item.status = "等待电脑重新连接…"
                     withTimeout(30_000) { snapshotFlow { pcs[pin] }.first { it == null || it.online } }
@@ -111,29 +110,30 @@ private fun CourierApp.startDownload(pin: String, file: Artifact, destination: U
                         val retained = runCatching {
                             contentResolver.takePersistableUriPermission(destination, Intent.FLAG_GRANT_READ_URI_PERMISSION)
                         }.isSuccess
-                        SavedDownload(destination, "已保存到所选位置。", retained)
+                        SavedDownload(destination, contentResolver.downloadName(destination, file.name), retained)
                     } else if (Build.VERSION.SDK_INT >= 29) {
                         contentResolver.saveToDownloads(file.name, ::write)
                     } else error("请先选择保存位置。")
                 }
             }
-            downloadedFiles.record(DownloadLink(pin, file.key, saved.uri.toString(), destination != null, saved.retained))
-            saved.message
         } catch (e: Exception) {
             if (requested) cancelFile(pin, id)
             currentCoroutineContext().ensureActive()
-            when (e) {
+            val message = when (e) {
                 is TimeoutCancellationException -> "等待电脑响应超时，请检查连接。"
                 is IllegalStateException -> e.message ?: "下载失败，请重试。"
                 else -> "下载未完成，请检查存储空间和保存位置。"
             }
+            result(message)
+            note(message)
+            return@launch
         }
-        result(message)
-        note(message)
+        downloadedFiles.record(DownloadLink(pin, file.key, saved.uri.toString(), destination != null,
+            saved.retained, saved.name, System.currentTimeMillis()))
     }
 }
 
-private data class SavedDownload(val uri: Uri, val message: String, val retained: Boolean = true)
+private data class SavedDownload(val uri: Uri, val name: String, val retained: Boolean = true)
 
 // Called on Dispatchers.IO. Only publish our own new row after verification and close.
 // A user-chosen document may belong to another provider and must never be deleted here.
@@ -157,13 +157,7 @@ private suspend fun ContentResolver.saveToDownloads(name: String, write: suspend
         val ready = ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }
         check(update(uri, ready, null, null) == 1) { "无法保存下载文件。" }
         published = true
-        // MediaStore adds a suffix if the original name is already taken.
-        val actual = runCatching {
-            query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
-                if (it.moveToFirst()) it.getString(0) else null
-            }
-        }.getOrNull() ?: name
-        return SavedDownload(uri, "已保存到「下载/Courier/$actual」")
+        return SavedDownload(uri, downloadName(uri, name))
     } finally {
         if (!published) runCatching { delete(uri, null, null) }
     }

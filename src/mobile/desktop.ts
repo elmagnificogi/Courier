@@ -1,4 +1,5 @@
 import { BaseCdpClient, ClientDomains } from "../cdp/BaseCdpClient";
+import { cursorUsage } from "./usage";
 import { setTimeout as delay } from "node:timers/promises";
 import { conflictingIde, usablePage } from "../cdp/AutoIde";
 import { DesktopSessions, sessionExpression, SessionRow } from "../cdp/desktopSessions";
@@ -165,6 +166,16 @@ export class Desktop {
   }
 
   view() { return this.read(client => this.inspect(client)); }
+
+  async usage() {
+    if (this.ide !== "cursor") return [];
+    const label = await this.read(client => this.cdp.evaluateJson<string>(client, `(() => {
+      const bars = [...document.querySelectorAll('[data-composer-react-lifecycle-host="usage-status-bar"]')]
+        .filter(e => e.getClientRects().length && !e.closest('[aria-hidden="true"],[hidden],[inert]'));
+      return bars.length === 1 ? bars[0].innerText.trim().slice(0,201) : "";
+    })()`));
+    return cursorUsage(label ?? "");
+  }
 
   private async verify(client: ClientDomains, revision: string, idle = true) {
     const current = await this.inspect(client);

@@ -15,7 +15,6 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -70,22 +69,9 @@ private fun DownloadActions(app: CourierApp, pc: Pc, file: Artifact, download: (
     val active = app.downloading(pin, file.key)
     val link = app.downloadedFiles[pin, file.key]
     val canDownload = enabled && pc.online && !active
-    val context = LocalContext.current
-    val scope = rememberCoroutineScope()
-    var opening by remember(link) { mutableStateOf(false) }
     if (link != null && !active) {
-        TextButton({ download(file) }, enabled = canDownload && !opening) { Text("重新下载") }
-        FilledTonalButton({
-            if (!opening) {
-                opening = true
-                scope.launch {
-                    try { app.openDownload(context, link, file.name) }
-                    finally { opening = false }
-                }
-            }
-        }, enabled = !opening, contentPadding = PaddingValues(horizontal = 12.dp)) {
-            Text(if (opening) "打开中" else "打开")
-        }
+        TextButton({ download(file) }, enabled = canDownload) { Text("重新下载") }
+        OpenDownloadButton(app, link, file.name)
     } else {
         val label = if (active) "下载中" else "下载"
         if (panel) OutlinedButton({ download(file) }, enabled = canDownload) { Text(label) }
@@ -183,6 +169,7 @@ fun FilePanel(app: CourierApp, pc: Pc, attach: Boolean, close: () -> Unit, inser
                 Label("单个文件上限 128 MiB")
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text("电脑共享文件", Modifier.weight(1f), fontWeight = FontWeight.Bold)
+                    RecentDownloadsButton(app, pin)
                     TextButton({ refresh() }, enabled = !working && pc.online) { Text("刷新") }
                 }
                 if (folder.isNotEmpty()) {

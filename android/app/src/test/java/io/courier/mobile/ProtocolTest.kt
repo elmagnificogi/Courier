@@ -67,7 +67,7 @@ class ProtocolTest {
         assertFalse(turn.canAnswer || turn.canWriteAnswer || turn.canQuickReply || turn.canQuickSubmit)
         assertNull(pc.composerAction(turn, false, null))
         assertNull(AnswerTarget(pin, turn, null).control(pc, "已失效"))
-        assertEquals("Cursor 等待终端审批，打开会话核对。", turn.question)
+        assertEquals("Cursor 终端命令待审批。", turn.question)
         assertEquals("Cursor 待审批", pc.activity(turn).label)
         assertTrue(pc.activity(turn).pending)
         val task = Task.read(row.put("id", "t").put("status", "question").put("at", 1))
@@ -115,6 +115,29 @@ class ProtocolTest {
     private fun inspected(target: ReviewTarget, requestId: String = "i") = CommandReview.read(target,
         obj("type" to "cursorReviewResult", "id" to requestId, "challenge" to "c".repeat(64),
             "command" to "  first line\nsecond line ", "cwd" to "Cursor 默认目录（工作区 A）"), requestId, 100L)!!
+
+    @Test fun cursorReviewFollowsThisComputersGrantWithoutLosingThePendingTurn() {
+        val target = cursorNotice.target
+        val waiting = reviewPc().copy(features = setOf("cursorReviewSetup", "files"))
+        val enable = obj("type" to "cursorReviewAccess", "enabled" to true)
+        assertNull(ReviewTarget.current(waiting, target))
+        assertTrue(waiting.cursorReviewHint().contains("管理配对设备"))
+        val granted = waiting.update(enable)
+        assertEquals(waiting.turns, granted.turns)
+        assertTrue("files" in granted.features)
+        assertNotNull(ReviewTarget.current(granted, target))
+        val revoked = granted.update(obj("type" to "cursorReviewAccess", "enabled" to false))
+        assertEquals(waiting, revoked)
+        assertNull(ReviewTarget.current(revoked, target))
+        assertEquals(waiting, granted.update(obj("type" to "cursorReviewAccess", "enabled" to "true")))
+        val offline = waiting.disconnected("offline")
+        assertEquals(offline, offline.update(enable))
+        val legacy = waiting.copy(features = emptySet())
+        assertEquals(legacy, legacy.update(enable))
+        val agents = granted.copy(windows = granted.windows.map { it.copy(agentWindow = true) })
+        assertNull(ReviewTarget.current(agents, target))
+        assertTrue(agents.cursorReviewHint(cursorNotice).contains("Agents"))
+    }
 
     @Test fun cursorReviewRequiresFreshLiveNoticeAndIsNeverAQuickAnswer() {
         val pc = reviewPc()

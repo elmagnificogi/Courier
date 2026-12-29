@@ -19,7 +19,7 @@ import kotlinx.coroutines.*
 import java.util.UUID
 
 internal enum class ComposerAction(val label: String) {
-    Send("发送"), Choose("发送"), Steer("立即追加"), Queue("排队"), Answer("回答");
+    Send("发送"), Choose("追加 / 排队"), Steer("立即追加"), Queue("排队"), Answer("填入回答");
 
     val allowsSteer get() = this == Steer || this == Choose
 
@@ -35,13 +35,19 @@ internal enum class ComposerAction(val label: String) {
     }
 }
 
+// Reserve the same two dialog actions while the PC checks a shared writer.
+// A late capability update must not move Steer under a finger about to queue.
+internal fun Pc.offersSteer(turn: Turn) =
+    "steer" in features && turn.target == "codex:local" && turn.busy &&
+        turn.session.isNotBlank() && turn.turnId.isNotBlank() && live(turn.target) &&
+        !turn.readOnly && turn.approval == null && turn.question.isBlank() && !turn.questionHidden
+
 internal fun Pc.composerAction(turn: Turn?, idle: Boolean, lane: JobLane?): ComposerAction? = when {
     turn == null || !live(turn.target) || turn.readOnly || turn.approval != null -> null
     turn.canWriteAnswer -> ComposerAction.Answer
     turn.question.isNotBlank() || turn.questionHidden -> null
     idle && !turn.busy && turn.state != "running" && lane == null -> ComposerAction.Send
-    "steer" in features && turn.target == "codex:local" && turn.busy && (turn.canSteer ?: turn.stop) &&
-        turn.session.isNotBlank() && turn.turnId.isNotBlank() ->
+    offersSteer(turn) && (turn.canSteer ?: turn.stop) ->
         if ("outbox" in features && (lane?.items?.size ?: 0) < 20) ComposerAction.Choose else ComposerAction.Steer
     "outbox" in features && turn.session.isNotBlank() -> ComposerAction.Queue
     else -> null
@@ -55,6 +61,8 @@ internal data class SendChoice(val draft: Draft, val turnId: String, val version
         draft == saved && ComposerAction.Queue.enabled(draft, turn, lane) &&
             turnId == turn.turnId && version == lane?.version
 
+    // Shared Codex can confirm steering after the user has opened the queue dialog.
+    // A newly available choice still needs an explicit tap on this exact draft and turn.
     fun canSteer(turn: Turn, saved: Draft, action: ComposerAction?) =
         offerSteer && action?.allowsSteer == true && draft == saved && turnId == turn.turnId &&
             ComposerAction.Steer.enabled(draft, turn, null)
@@ -123,6 +131,7 @@ internal fun QueueControls(app: CourierApp, pc: Pc, turn: Turn?, lane: JobLane?,
     var value by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
     val jobs = lane?.items.orEmpty()
+    val canAdd = turn != null && turn.approval == null
     fun change(op: String, item: String? = null, source: Draft? = null) {
         if (busy) return
         busy = true
@@ -146,7 +155,7 @@ internal fun QueueControls(app: CourierApp, pc: Pc, turn: Turn?, lane: JobLane?,
             } finally { busy = false }
         }
     }
-    if (request != null && turn != null) {
+    if (request != null && turn != null && canAdd) {
         val saved = app.drafts[draftId]
         val queueReady = pc.canQueue(turn, idle, lane) && request.matches(turn, lane, saved)
         val steerReady = steer != null && request.canSteer(turn, saved, pc.composerAction(turn, idle, lane))
@@ -160,8 +169,9 @@ internal fun QueueControls(app: CourierApp, pc: Pc, turn: Turn?, lane: JobLane?,
                         busy -> LinearProgressIndicator(Modifier.fillMaxWidth())
                         !queueReady && !steerReady -> Label("会话或队列已变化，请返回核对。", rust)
                         !queueReady -> Label("队列已变化，仍可追加到当前任务。", rust)
-                        request.offerSteer && !steerReady -> Label("暂时无法追加，仍可排队。", rust)
+                        request.offerSteer && !steerReady -> Label("当前任务暂时无法追加，排队后将在本轮结束后发送。", rust)
                         request.offerSteer -> Label("立即追加会补充当前任务。排队后将在本轮结束后发送，排在第 ${jobs.size + 1} 位。")
+                        turn.target == "codex:local" && turn.busy -> Label("本轮仅可排队，加入后排在第 ${jobs.size + 1} 位。")
                         else -> Label("加入后排在第 ${jobs.size + 1} 位。")
                     }
                 }
@@ -181,7 +191,7 @@ internal fun QueueControls(app: CourierApp, pc: Pc, turn: Turn?, lane: JobLane?,
             },
             dismissButton = { TextButton(closeRequest, enabled = !busy) { Text("返回") } })
     }
-    if (!open && jobs.isEmpty() && turn?.question.isNullOrBlank() && turn?.questionHidden != true) return
+    if (!open && jobs.isEmpty() && (!canAdd || turn?.question.isNullOrBlank() && turn?.questionHidden != true)) return
     Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
         if (turn == null) Column(Modifier.weight(1f)) {
             Label(pc.endpoint.name + " · " + title, pine)
@@ -232,8 +242,8 @@ internal fun QueueControls(app: CourierApp, pc: Pc, turn: Turn?, lane: JobLane?,
                     }
                 } else {
                     Row(Modifier.horizontalScroll(rememberScrollState())) {
-                        if (turn != null) TextButton({ value = ""; editing = "" }, enabled = !busy && jobs.size < 20) { Text("新增任务") }
-                        if (jobs.isNotEmpty() && idle) TextButton({ ask(QueueAction.Resume, jobs.first()) }, enabled = !busy) { Text("继续执行") }
+                        if (canAdd) TextButton({ value = ""; editing = "" }, enabled = !busy && jobs.size < 20) { Text("新增任务") }
+                        if (canAdd && jobs.isNotEmpty() && idle) TextButton({ ask(QueueAction.Resume, jobs.first()) }, enabled = !busy) { Text("继续执行") }
                     }
                 }
                 LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(10.dp)) {

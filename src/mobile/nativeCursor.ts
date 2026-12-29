@@ -8,6 +8,7 @@ import { sha, type Task } from "./store";
 import { CursorDesktopRequired, CursorNotSubmitted, type CursorCall, type CursorFrame } from "./cursorUIA";
 import { CursorHistory, type Transcript } from "./cursorHistory";
 import { cursorLiveTurn, cursorReviewDetails, phoneReview } from "./cursorPending";
+import { cursorUsage } from "./usage";
 
 const stale = "Cursor 窗口、会话或提问已变化，请核对后再操作。";
 const clean = (s:string) => TextSecurityGuard.sanitizeOutbound(s);
@@ -44,6 +45,7 @@ export class NativeCursor {
   private closed = false;
   private formState = "";
   private ongoing: Promise<CursorFrame> | undefined;
+  private lastUsage?: { at: number; rows: ReturnType<typeof cursorUsage> };
   constructor(readonly info:WindowInfo, private readonly call:CursorCall, history?:CursorHistory,
     private readonly lastTask?:()=>Task | undefined) {
     // An Agents window can span multiple projects. Its title cannot identify
@@ -62,8 +64,16 @@ export class NativeCursor {
 
   private async inspect() {
     if (this.closed) throw new Error(stale);
-    this.ongoing ??= this.call("read").finally(()=>{this.ongoing=undefined;});
+    this.ongoing ??= this.call("read").then(frame => {
+      this.lastUsage = { at: Date.now(), rows: cursorUsage(frame.usageLabel ?? "") };
+      return frame;
+    }).finally(()=>{this.ongoing=undefined;});
     return this.ongoing;
+  }
+
+  // Reuse the regular accessibility snapshot. Never focus, open or hover the IDE.
+  async usage() {
+    return this.lastUsage && Date.now() - this.lastUsage.at < 15000 ? this.lastUsage.rows : [];
   }
 
   private async match(f:CursorFrame) {

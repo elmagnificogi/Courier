@@ -6,7 +6,49 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.launch
 import java.util.UUID
+
+private const val DOWNLOAD_NOTICE = 3
+
+internal fun CourierApp.cancelDownloadNotice(link: DownloadLink) {
+    getSystemService(NotificationManager::class.java).cancel(link.tag, DOWNLOAD_NOTICE)
+}
+
+internal fun CourierApp.notifyDownload(link: DownloadLink) {
+    if (!canNotify()) return
+    val manager = getSystemService(NotificationManager::class.java)
+    manager.createNotificationChannel(NotificationChannel("downloads", "下载完成", NotificationManager.IMPORTANCE_LOW))
+    val intent = Intent(this, OpenDownloadActivity::class.java).setData(Uri.parse("courier://download/" + link.tag))
+    val open = PendingIntent.getActivity(this, 0, intent, PendingIntent.FLAG_IMMUTABLE)
+    val action = "点按" + downloadAction(link.name)
+    val notice = Notification.Builder(this, "downloads").setSmallIcon(R.drawable.ic_courier)
+        .setContentTitle("下载完成 · $action")
+        .setContentText(if (settings.hideDetails) "Courier" else link.name)
+        .setVisibility(Notification.VISIBILITY_PRIVATE).setAutoCancel(true).setContentIntent(open).build()
+    try { manager.notify(link.tag, DOWNLOAD_NOTICE, notice) }
+    catch (_: SecurityException) { /* Notification permission was revoked during the transfer. */ }
+}
+
+// Resolve only the exact locally recorded download, even after process death.
+// Never take a file URI or a target application from the notification intent.
+class OpenDownloadActivity : ComponentActivity() {
+    override fun onCreate(state: Bundle?) {
+        super.onCreate(state)
+        val app = application as CourierApp
+        val tag = intent.data?.lastPathSegment
+        val link = app.downloadedFiles.links.firstOrNull { it.tag == tag }
+        lifecycleScope.launch {
+            try {
+                if (link == null) app.note("下载记录已失效，请在最近下载中查看。")
+                else app.openDownload(this@OpenDownloadActivity, link, link.name)
+            } finally { finish() }
+        }
+    }
+}
 
 data class Destination(val pin: String, val target: String, val session: String, val task: String = "") {
     val tag get() = pinOf((pin + "\u0000" + target + "\u0000" + session).toByteArray())

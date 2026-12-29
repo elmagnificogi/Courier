@@ -415,7 +415,17 @@ async function testPendingQuestion() {
         return {...inspect,id:randomUUID(),action:"allowOnce",confirm:true,challenge:response.challenge} as const;
       };
       await assert.rejects(read(),/未开通/);
+      assert.deepEqual(reviews.accessChange(channel,pin),{type:"cursorReviewAccess",enabled:false});
       store.setCursorReview(pin,true);
+      assert.deepEqual(reviews.accessChange(channel,pin),{type:"cursorReviewAccess",enabled:true});
+      assert.equal(reviews.accessChange(channel,pin),undefined);
+      assert.equal(reviews.accessChange({},second)?.enabled,false);
+      const beforeRevocation=await read();
+      store.setCursorReview(pin,false);
+      assert.equal(reviews.accessChange(channel,pin)?.enabled,false);
+      store.setCursorReview(pin,true);
+      assert.equal(reviews.accessChange(channel,pin)?.enabled,true);
+      await assert.rejects(reviews.handle(channel,pin,beforeRevocation,agent,current),/已过期/);
       await assert.rejects(reviews.handle(channel,second,inspect,agent,current),/未开通/);
       await assert.rejects(reviews.handle(channel,pin,{...inspect,action:"deny"},agent,current),/已变化/);
       const first=await read();
