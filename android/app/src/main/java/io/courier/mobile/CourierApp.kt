@@ -32,6 +32,7 @@ class CourierApp : Application() {
     private val notifications by lazy { getSystemService(NotificationManager::class.java) }
     private val cache by lazy { OfflineCache(this) }
     val drafts by lazy { DraftBook(this) }
+    internal var incoming by mutableStateOf<Incoming?>(null)
     var destination by mutableStateOf<Destination?>(null)
     val unread = mutableStateMapOf<String, InboxItem>()
     var banner by mutableStateOf<InboxItem?>(null)
@@ -247,7 +248,8 @@ class CourierApp : Application() {
 
     fun send(id: String, data: JSONObject): Boolean {
         val target = data.optString("target")
-        if (target.isNotEmpty() && pcs[id]?.live(target) != true) {
+        val draftEdit = data.optString("type") == "outbox" && data.optString("op") in setOf("cancel","edit","up","down")
+        if (!draftEdit && target.isNotEmpty() && pcs[id]?.live(target) != true) {
             note("正在同步此窗口，请稍后再操作。")
             return false
         }
@@ -358,7 +360,7 @@ class CourierApp : Application() {
                         val relay = pc.endpoint.relay.takeIf { viaRelay }
                         val host = relay?.host ?: pc.endpoint.host
                         val port = relay?.port ?: pc.endpoint.port
-                        val url = "https://$host:$port/mobile/v1?since=" + pc.sequence
+                        val url = "https://$host:$port/mobile/v1?stream=1&since=" + pc.sequence
                         val ws = available.getValue(viaRelay).newWebSocket(Request.Builder().url(url).build(), listener(serial))
                         candidates[ws] = viaRelay
                         main.postDelayed({
@@ -438,8 +440,13 @@ class CourierApp : Application() {
         }
 
         fun listener(serial: Int) = object : WebSocketListener() {
+            private val frames = StreamFrames()
             override fun onMessage(ws: WebSocket, text: String) {
-                val msg = runCatching { JSONObject(text) }.getOrNull() ?: return
+                val msg = runCatching { frames.decode(JSONObject(text)) }.getOrElse {
+                    ws.cancel()
+                    main.post { failed(serial, ws, "正在重新同步正文", false) }
+                    return
+                }
                 main.post {
                     if (generation != serial) return@post
                     if (socket == null) {
@@ -457,7 +464,7 @@ class CourierApp : Application() {
                     }
                     val ticket = msg.optString("id")
                     val kind = msg.optString("type")
-                    if (kind == "maintenanceResult" || kind == "file" || kind == "history" || kind == "error" || kind == "launchResult") {
+                    if (kind == "outboxResult" || kind == "trackingResult" || kind == "maintenanceResult" || kind == "file" || kind == "history" || kind == "error" || kind == "launchResult") {
                         val waiter = requests[id to ticket]
                         if (waiter != null) {
                             if (kind == "error") waiter.completeExceptionally(IllegalStateException(msg.optString("text")))
@@ -569,6 +576,9 @@ fun statusText(status: String) = when (status) {
     "done" -> "已完成"
     "question" -> "待回复"
     "stopped" -> "已停止"
+    "sending" -> "等待接收确认"
+    "unconfirmed" -> "接收情况待核对"
+    "executionFailed" -> "执行失败"
     "failed" -> "发送失败"
     else -> "同步中断"
 }

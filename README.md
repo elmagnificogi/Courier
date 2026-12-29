@@ -23,7 +23,7 @@
 
 同一部手机可以管理多台电脑。每台电脑各自运行 Courier，配对一次后自动重连。你可以只用 ZeroTier 直连，也可以[自建中转](docs/relay.md)，让手机和电脑跨网连接，无需 VPN。两条线路都可用时，手机优先尝试直连，连接慢时并行尝试中转，使用先接通的线路。
 
-> 本文介绍 `main` 分支。使用 [GitHub Releases](https://github.com/elmagnificogi/Courier/releases/latest) 的安装包时，请以对应版本说明为准。中转、邀请和首页标签等功能见[未发布更新](CHANGELOG.md#unreleased)。安卓正式版与调试版签名不同，切换签名需要卸载原应用并重新配对。
+> 本文介绍 `main` 分支。使用 [GitHub Releases](https://github.com/elmagnificogi/Courier/releases/latest) 的安装包时，请以对应版本说明为准。各版本的变化见[更新记录](CHANGELOG.md)。安卓正式版与调试版签名不同，切换签名需要卸载原应用并重新配对。
 
 ### 连接电脑
 
@@ -40,6 +40,8 @@
 - **任务记录** 按时间列出手机发出的任务。点放大镜搜索提问和回复正文，点「全文」查看完整记录。
 
 ### 继续对话
+
+手机可以切换本机 Codex 会话并行下发任务。在执行中的对话里点「加入队列」安排后续工作，在「任务记录」管理尚未发送的任务。安卓系统分享支持把文字、图片和文件加入指定会话的草稿。详见[队列与长任务](docs/mobile.md#队列与长任务)。
 
 在[手机设置](docs/mobile.md#手机设置)里可以管理电脑、调整顺序、选择默认电脑、开启加密离线阅读，以及手动检查新版。应用打开或回到前台时会自动检查，24 小时内最多一次，发现更新会在设置和对应的电脑卡片上显示红点。安装需要本人确认。新版电脑端支持重启服务。Windows 发布包可选开启[远程升级与失败回滚](docs/mobile.md#版本检查与服务维护)。
 
@@ -59,7 +61,7 @@ QQ、企业微信智能机器人、企业微信自建应用、微信公众号、
 2. 发「切换会话」或 `/sessions`，核对项目名和标题，再点编号或发 `会话2`。发「上条回复」或 `/last` 核对上下文。仅查看和切换不会发送任务。
 3. 直接发文字任务。用「查看进度」检查进展，点「更多操作」里的「当前提问」回答原生题卡。部分渠道仅显示文字，命令同样有效。
 
-**Codex 本机会话** 使用已登录账号的 Codex CLI，可列出最近 100 条未归档会话。每个聊天独立选择会话，不改变手机或电脑正在显示的会话。要在同一个项目另开对话，先选该项目的一条会话，再点「新对话位置 → 本项目新对话」或发送 `/newchat here`。选择「默认新对话」或发送 `/newchat` 则使用 Courier 工作目录。新对话会在发送第一条任务时创建。若桌面端持有写入权，Courier 使用 `codex queue` 投递一次，再按原会话、投递前的轮次和消息内容跟踪结果，最长一小时。排队期间请勿重发。
+**Codex 本机会话** 使用已登录账号的 Codex CLI，可列出最近 100 条未归档会话。每个聊天独立选择会话，不改变手机或电脑正在显示的会话。要在同一个项目另开对话，先选该项目的一条会话，再点「新对话位置 → 本项目新对话」或发送 `/newchat here`。选择「默认新对话」或发送 `/newchat` 则使用 Courier 工作目录。新对话会在发送第一条任务时创建。若桌面端持有写入权，Courier 使用 `codex queue` 投递一次，再按原会话、投递前的轮次和消息内容跟踪结果。跟踪没有固定的一小时上限，排队期间请勿重发。
 
 **Cursor 本机窗口** 适用于 Windows x64 和 .NET Framework 4.8。电脑需保持解锁，Cursor 与 Courier 在同一用户桌面，聊天面板可见。窗口最小化时发送 `/restore`。选择「已打开」会实际切换桌面标签，「历史记录」仅供阅读。发送后跟踪原标签，切换到其他标签时会中断跟踪，避免串回另一条回复。操作可能让 Cursor 获得焦点，请避免在电脑上同时输入。
 
@@ -96,7 +98,7 @@ Courier 通过 CDP 读取当前对话中渲染的文本。Cursor 识别 Composer
 > - 普通启动的 Cursor 和 Codex 可使用本机入口。只有 CDP 调试窗口需要 `--remote-debugging-port`。
 > - 远程桌面仍应作为兜底：IDE 状态、提问、计划不一定总能被检测到。
 > - Cursor 选择器已对准 `.tiptap.ProseMirror` 输入框和助手 Markdown 回复；只有本地构建不一致时才改 `.env`。
-> - QQ 和企业微信的长任务会持续等待正文和结论。`CURSOR_RELAY_MAX_MS` 和 `CODEX_RELAY_MAX_MS` 默认均为 3600000 毫秒。
+> - QQ 和企业微信的长任务会持续等待正文和结论。`CURSOR_RELAY_MAX_MS` 和 `CODEX_RELAY_MAX_MS` 适用于 CDP 进度跟踪，默认值为 0，表示不设整轮时限。若旧配置填写了 3600000，可按需改为 0 并重启。
 > - QQ 私聊与企业微信智能机器人同步公开步骤和正文。QQ 群聊、企业微信自建应用分次发进度，再发终稿。
 > - Cursor 与 Windsurf 的 `/start` 快捷操作：新对话 | 上一条 · Ask 模式 | Code 模式 · Plan 模式 | Context % · 重启 · 帮助。
 > - VS Code 的 `/model`、`/models` 会从当前可见的模型控件做 best-effort 探测/列表；结果取决于本机聊天 UI 状态。
@@ -647,7 +649,7 @@ $env:DOTENV_CONFIG_PATH=".env.windsurf"; npx tsx src/index.ts
 | `CURSOR_CONTEXT_SELECTOR`    | （内置）                                         | Context 指示器 CSS 选择器覆盖            |
 | `CURSOR_MODEL_SELECTOR`      | `[class*="composer-unified-dropdown-model"]` | 模型下拉 CSS 选择器                     |
 | `CURSOR_ACTION_TIMEOUT_MS`   | `30000`                                      | 短操作超时（聚焦、注入、无进度回调时的抓取）           |
-| `CURSOR_RELAY_MAX_MS`        | `3600000`                                    | 带进度回调时等待 Cursor 整轮结束的上限（默认 1 小时） |
+| `CURSOR_RELAY_MAX_MS`        | `0`                                    | 带进度回调时等待 Cursor 整轮结束的上限（0 表示不限时） |
 | `CURSOR_SQLITE_PATH`         | （自动探测）                                       | 状态数据库路径                          |
 | `CURSOR_APP_EXE`             | `Cursor`                                     | 可执行文件提示                          |
 | `CURSOR_CONTEXT_REGION`      | —                                            | OCR 裁剪区域：`x,y,width,height`      |
@@ -801,7 +803,7 @@ Codex 桌面端是 Electron。用 `--remote-debugging-port=9225` 启动后，Cou
 | `CODEX_CHAT_INPUT_SELECTOR` | （内置）                    | 输入框选择器覆盖        |
 | `CODEX_RESPONSE_SELECTOR`   | （内置）                    | 回复容器选择器覆盖       |
 | `CODEX_ACTION_TIMEOUT_MS`   | `30000`                 | 短操作超时           |
-| `CODEX_RELAY_MAX_MS`        | `3600000`               | 带进度回调时等待整轮结束的上限 |
+| `CODEX_RELAY_MAX_MS`        | `0`               | 带进度回调时等待整轮结束的上限 |
 
 
 示例：复制 `.env.codex.example` 为 `.env.codex`，然后 `run-codex.bat`。IDE 用 `launch-ide-codex-debug.bat`。

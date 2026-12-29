@@ -121,17 +121,22 @@ internal fun OutgoingMessage(prompt: String, at: Long) {
 }
 
 @Composable
-fun TaskCard(task: Task, computer: String, showOpen: Boolean = true, open: () -> Unit) {
+fun TaskCard(task: Task, computer: String, showOpen: Boolean = true, pc: Pc? = null, open: () -> Unit) {
     var expanded by rememberSaveable(task.id) { mutableStateOf(false) }
     Column(Modifier.fillMaxWidth().background(Color.White, rounded).padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Label(computer + "  /  " + task.title, modifier = Modifier.weight(1f))
-            Badge(statusText(task.status), task.status in listOf("failed", "question", "interrupted"))
+            Badge(statusText(task.status), task.status in issueStates || task.status == "question")
         }
         Text(task.prompt, fontWeight = FontWeight.Medium, maxLines = if (expanded) Int.MAX_VALUE else 2, overflow = TextOverflow.Ellipsis)
         if (expanded) Body(task.text.ifBlank { "等待回复…" })
         else Text(task.text.ifBlank { "等待回复…" }, maxLines = 3, overflow = TextOverflow.Ellipsis, color = muted)
+        if (pc != null) key(task.id) {
+            val app = LocalContext.current.applicationContext as CourierApp
+            TrackingAction(app, pc, task)
+            ArtifactCards(app, pc, task)
+        }
         Row(verticalAlignment = Alignment.CenterVertically) {
             Label(DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date(task.at)), modifier = Modifier.weight(1f))
             TextButton({ expanded = !expanded }) { Text(if (expanded) "收起" else "全文") }
@@ -159,7 +164,8 @@ fun Conversation(app: CourierApp, pc: Pc, target: String, back: () -> Unit, tick
     val local = target == "codex:local"
     val nativeCursor = turn?.cursorWindow == true
     val answering = live && turn?.canAnswer == true
-    val switchable = idle || (nativeCursor && live && !running && turn?.minimized == false && !answering) ||
+    val lane = pc.lanes.find { it.target == target && it.session == turn?.session }
+    val switchable = idle || (local && live && "parallel" in pc.features) || (nativeCursor && live && !running && turn?.minimized == false && !answering) ||
         (local && live && task?.status != "running" && turn?.stop == false && (!answering || turn.asyncQuestion))
     val draftId = remember(id, target, turn?.draftScope) { draftKey(id, target, turn?.draftScope.orEmpty()) }
     val saved = app.drafts[draftId]
@@ -311,8 +317,7 @@ fun Conversation(app: CourierApp, pc: Pc, target: String, back: () -> Unit, tick
                         parts.take(index).joinToString("\n\n") to parts.drop(index).joinToString("\n\n")
                     } }
                     if (split.first.isNotBlank()) {
-                        Label("执行步骤", pine)
-                        Body(split.first)
+                        ExecutionSteps(split.first, turn?.busy == true || running, turn?.turnId.orEmpty())
                     }
                     if (split.second.isNotBlank()) {
                         val at = turn?.finishedAt?.takeIf { it > 0 && !useTask } ?: task?.takeIf { it.prompt.trim() == prompt.trim() }?.at ?: 0
@@ -322,6 +327,10 @@ fun Conversation(app: CourierApp, pc: Pc, target: String, back: () -> Unit, tick
                     }
                 } else if (live && (turn.busy || running) && turn.question.isBlank() && turn.questionHint.isBlank()) {
                     Label("等待回复…")
+                }
+                if (task != null) key(task.id) {
+                    ArtifactCards(app, pc, task)
+                    TrackingAction(app, pc, task)
                 }
                 if (live && !turn.minimized && !turn.questionHidden && (!turn.readOnly || turn.session.isBlank()) &&
                     turn.question.isEmpty() && turn.questionHint.isNotBlank()) Label(turn.questionHint, pine)
@@ -365,12 +374,19 @@ fun Conversation(app: CourierApp, pc: Pc, target: String, back: () -> Unit, tick
                 Text(statusText(failure.status) + " · " + failure.prompt, color = rust, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Text(failure.text, maxLines = 3, overflow = TextOverflow.Ellipsis, fontSize = 14.sp)
                 Row {
-                    if (draft.isBlank()) TextButton({
+                    if (draft.isBlank() && failure.status == "failed") TextButton({
                         edit(failure.prompt)
                     }) { Text("放回输入框") }
                     TextButton({ dismissed = failure.id }) { Text("关闭提示") }
                 }
             }
+        }
+        if (turn != null && live && !turn.readOnly) key(draftId) {
+            app.incoming?.let { share ->
+                if (!share.choose) key(share.id) { ImportShare(app, pc, turn, share, draftId, pending == null && !answering) }
+            }
+            if ("outbox" in pc.features && turn.session.isNotEmpty())
+                QueueControls(app, pc, turn, lane, saved, draftId, idle)
         }
         if (turn != null && turn.stop && live) TextButton({ confirm = "stop" }, Modifier.align(Alignment.End)) { Text("停止桌面任务", color = rust) }
         if (pending != null) {
@@ -384,7 +400,7 @@ fun Conversation(app: CourierApp, pc: Pc, target: String, back: () -> Unit, tick
                 }
             }
         }
-        if (pending == null && live && draft.isNotBlank() && draftRevision != turn?.revision) {
+        if (pending == null && live && (answering || idle && lane == null) && draft.isNotBlank() && draftRevision != turn?.revision) {
             TextButton({ edit(draft) }) { Text("桌面已更新，点此确认向当前会话发送", color = rust) }
         }
         if (turn?.readOnly != true && (!answering || turn.canWriteAnswer))
@@ -392,7 +408,7 @@ fun Conversation(app: CourierApp, pc: Pc, target: String, back: () -> Unit, tick
             OutlinedTextField(draft, {
                 edit(it, if (draft.isBlank()) turn?.revision.orEmpty() else draftRevision)
             }, Modifier.weight(1f), enabled = turn != null && pending == null && answerId.isEmpty(), shape = rounded,
-                placeholder = { Text(if (answering && nativeCursor) "填写其他答案" else if (answering) "输入回答" else if (idle) "回复或下发任务" else "等待窗口空闲") }, maxLines = 5)
+                placeholder = { Text(if (answering && nativeCursor) "填写其他答案" else if (answering) "输入回答" else if (idle && lane == null) "回复或下发任务" else if ("outbox" in pc.features) "输入下一项任务" else "等待窗口空闲") }, maxLines = 5)
             Spacer(Modifier.width(8.dp))
             FilledIconButton({
                 if (answering) {
@@ -400,7 +416,7 @@ fun Conversation(app: CourierApp, pc: Pc, target: String, back: () -> Unit, tick
                 } else {
                     submit(UUID.randomUUID().toString())
                 }
-            }, enabled = (idle || answering) && pending == null && answerId.isEmpty() && draft.isNotBlank() && draftRevision == turn?.revision) {
+            }, enabled = (idle && lane == null || answering) && pending == null && answerId.isEmpty() && draft.isNotBlank() && draftRevision == turn?.revision) {
                 Icon(Icons.AutoMirrored.Filled.Send, "发送")
             }
         }
@@ -425,4 +441,15 @@ fun Conversation(app: CourierApp, pc: Pc, target: String, back: () -> Unit, tick
             }, enabled = live) { Text("确认") }
         }, dismissButton = { TextButton({ confirm = "" }) { Text("取消") } })
     }
+}
+
+@Composable
+private fun ExecutionSteps(steps: String, running: Boolean, turnId: String) {
+    var expanded by rememberSaveable(turnId, running) { mutableStateOf(running) }
+    val labels = remember(steps) { steps.lineSequence().filter { it.startsWith("› ") }.toList() }
+    val heading = if (running) labels.lastOrNull()?.removePrefix("› ") ?: "执行中" else "执行步骤 · " + labels.size
+    TextButton({ expanded = !expanded }, contentPadding = PaddingValues(0.dp)) {
+        Text((if (expanded) "收起  " else "展开  ") + heading, maxLines = 2, overflow = TextOverflow.Ellipsis)
+    }
+    if (expanded) Body(steps)
 }

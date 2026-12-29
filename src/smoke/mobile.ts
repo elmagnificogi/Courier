@@ -1,4 +1,5 @@
 import "./environment";
+import { testMobileFlow } from "./mobileFlow";
 import { testNativeCursor } from "./nativeCursor";
 import { testImLocal } from "./imLocal";
 import { strict as assert } from "node:assert";
@@ -191,6 +192,12 @@ async function testLocalCodex() {
   rpc.onEvent!({ method: "item/agentMessage/delta", params: { ...ids, itemId: "a", delta: "第一步" } });
   rpc.onEvent!({ method: "item/agentMessage/delta", params: { ...ids, turnId: "other", itemId: "a", delta: "错位" } });
   assert.deepEqual(progress, ["第一步"]);
+  rpc.onEvent!({ method: "error", params: { ...ids, turnId: "other", willRetry: true } });
+  assert.equal(progress.length, 1);
+  rpc.onEvent!({ method: "error", params: { ...ids, willRetry: true } });
+  rpc.onEvent!({ method: "error", params: { ...ids, willRetry: true } });
+  assert.equal((await local.view()).text, "第一步\n\n› Codex 连接中断，正在重试（第 2 次）");
+  assert.equal(progress.at(-1), (await local.view()).text);
   rpc.onEvent!({ method: "item/tool/requestUserInput", id: 12, params: { ...ids, questions: [
     { id: "q", question: "继续？", options: [{ label: "继续" }] }, { id: "r", question: "备注？" }
   ] } });
@@ -415,9 +422,9 @@ async function testQueuedHistory() {
   assert.equal(done.text, "reply-mine");
   assert.equal(done.queue, undefined);
   rows.splice(-2, 1, pending);
-  const expired = (await local.follow(restored))!;
-  assert.equal(expired.status, "interrupted");
-  assert.equal(expired.queue, undefined);
+  const stillRunning = (await local.follow(restored))!;
+  assert.equal(stillRunning.status, "tracking");
+  assert.equal(stillRunning.queue?.turn, pending.id);
   badCursor = true;
   await assert.rejects(local.follow(task), /游标重复/);
   console.log("mobile: paginated Codex history, pinned turn, gap recovery and stuck cursor passed");
@@ -552,6 +559,7 @@ async function test() {
       ["history","receipts","delta","files","codexProjects","launchDesktop","restart","upgrade"]);
     await first.get("view");
     await first.get("synced");
+    await testMobileFlow(tmp, pin, { ...tls, cert: phone.cert, key: phone.private });
     const invalid = connect();
     await invalid.get("ready");
     const closedInvalid = once(invalid.socket, "close");

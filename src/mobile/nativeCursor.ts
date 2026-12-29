@@ -98,12 +98,14 @@ export class NativeCursor {
     const revision=sha(JSON.stringify([target,f.stamp,session,turn?.turnId]));
     const view:View={...base,session,revision,tabKey:activeTab(f),prompt,text:text.slice(-120000),question,choices,selected,
       turnId:turn?.turnId ?? "", startedAt:turn?.startedAt ?? 0, finishedAt:turn?.finishedAt ?? 0,
-      busy:f.busy,stop:f.stop,failed:!!turn?.failed,submit:f.submit,freeform:f.freeform,questionHint:f.hint};
+      busy:f.busy,stop:f.stop,failed:!!turn?.failed,stopped:!!turn?.stopped,submit:f.submit,freeform:f.freeform,questionHint:f.hint};
     if (question && (question!==f.question || choices.some((c,i)=>c!==f.choices[i]))) {
       Object.assign(view,{question:"",choices:[],submit:false,freeform:false,questionHint:"提问含有敏感信息，请在电脑上操作。"});
     }
     return turn?{view,turn}:{view};
   }
+
+  get project() { return this.history.project; }
 
   async view() {return (await this.snapshot(await this.inspect())).view;}
 
@@ -203,6 +205,7 @@ export class NativeCursor {
       // A blank Agents composer has no tab yet. Remember the actual input
       // and the message element returned by the click, not just its text.
       const firstEditor = this.info.agentWindow && !f.tabs.length && !f.prompt && !f.text ? f.editorKey : undefined;
+      options.onSubmitting?.();
       const sent = await this.call("send",f.stamp,undefined,prompt,stopped);
       this.tracking=tracking;
       return { view:v, tab:identity, transcript:turn, messageKey:f.messageKey,
@@ -224,7 +227,7 @@ export class NativeCursor {
     let turnId: string | undefined;
     let pinnedTab=origin.tab, reportedSession=before.session, reportedTitle=before.title;
     let first=origin.firstChat;
-    while(!this.closed && Date.now()-start<3600000) {
+    while(!this.closed) {
       try {
         await delay(1000,undefined,{signal});
       } catch (error) {
@@ -238,7 +241,20 @@ export class NativeCursor {
       // Let the control finish before deciding that the user switched chats.
       if (signal.aborted || this.closed) break;
       if (this.pending) continue;
-      if (view.minimized) continue;
+      if (view.minimized) {
+        if (session && turnId) {
+          const row = (await this.history.list().catch(() => [])).find(r => r.id === session);
+          const snapshot = row && await this.history.read(row).catch(() => undefined);
+          if (snapshot?.turnId === turnId) {
+            if (snapshot.ended) return { text: snapshot.text, metadata: { turnId, stopped: !!snapshot.stopped, status: snapshot.failed ? "failed" : "delivered" } };
+            if (snapshot.text && snapshot.text !== previous) {
+              previous = snapshot.text;
+              await options.onProgress?.({ phase: "working", text: "Cursor 正在处理", display: previous });
+            }
+          }
+        }
+        continue;
+      }
       // Verify the original tab before accepting even the first progress event.
       // A repeated prompt ("继续") is not an identity.
       const tab=activeTab(frame);
@@ -290,6 +306,7 @@ export class NativeCursor {
         await options.onProgress?.({phase:"working",text:"Cursor 正在处理",display:previous});
       }
       if (view.busy || view.question) {stable=0;continue;}
+      if(turn?.stopped)return {text:previous||"任务已停止。",metadata:{turnId:turnId ?? "",status:"delivered",stopped:true}};
       if(turn?.failed)return {text:previous||"Cursor 执行失败。",metadata:{turnId:turnId ?? "",status:"failed"}};
       if((turn?.ended && turn.at>=start)|| (previous&&++stable>=5))return {text:previous||"Cursor 本轮没有返回正文。",metadata:{turnId:turnId ?? "",status:"delivered"}};
     }

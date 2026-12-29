@@ -26,7 +26,7 @@ async function folder(dir: string, sub: "inbox" | "shared") {
   return path;
 }
 
-async function shared(dir: string) {
+export async function shared(dir: string) {
   const root = await folder(dir, "shared");
   const entries = await readdir(root, { withFileTypes: true });
   const files = [];
@@ -139,4 +139,16 @@ export class MobileFiles {
       else if (this.transfer) this.idle = setTimeout(() => void this.reset(), 60000);
     }
   }
+}
+
+// The phone receives only opaque download keys already permitted by shared().
+// A concurrent task's file must not be attributed by timestamp alone.
+export async function taskFiles(dir: string, text: string, since: number) {
+  if (!text) return [];
+  const names = text.normalize("NFC");
+  return (await shared(dir)).filter(f => {
+    if (f.at + 1000 < since) return false;
+    const escaped = f.name.normalize("NFC").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    return new RegExp("(?<![\\p{L}\\p{N}_.-])" + escaped + "(?![\\p{L}\\p{N}_-]|\\.\\w)", "u").test(names);
+  }).slice(0, 20);
 }

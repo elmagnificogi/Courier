@@ -53,11 +53,19 @@ class MainActivity : ComponentActivity() {
     override fun onStop() { app.active(false); super.onStop() }
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        Destination.read(intent)?.let { app.destination = it }
+        receive(intent)
+    }
+    private fun receive(intent: Intent) {
+        if (intent.action == Intent.ACTION_SEND || intent.action == Intent.ACTION_SEND_MULTIPLE) {
+            app.incoming = runCatching { readShare(this, intent) }.getOrElse {
+                app.note("请分享文字或最多 8 个可读取的文件。")
+                null
+            }
+        } else Destination.read(intent)?.let { app.destination = it }
     }
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
-        if (state == null) Destination.read(intent)?.let { app.destination = it }
+        if (state == null) receive(intent)
         enableEdgeToEdge()
         setContent {
             MaterialTheme(colorScheme = lightColorScheme(primary = pine, background = fog, surface = Color.White,
@@ -66,6 +74,7 @@ class MainActivity : ComponentActivity() {
                     Box(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing).imePadding()) {
                         Home(app)
                         InboxBanner(app)
+                        app.incoming?.let { if (it.choose) ShareTarget(app, it) }
                     }
                 }
             }
@@ -257,12 +266,19 @@ fun Home(app: CourierApp) {
             }
             if (page == HomeTab.Computers) items(pcs, key = { it.endpoint.pin }) { pc -> computerCard(pc) }
             if (page == HomeTab.Tasks) {
+                val lanes = pcs.flatMap { pc -> pc.lanes.map { pc to it } }.filter { (pc, lane) ->
+                    filter.isEmpty() || pc.endpoint.name.contains(filter, true) ||
+                        lane.title.contains(filter, true) || lane.items.any { it.text.contains(filter, true) }
+                }
+                items(lanes, key = { (pc, lane) -> "queue:" + draftKey(pc.endpoint.pin, lane.target, lane.session) }) { (pc, lane) ->
+                    Surface(color = Color.White, shape = rounded) { QueueControls(app, pc, null, lane) }
+                }
                 if (records == null) item { Label("正在搜索任务记录…") }
-                else if (records.isEmpty() && pcs.isNotEmpty()) item {
+                else if (records.isEmpty() && pcs.isNotEmpty() && lanes.isEmpty()) item {
                     Label(if (filter.isBlank()) "暂无任务记录" else "没有匹配的任务")
                 }
                 items(records.orEmpty(), key = { it.first.pin + it.second.id }) { (endpoint, task) ->
-                    TaskCard(task, endpoint.name) {
+                    TaskCard(task, endpoint.name, pc = app.pcs[endpoint.pin]) {
                         app.destination = Destination(endpoint.pin, task.target, task.session, task.id)
                     }
                 }

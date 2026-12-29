@@ -85,7 +85,7 @@ fun dashboard(pc: Pc): List<DeskRow> {
         rows.add(DeskRow(Destination(pin, t.target, t.session, t.id), t.title, t.prompt,
             if (pc.online) statusText(t.status) else "离线记录",
             when { !active -> 4; t.inFlight -> 1; else -> 0 }, t.at, if (active && t.inFlight) t.startedAt else 0,
-            problem = pc.online && t.status in listOf("failed", "interrupted")))
+            problem = pc.online && t.status in issueStates))
     }
     if (rows.isEmpty()) rows.add(DeskRow(Destination(pin, "", ""), pc.endpoint.name, "正在读取窗口…", "在线", 2, 0))
     return rows
@@ -167,7 +167,11 @@ fun LazyListScope.workbench(app: CourierApp, pcs: List<Pc>, now: Long, query: St
             Text(row.title, fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
             if (row.preview.isNotBlank() && row.preview != row.title)
                 Text(row.preview, color = muted, maxLines = 2, overflow = TextOverflow.Ellipsis, fontSize = 14.sp)
-            if (row.since > 0) Label(row.status + " · " + elapsed(row.since, now))
+            if (row.since > 0) {
+                Label(row.status + " · " + elapsed(row.since, now))
+                if (row.dest.task.isNotEmpty() && row.at > 0 && now - row.at >= 15 * 60000L)
+                    Label("已有 " + elapsed(row.at, now) + " 未收到新进度，可打开会话核对", rust)
+            }
             else if (row.at > 0) Label(messageTime(row.at))
         }
     }
@@ -203,7 +207,7 @@ fun TaskLanding(app: CourierApp, pc: Pc, d: Destination, back: () -> Unit) {
             app.send(d.pin, obj("type" to "switch", "target" to d.target, "revision" to turn.revision,
                 "key" to if (draft) row.projectKey else row.key))
         }) { Text(if (draft) "返回项目 · " + row.projectLabel else "打开会话 · " + row.title) }
-        if (task != null) TaskCard(task, pc.endpoint.name, showOpen = false, open = back)
+        if (task != null) TaskCard(task, pc.endpoint.name, showOpen = false, pc = pc, open = back)
         else if (d.task.isNotBlank()) Label("原任务未同步或已过期。")
         if (!pc.online) OutlinedButton({ app.reconnect(d.pin) }) { Text("重连电脑") }
     }

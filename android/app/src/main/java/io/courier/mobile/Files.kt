@@ -34,7 +34,7 @@ private fun size(bytes: Long) = when {
     else -> "%.1f MiB".format(bytes / 1048576.0)
 }
 
-private suspend fun CourierApp.upload(pin: String, uri: Uri, id: String, progress: (String) -> Unit): String = withContext(Dispatchers.IO) {
+internal suspend fun CourierApp.upload(pin: String, uri: Uri, id: String, progress: (String) -> Unit): String = withContext(Dispatchers.IO) {
     val name = contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
             if (it.moveToFirst()) it.getString(0) else null
         }?.take(140) ?: "attachment"
@@ -55,6 +55,45 @@ private suspend fun CourierApp.upload(pin: String, uri: Uri, id: String, progres
             withContext(Dispatchers.Main.immediate) { progress("已上传 " + size(offset)) }
         } while (n >= 0)
         response.getString("path")
+    }
+}
+
+@Composable
+internal fun ArtifactCards(app: CourierApp, pc: Pc, task: Task) {
+    if (task.artifacts.isEmpty()) return
+    val pin = pc.endpoint.pin
+    val scope = rememberCoroutineScope()
+    var selected by rememberSaveable(task.id) { mutableStateOf("") }
+    var status by remember { mutableStateOf("") }
+    var busy by remember { mutableStateOf(false) }
+    val save = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
+        val file = task.artifacts.find { it.key == selected }
+        if (uri != null && file != null && !busy) {
+            busy = true
+            scope.launch {
+                val id = UUID.randomUUID().toString()
+                try {
+                    withTimeout(30000) { snapshotFlow { app.pcs[pin] }.first { it?.online == true } }
+                    app.download(pin, uri, file.key, file.size, id) { status = it }
+                    status = "已保存 " + file.name
+                } catch (e: Exception) {
+                    if (app.pcs[pin]?.online == true) app.send(pin, fileMessage("cancel", id))
+                    currentCoroutineContext().ensureActive()
+                    status = "下载未完成，请检查连接或共享文件是否变化。"
+                } finally { busy = false }
+            }
+        }
+    }
+    Column(Modifier.fillMaxWidth().background(mint, rounded).padding(14.dp)) {
+        Label("任务产物", pine)
+        for (file in task.artifacts) Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text(file.name)
+                Label(size(file.size))
+            }
+            TextButton({ selected = file.key; save.launch(file.name) }, enabled = pc.online && !busy) { Text("下载") }
+        }
+        if (status.isNotBlank()) Label(status)
     }
 }
 

@@ -1,0 +1,93 @@
+import { randomUUID } from "node:crypto";
+import type { MobileStore, Task } from "./store";
+import type { View } from "./desktop";
+import { TextSecurityGuard } from "../security/TextSecurityGuard";
+
+export interface Pending { id: string; text: string }
+export interface Lane {
+  target: string; session: string; owner: string; version: string; title: string;
+  after: string; turn: string; revision: string; items: Pending[];
+}
+export interface Edit {
+  op: "add" | "edit" | "up" | "down" | "cancel" | "resume";
+  version: string; item?: string | undefined; text?: string | undefined;
+}
+
+export const scopeOf = (target: string, session: string) => JSON.stringify([target, session]);
+
+// An editable entry has not reached an IDE. Only the phone which created
+// the lane may edit it. CAS also fences an asynchronous desktop probe.
+export class Outbox {
+  private lanes = new Map<string, Lane>();
+  constructor(private store: MobileStore) {
+    store.db.exec("CREATE TABLE IF NOT EXISTS outbox(scope TEXT PRIMARY KEY, data TEXT NOT NULL)");
+    for (const row of store.db.prepare("SELECT data FROM outbox").all()) {
+      const lane: Lane = JSON.parse(String(row.data));
+      // Crash between saving the task receipt and advancing the lane.
+      const first = lane.items[0];
+      if (first && store.accepted(first.id)) this.started(lane, first.id);
+      else this.lanes.set(scopeOf(lane.target, lane.session), lane);
+    }
+  }
+  list() { return [...this.lanes.values()]; }
+  get(target: string, session: string) { return this.lanes.get(scopeOf(target, session)); }
+  private put(lane: Lane) {
+    const scope = scopeOf(lane.target, lane.session);
+    if (!lane.items.length) {
+      this.store.db.prepare("DELETE FROM outbox WHERE scope=?").run(scope);
+      this.lanes.delete(scope);
+    } else {
+      lane.version = randomUUID();
+      this.store.db.prepare("INSERT OR REPLACE INTO outbox VALUES(?,?)").run(scope, JSON.stringify(lane));
+      this.lanes.set(scope, lane);
+    }
+  }
+  revoke(owner: string) {
+    for (const lane of this.list()) if (lane.owner === owner) this.put({ ...lane, items: [] });
+  }
+  started(lane: Lane, id: string) {
+    this.put({ ...lane, after: id, turn: "", revision: "", items: lane.items.slice(1) });
+  }
+  change(owner: string, view: Pick<View, "target" | "session" | "title" | "revision" | "turnId" | "readOnly" | "busy" | "question">, edit: Edit, active?: Task) {
+    const { target, session } = view;
+    if (!session || view.readOnly) throw new Error("请先打开可操作的原会话。");
+    const previous = this.get(target, session);
+    if ((previous && previous.owner !== owner) || (previous?.version ?? "") !== edit.version)
+      throw new Error("队列已变化或属于另一台手机，请刷新。");
+    const items = previous?.items.slice() ?? [];
+    const index = items.findIndex(item => item.id === edit.item);
+    if (edit.op === "add" || edit.op === "edit") {
+      const text = edit.text?.trim();
+      if (!text || text.length > 16000 || !TextSecurityGuard.evaluatePrompt(text).allowed ||
+          TextSecurityGuard.sanitizeOutbound(text) !== text) throw new Error("任务内容为空、过长或含敏感内容，无法保存。");
+      if (edit.op === "add") {
+        if (items.length >= 20) throw new Error("每个会话最多排队 20 个任务。");
+        items.push({ id: randomUUID(), text });
+      } else if (index >= 0) items[index] = { id: items[index]!.id, text };
+      else throw new Error("任务已开始或已移除。");
+    } else if (edit.op === "resume") {
+      if (!previous || active || view.busy || view.question) throw new Error("请等待当前任务结束。");
+    } else {
+      if (index < 0) throw new Error("任务已开始或已移除。");
+      const [item] = items.splice(index, 1);
+      if (edit.op !== "cancel") items.splice(Math.max(0, index + (edit.op === "up" ? -1 : 1)), 0, item!);
+    }
+    const anchor = previous && edit.op !== "resume" ? previous : {
+      after: active?.id ?? "", turn: view.turnId ?? "", revision: view.busy || view.question ? "" : view.revision
+    };
+    this.put({ target, session, owner, title: previous?.title ?? view.title, version: "", items,
+      after: anchor.after, turn: anchor.turn, revision: anchor.revision });
+  }
+}
+
+export function readyForNext(lane: Lane, view: View, previous?: Task) {
+  if (view.busy || view.question || view.questionHidden || view.readOnly ||
+      view.target !== lane.target || view.session !== lane.session) return false;
+  if (!lane.after && lane.revision) return lane.revision === view.revision;
+  if (view.failed || view.stopped) return false;
+  if (!lane.after) return !!lane.turn && lane.turn === view.turnId;
+  if (!previous || previous.id !== lane.after || previous.status !== "done" || previous.session !== lane.session ||
+      previous.target !== lane.target || previous.at < (view.startedAt ?? 0)) return false;
+  if (previous.turnId || view.turnId) return !!previous.turnId && previous.turnId === view.turnId;
+  return previous.prompt === view.prompt && !!view.text && previous.text.endsWith(view.text);
+}

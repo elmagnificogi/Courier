@@ -11,6 +11,7 @@ import type { View, WindowInfo } from "./desktop";
 import { CodexQuestions, type QuestionDelivery, displayPrompt, itemPrompt, openQuestions, type AsyncQuestion, type QuestionItem } from "./codexQuestions";
 import { sha, type MobileStore, type Task } from "./store";
 
+import { activityLabel, type StepDetails } from "./steps";
 import { resultStatus } from "../tasks/TaskFlow";
 import { promptDigest } from "../tasks/localOwnership";
 export { promptDigest };
@@ -37,14 +38,14 @@ function projectsOf(threads: Thread[]) {
   }
   return projects;
 }
-type Item = QuestionItem & { phase?: string; text?: string; completedAtMs?: number | null };
+type Item = QuestionItem & StepDetails & { phase?: string; text?: string; completedAtMs?: number | null };
 type Turn = { id: string; status: string; items: Item[]; startedAt?: number | null; completedAt?: number | null };
 type Question = { id: string; question: string; isSecret?: boolean; options?: Array<{ label: string }> };
 type RequestId = number | string;
 interface Event {
   method: string;
   id?: RequestId;
-  params: { threadId?: string; turnId?: string; itemId?: string; delta?: string; item?: Item; turn?: Turn; questions?: Question[]; requestId?: RequestId };
+  params: { threadId?: string; turnId?: string; willRetry?: boolean; itemId?: string; delta?: string; item?: Item; turn?: Turn; questions?: Question[]; requestId?: RequestId };
 }
 
 export function findCodex() {
@@ -81,7 +82,11 @@ export class CodexRpc {
   constructor(private readonly exe: string) {}
 
   private start() {
-    const child = spawn(this.exe, ["app-server", "--stdio", "-c", "features.default_mode_request_user_input=true"],
+    const args = ["app-server", "--stdio", "-c", "features.default_mode_request_user_input=true"];
+    // Only override the networking policy for Courier's own app-server.
+    if (process.env.COURIER_CODEX_SYSTEM_PROXY === "true")
+      args.push("-c", "features.respect_system_proxy=true");
+    const child = spawn(this.exe, args,
       { windowsHide: true, env: codexEnvironment() });
     this.child = child;
     child.stderr.resume();
@@ -173,8 +178,7 @@ export class CodexRpc {
 function itemText(item: Item) {
   switch (item.type) {
     case "agentMessage": case "plan": return item.text ?? "";
-    case "commandExecution": return "› 执行命令";
-    case "fileChange": return "› 修改文件";
+    case "commandExecution": case "fileChange": return activityLabel(item.type, item);
     case "webSearch": return "› 搜索资料";
     case "mcpToolCall": case "dynamicToolCall": return "› 调用工具";
     default: return "";
@@ -207,8 +211,28 @@ export class LocalCodex {
   private liveItems: QuestionItem[] = [];
   private readVersion = 0;
   onView?: (view: View) => void;
-  constructor(readonly rpc: CodexRpc, store?: MobileStore, delivery?: QuestionDelivery) {
+  constructor(readonly rpc: CodexRpc, private readonly store?: MobileStore, private readonly delivery?: QuestionDelivery) {
     this.forms = new CodexQuestions(store, delivery);
+  }
+
+  // Share the multiplexed reader, never the writer, form or stop handle.
+  knows(session: string) { return this.threads.has(session) || this.selectedSession === session; }
+
+  fork(session?: string) {
+    const run = new LocalCodex(this.rpc, this.store, this.delivery);
+    run.selected = session ? this.threads.get(session) ?? (this.selected?.id === session ? this.selected : undefined) : this.selected;
+    if (session && !run.selected) throw new Error("请先刷新会话列表。");
+    if (!session) run.newProject = this.newProject;
+    return run;
+  }
+
+  adopt(run: LocalCodex) {
+    if (!run.selected) return;
+    this.selected = run.selected;
+    this.threads.set(run.selected.id, run.selected);
+    this.newProject = undefined;
+    this.readVersion++;
+    this.lastRead = undefined;
   }
 
   get selectedSession() { return this.selected?.id; }
@@ -345,18 +369,8 @@ export class LocalCodex {
 
   async follow(task: Task): Promise<Task | undefined> {
     if (!task.queue) return;
-    // After a long outage, check persisted history once before expiring a task.
-    const expired = Date.now() - task.queue.since > 3600000;
-    const next = await this.pollTask(task, task.queue).catch(error => {
-      if (!expired) throw error;
-      return undefined;
-    });
-    if (!expired || (next && !next.queue)) return next;
-    const result = next ?? task;
-    const stopped: Task = { ...result, status: "interrupted",
-      text: result.text + "\n跟踪已超时，桌面队列可能仍在执行。请先查看电脑端。" };
-    delete stopped.queue;
-    return stopped;
+    // Elapsed time is never evidence of completion.
+    return this.pollTask(task, task.queue);
   }
 
   private async pollTask(task: Task, queue: NonNullable<Task["queue"]>): Promise<Task | undefined> {
@@ -390,6 +404,10 @@ export class LocalCodex {
 
   async switch(revision: string, key?: string) {
     if (this.busy || this.forms.busy || (await this.view()).revision !== revision) throw new Error("会话状态已变化。");
+    return this.select(key);
+  }
+
+  async select(key?: string) {
     const project = key?.startsWith("project:") ? await this.checkedProject(key) : undefined;
     if (key && !project && !this.threads.has(key)) throw new Error("会话列表已过期。");
     this.selected = key && !project ? this.threads.get(key) : undefined;
@@ -472,6 +490,7 @@ export class LocalCodex {
         if (!(error instanceof ActiveWriterError) || !previous) throw error;
         if ((await this.view(true)).revision !== revision) throw new Error("桌面会话已更新，请核对后再发送。");
         options.signal?.throwIfAborted();
+        options.onSubmitting?.();
         await this.rpc.enqueue(previous.id, prompt);
         return { text: "已加入桌面 Codex 队列，等待原会话接收。请勿重复发送。", metadata: { status: "queued", after } };
       }
@@ -490,11 +509,10 @@ export class LocalCodex {
       this.onView?.(this.activeView());
       const entries = new Map<string, string>();
       const cards = new Set<string>();
-      let lastUpdate = 0;
+      let lastUpdate = 0, retries = 0;
       return await new Promise<BridgeResponse>((done, fail) => {
-        const timer = setTimeout(() => fail(new Error("已到同步上限，请检查电脑上的会话。")), 3600000);
-        const finish = (result: BridgeResponse) => { clearTimeout(timer); done(result); };
-        const failed = (error: Error) => { clearTimeout(timer); fail(error); };
+        const finish = done;
+        const failed = fail;
         writer.onExit = () => failed(new Error("Codex 本地连接已断开。"));
         writer.onEvent = ({ method, params: p, id }) => {
           if (id !== undefined) {
@@ -513,8 +531,23 @@ export class LocalCodex {
             this.asking = undefined;
             this.showQuestion();
           }
-          if (method === "turn/started" && p.turn && !this.turnId) this.turnId = p.turn.id;
+          if (method === "turn/started" && p.turn && !this.turnId) {
+            this.turnId = p.turn.id;
+            this.onView?.(this.activeView());
+          }
           if (this.turnId && (p.turnId ?? p.turn?.id ?? this.turnId) !== this.turnId) return;
+          if (method === "error" && p.willRetry === true && p.turnId === this.turnId && !this.asking) {
+            // Retry metadata is transient. Never include raw network errors in a
+            // forwarded message, nor a retry label in the final transcript.
+            const notice = "Codex 连接中断，正在重试（第 " + (++retries) + " 次）";
+            const prior = sanitize([...entries].filter(([key]) => !cards.has(key)).map(([, value]) => value).join("\n\n"));
+            const display = [prior, "› " + notice].filter(Boolean).join("\n\n").slice(-120000);
+            this.active = { ...this.active, text: display };
+            this.onView?.(this.activeView());
+            void options.onProgress?.({ phase: "working", text: notice, display });
+            lastUpdate = 0;
+            return;
+          }
           const asyncItem = p.item?.delivery === "async" && (method === "item/started" || method === "item/completed");
           if ((method === "item/started" || method === "item/completed") && p.item &&
               (p.item.delivery === "async" || p.item.type === "userMessage")) {
@@ -548,11 +581,13 @@ export class LocalCodex {
           if (this.asking || (asyncItem && p.item && cards.has(p.item.id))) return;
           void options.onProgress?.({ phase: "working", text: "执行中", display: text });
         };
+        options.onSubmitting?.();
         writer.call<{turn: Turn}>("turn/start", { threadId: thread.id, input: [{ type: "text", text: prompt, text_elements: [] }] })
           .then(({ turn }) => {
             if (this.writer !== writer || !this.active) return;
             this.turnId = turn.id;
             this.active.stop = true;
+            this.onView?.(this.activeView());
           }, failed);
       });
     } finally {

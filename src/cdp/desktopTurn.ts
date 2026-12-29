@@ -230,11 +230,15 @@ export async function watchDesktopTurn(
   maxMs: number, options?: SendPromptOptions
 ): Promise<{text: string; turnId?: string; status: "delivered" | "stopped" | "interrupted"} | null> {
   const tracker = new TurnTracker(baseline, prompt);
-  const deadline = Date.now() + maxMs;
+  const deadline = maxMs > 0 ? Date.now() + maxMs : Infinity;
+  let lastReadable = Date.now();
   while (Date.now() < deadline) {
     if (options?.signal?.aborted) return { text: "已取消等待，队列将继续处理。", status: "interrupted" };
     const turn = await read();
+    if (!turn && Date.now() - lastReadable > 30000)
+      return { text: tracker.timeout() || "窗口持续不可读，跟踪已中断，请核对电脑端。", status: "interrupted" };
     if (turn) {
+      lastReadable = Date.now();
       const update = tracker.observe(turn, Date.now());
       if (update.progress && options?.onProgress) {
         try { await options.onProgress(update.progress); }

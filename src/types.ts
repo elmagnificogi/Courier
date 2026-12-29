@@ -23,6 +23,8 @@ export interface AgentProgressEvent {
 }
 
 export interface SendPromptOptions {
+  /** Called only when the adapter is about to hand off to the IDE. */
+  onSubmitting?: () => void;
   onResult?: (response: BridgeResponse) => void;
   beforeSubmit?: (client: import("./cdp/BaseCdpClient").ClientDomains) => Promise<void>;
   preferAttachmentComposer?: boolean;

@@ -161,6 +161,7 @@ export class Desktop {
       await this.read(client => this.verify(client, revision));
       return this.agent.sendPrompt(prompt, { ...options, beforeSubmit: async client => {
         await this.verify(client, revision);
+        options.onSubmitting?.();
       }});
     });
   }

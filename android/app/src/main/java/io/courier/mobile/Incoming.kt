@@ -1,0 +1,106 @@
+package io.courier.mobile
+
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import androidx.compose.foundation.*
+import androidx.compose.foundation.layout.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.*
+import java.util.UUID
+
+internal data class Incoming(val text: String, val files: List<Uri>, val choose: Boolean = true,
+    val id: String = UUID.randomUUID().toString())
+
+@Suppress("DEPRECATION")
+internal fun readShare(context: Context, intent: Intent): Incoming {
+    val text = intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()?.trim().orEmpty()
+    val streams = if (intent.action == Intent.ACTION_SEND_MULTIPLE)
+        intent.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM).orEmpty()
+    else listOfNotNull(intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM))
+    val files = streams.ifEmpty {
+        intent.clipData?.let { data ->
+            require(data.itemCount <= 8)
+            (0 until data.itemCount).mapNotNull { data.getItemAt(it).uri }
+        }.orEmpty()
+    }.distinct()
+    require(text.length <= 16000 && files.size <= 8 && (files.isNotEmpty() || text.isNotBlank()))
+    for (uri in files) {
+        require(uri.scheme == "content" && !uri.authority.isNullOrBlank())
+        val provider = context.packageManager.resolveContentProvider(uri.authority!!, 0)
+        require(provider?.applicationInfo?.uid != context.applicationInfo.uid && uri.authority != context.packageName + ".updates")
+    }
+    return Incoming(text, files)
+}
+
+@Composable
+internal fun ShareTarget(app: CourierApp, share: Incoming) {
+    AlertDialog(onDismissRequest = { app.incoming = null }, title = { Text("分享到 Courier") }, text = {
+        Column(Modifier.verticalScroll(rememberScrollState())) {
+            Text(share.text.take(150))
+            if (share.files.isNotEmpty()) Label("附件 · " + share.files.size)
+            Label("选择电脑和窗口，进入后还可以切换会话。确认前不会上传。")
+            if (app.pcs.values.none { pc -> pc.windows.any { pc.live(it.target) } }) Label("等待电脑上线…")
+            for (pc in app.settings.ordered(app.pcs.values)) {
+                val pin = pc.endpoint.pin
+                for (window in pc.windows) {
+                    val turn = pc.turns[window.target] ?: continue
+                    TextButton({
+                        app.incoming = share.copy(choose = false)
+                        app.destination = Destination(pin, window.target, turn.draftScope)
+                    }, enabled = pc.live(window.target)) {
+                        Text(pc.endpoint.name + " · " + window.ide + " · " + turn.title)
+                    }
+                }
+            }
+        }
+    }, confirmButton = { TextButton({ app.incoming = null }) { Text("取消分享") } })
+}
+
+@Composable
+internal fun ImportShare(app: CourierApp, pc: Pc, turn: Turn, share: Incoming, draftId: String, enabled: Boolean) {
+    val scope = rememberCoroutineScope()
+    var uploading by remember { mutableStateOf(false) }
+    var progress by remember { mutableStateOf("") }
+    val pin = pc.endpoint.pin
+    val available = enabled && (share.files.isEmpty() || "files" in pc.features)
+    Column(Modifier.fillMaxWidth().background(mint).padding(horizontal = 16.dp, vertical = 6.dp)) {
+        Label(progress.ifBlank { "分享至 " + pc.endpoint.name + " · " + turn.title + "  附件 " + share.files.size })
+        if (share.text.isNotEmpty()) Text(share.text.take(100), maxLines = 2)
+        Row(Modifier.horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) {
+            TextButton({
+                uploading = true
+                scope.launch {
+                    try {
+                        val pieces = mutableListOf(share.text)
+                        for (uri in share.files) {
+                            val id = UUID.randomUUID().toString()
+                            try {
+                                val path = app.upload(pin, uri, id) { progress = it }
+                                val image = app.contentResolver.getType(uri)?.startsWith("image/") == true
+                                pieces.add((if (image) "请分析图片" else "请查看文件") + "「" + path + "」")
+                            } catch (e: Exception) {
+                                if (app.pcs[pin]?.online == true) app.send(pin, obj("type" to "file", "op" to "cancel", "id" to id))
+                                throw e
+                            }
+                        }
+                        val prior = app.drafts[draftId]
+                        val result = (listOf(prior.text) + pieces).filter { it.isNotBlank() }.joinToString("\n")
+                        check(prior.ticket.isEmpty() && result.length <= 16000)
+                        check(app.drafts.put(draftId, Draft(result, if (prior.text.isBlank()) turn.revision else prior.revision), true))
+                        if (app.incoming == share) app.incoming = null
+                    } catch (e: Exception) {
+                        currentCoroutineContext().ensureActive()
+                        progress = "导入未完成，请检查文件权限、连接或草稿长度。"
+                    } finally { uploading = false }
+                }
+            }, enabled = available && !uploading) { Text(if (share.files.isEmpty()) "加入草稿" else "上传并加入草稿") }
+            TextButton({ app.incoming = share.copy(choose = true) }, enabled = !uploading) { Text("换电脑") }
+            TextButton({ app.incoming = null }, enabled = !uploading) { Text("取消") }
+        }
+    }
+}

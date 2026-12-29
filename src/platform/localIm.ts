@@ -318,10 +318,15 @@ export class LocalChat {
         task.text = result.text;
         task.queue = queueBoundary(result, prompt);
         await options.onProgress?.({ phase: "working", text: task.text });
+        let readFailures = 0;
         while (task.queue) {
           await delay(1500, undefined, { signal: options.signal });
-          const next = await this.agent.follow(task).catch(() => {
-            if (task.queue && Date.now() - task.queue.since >= 3600000) throw new Error("桌面队列跟踪超时，请在电脑端核对结果。");
+          const next = await this.agent.follow(task).then(result => {
+            readFailures = 0;
+            return result;
+          }).catch(() => {
+            if (++readFailures >= 20) throw new Error("连续无法读取桌面队列，跟踪已中断。请核对原会话，避免重复发送。");
+            return undefined;
           });
           if (!next) continue;
           if (!next.queue) return { text: next.text, metadata: { status: next.status } };

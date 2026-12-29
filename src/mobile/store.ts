@@ -29,10 +29,22 @@ export interface Task {
   text: string;
   status: TaskStatus;
   startedAt?: number;
+  awaitingReceipt?: boolean;
+  failure?: "delivery" | "unconfirmed" | "execution";
+  liveForm?: boolean;
+  cursorProject?: string;
+  artifacts?: Array<{ name: string; key: string; size: number; at: number }>;
   turnId?: string;
   revision?: string;
   queue?: { since: number; after: string; digest: string; turn?: string; missingSince?: number };
   at: number;
+}
+
+export function recoveryTask(task: Task): Task | undefined {
+  if (!task.session || !task.turnId) return;
+  if (task.target === "codex:local") return { ...task, status: "tracking", awaitingReceipt: false, liveForm: false,
+    queue: { turn: task.turnId, after: "", digest: "", since: task.startedAt ?? task.at } };
+  if (task.cursorProject) return { ...task, status: "tracking", awaitingReceipt: false, liveForm: false };
 }
 
 export class MobileStore {
@@ -163,7 +175,10 @@ export class MobileStore {
 
   interrupt() {
     for (const task of this.history()) {
-      if (task.status === "running") this.save({ ...task, status: "interrupted" });
+      if (task.status === "running" || (task.status === "question" && task.awaitingReceipt === false && task.liveForm)) {
+        const resume = recoveryTask(task);
+        this.save(resume ?? { ...task, status: "interrupted", awaitingReceipt: false });
+      }
       // Legacy releases inferred questions from punctuation. Real forms are
       // restored from the desktop's live view, never from that heuristic.
       if (task.status === "question" && !task.turnId && !task.revision && !task.queue)
