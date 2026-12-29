@@ -4,6 +4,7 @@ Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 [System.Windows.Forms.Application]::EnableVisualStyles()
 $root = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 Set-Location -LiteralPath $root
+. (Join-Path $PSScriptRoot "watch-control.ps1")
 $version = (Get-Content -LiteralPath "package.json" -Encoding UTF8 -Raw | ConvertFrom-Json).version
 $launcher = Join-Path $PSScriptRoot "start-courier.ps1"
 $node = $env:COURIER_NODE
@@ -66,6 +67,16 @@ function Start-CourierService {
   Start-Process -FilePath "powershell.exe" -WindowStyle Hidden -WorkingDirectory $root -ArgumentList ('-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + $launcher + '"')
 }
 function Stop-CourierService {
+  $watch = Get-CourierWatch
+  if ($watch) {
+    $health = Get-CourierStatus
+    if (!$health -and $watch.state -eq "running") { throw "暂时无法核对任务状态，请稍后再试。" }
+    if ($health -and ($health.busy -ne $false -or (Invoke-MobileCommand "tray-list" | ConvertFrom-Json).active -gt 0)) {
+      throw "服务忙或仍有任务，请稍后重试。"
+    }
+    if (!(Stop-CourierWatch)) { throw "看护进程已退出，请刷新托盘菜单。" }
+    return
+  }
   # Never stop a process identified only by port, name, or a stale pid file.
   $record = Get-Content -LiteralPath "tmp\courier-service.json" -Raw | ConvertFrom-Json
   $ownerId = [int]$record.pid
@@ -178,10 +189,11 @@ function Update-DeviceMenu {
 }
 function Update-CourierMenu {
   $health = Get-CourierStatus
-  $status.Text = if (!$health) { "服务未连接" } elseif ($health.busy) { "服务运行中 · 有任务" } else { "服务运行中 · 端口 $port" }
+  $watching = [bool](Get-CourierWatch)
+  $status.Text = if (!$health -and $watching) { "看护中 · 等待服务启动" } elseif (!$health) { "服务未连接" } elseif ($health.busy) { "服务运行中 · 有任务" } else { "服务运行中 · 端口 $port" }
   $icon.Text = "Courier $version · $($status.Text)"
-  $startItem.Enabled = !$health
-  $restart.Enabled = $stopItem.Enabled = ($health -and $health.busy -eq $false)
+  $startItem.Enabled = !$health -and !$watching
+  $restart.Enabled = $stopItem.Enabled = ($health -and $health.busy -eq $false) -or (!$health -and $watching)
   $pairItem.Enabled = [bool]$health
 }
 $mutex = [Threading.Mutex]::new($false,("Local\CourierTray-" + $root.ToLowerInvariant().Replace('\','_')))

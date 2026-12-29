@@ -24,6 +24,7 @@ internal object SnapshotCodec {
                 turns.put(obj("target" to t.target, "title" to t.title, "session" to t.session, "revision" to "",
                     "prompt" to t.prompt, "text" to t.text, "question" to t.question, "choices" to JSONArray(),
                     "busy" to false, "stop" to false, "submit" to false, "readOnly" to true,
+                    "cursorApproval" to t.cursorApproval, "codexApproval" to t.codexApproval,
                     "images" to JSONArray(t.images), "turnId" to t.turnId, "startedAt" to t.startedAt, "finishedAt" to t.finishedAt, "projectKey" to t.projectKey))
             }
         }
@@ -36,6 +37,8 @@ internal object SnapshotCodec {
                 "at" to t.at, "seq" to t.seq, "turnId" to t.turnId, "images" to JSONArray(t.images),
                 "artifacts" to JSONArray(t.artifacts.map { obj("name" to it.name, "size" to it.size, "at" to it.at, "key" to it.key) }))
             if (t.waitingForDesktop) row.put("waitingForDesktop", true)
+            if (t.cursorApproval) row.put("cursorApproval", true)
+            if (t.codexApproval) row.put("codexApproval", true)
             val size = row.toString().toByteArray().size + 1
             if (size > remaining) continue
             remaining -= size

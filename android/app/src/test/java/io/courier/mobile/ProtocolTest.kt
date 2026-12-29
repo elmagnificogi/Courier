@@ -52,6 +52,167 @@ class ProtocolTest {
         assertFalse(turn.copy(readOnly = true).canAnswer)
         assertFalse(Task("a", turn.target, "one", "test", "test", "旧消息", "running", 42).showsCurrentTurn(turn))
     }
+    private fun questionPc(turn: Turn) = Pc(endpoint, online = true, synced = setOf(turn.target),
+        windows = listOf(Window(turn.target, "test", turn.title)), turns = mapOf(turn.target to turn))
+
+    @Test fun cursorApprovalIsOnlyAStatusNotice() {
+        val row = obj("target" to "cursor:uia-one", "title" to "test", "session" to "s", "turnId" to "round",
+            "revision" to pin, "prompt" to "", "text" to "", "question" to "旧问题", "cursorApproval" to true,
+            "busy" to true, "stop" to true, "submit" to true, "freeform" to true,
+            "choices" to org.json.JSONArray(listOf("旧选项")), "selected" to org.json.JSONArray(listOf(0)))
+        val turn = Turn.read(row)
+        val pc = questionPc(turn)
+        assertTrue(turn.cursorApproval && turn.choices.isEmpty() && !turn.stop && !turn.submit)
+        assertFalse(turn.canAnswer || turn.canWriteAnswer || turn.canQuickReply || turn.canQuickSubmit)
+        assertNull(pc.composerAction(turn, false, null))
+        assertNull(AnswerTarget(pin, turn, null).control(pc, "已失效"))
+        assertEquals("Cursor 等待终端审批，打开会话核对。", turn.question)
+        assertEquals("Cursor 待审批", pc.activity(turn).label)
+        assertTrue(pc.activity(turn).pending)
+        val task = Task.read(row.put("id", "t").put("status", "question").put("at", 1))
+        assertEquals("Cursor 待审批", task.statusLabel)
+        assertTrue(task.unfinished)
+        assertEquals(turn.question, task.text)
+        assertFalse(Task.read(row.put("status", "done")).cursorApproval)
+        assertTrue(Turn.read(row.put("cursorApproval", false)).canAnswer)
+    }
+
+    private val cursorNotice = Turn("cursor:uia-one", "test", "s", pin, "", "", true, false,
+        Approval.Cursor.notice, emptyList(), false, turnId = "round", cursorApproval = true)
+    private fun reviewPc(turn: Turn = cursorNotice) = questionPc(turn).copy(features = setOf("cursorReview"))
+    private fun inspected(target: ReviewTarget, requestId: String = "i") = CommandReview.read(target,
+        obj("type" to "cursorReviewResult", "id" to requestId, "challenge" to "c".repeat(64),
+            "command" to "  first line\nsecond line ", "cwd" to "Cursor 默认目录（工作区 A）"), requestId, 100L)!!
+
+    @Test fun cursorReviewRequiresFreshLiveNoticeAndIsNeverAQuickAnswer() {
+        val pc = reviewPc()
+        val target = ReviewTarget.current(pc, cursorNotice.target)!!
+        assertFalse(cursorNotice.canAnswer || cursorNotice.canQuickReply || cursorNotice.canQuickSubmit)
+        for (other in listOf(pc.copy(features = emptySet()), pc.copy(online = false), pc.copy(synced = emptySet()),
+            reviewPc(cursorNotice.copy(cursorApproval = false)), reviewPc(cursorNotice.copy(readOnly = true)),
+            reviewPc(cursorNotice.copy(minimized = true)), reviewPc(cursorNotice.copy(busy = false)),
+            reviewPc(cursorNotice.copy(codexApproval = true)), reviewPc(cursorNotice.copy(turnId = "")))) {
+            assertNull(ReviewTarget.current(other, cursorNotice.target))
+        }
+        for (other in listOf(pc.copy(lastOnline = 123L), reviewPc(cursorNotice.copy(session = "b")),
+            reviewPc(cursorNotice.copy(turnId = "next")), reviewPc(cursorNotice.copy(revision = "b".repeat(64))),
+            reviewPc(cursorNotice.copy(state = "running")))) {
+            val card = inspected(target)
+            assertNull(card.confirm(ReviewTarget.current(other, target.target), ReviewChoice.AllowOnce, 101))
+            assertNull(card.confirm(target, ReviewChoice.AllowOnce, 102))
+        }
+        assertNull(inspected(target).confirm(target, ReviewChoice.Deny, 30100))
+    }
+
+    @Test fun reviewIsReadExplicitlyAndOneDecisionConsumesIt() {
+        val target = ReviewTarget.current(reviewPc(), cursorNotice.target)!!
+        for (choice in ReviewChoice.entries) {
+            val read = target.message("inspect")
+            assertEquals("cursorReview", read.getString("type"))
+            assertEquals("inspect", read.getString("action"))
+            assertFalse(read.has("challenge") || read.has("confirm"))
+            val card = inspected(target, read.getString("id"))
+            assertEquals("  first line\nsecond line ", card.command)
+            assertEquals("Cursor 默认目录（工作区 A）", card.cwd)
+            val result = card.confirm(target, choice, 30099)!!
+            assertNotEquals(read.getString("id"), result.getString("id"))
+            assertEquals(choice.action, result.getString("action"))
+            assertTrue(result.getBoolean("confirm"))
+            assertEquals("c".repeat(64), result.getString("challenge"))
+            assertFalse(result.has("command") || result.has("cwd") || result.has("reply"))
+            assertNull(card.confirm(target, ReviewChoice.Deny, 30099))
+        }
+        val reply = obj("type" to "cursorReviewResult", "id" to "i", "command" to "text", "cwd" to "dir")
+        assertNull(CommandReview.read(target, reply, "i", 100))
+        assertNull(CommandReview.read(target, reply.put("challenge", pin), "other", 100))
+        assertNull(CommandReview.read(target, reply.put("command", "a\u202eb"), "i", 100))
+        assertEquals("此手机未开通 Cursor 审批。", CommandReview.error("此手机未开通 Cursor 审批。"))
+        assertFalse(CommandReview.error("unexpected value").contains("unexpected"))
+    }
+
+    @Test fun codexApprovalSuppressesStaleChoicesAndAllReplyPathsEvenWithBlankQuestion() {
+        val row = obj("target" to "codex:local", "title" to "test", "session" to "s", "turnId" to "round",
+            "revision" to pin, "prompt" to "", "text" to "旧内容", "question" to "", "codexApproval" to true,
+            "questionHint" to "旧提示", "asyncQuestion" to true, "questionHidden" to true,
+            "busy" to true, "stop" to true, "submit" to true, "freeform" to true,
+            "choices" to org.json.JSONArray(listOf("旧选项")), "selected" to org.json.JSONArray(listOf(0)))
+        val turn = Turn.read(row)
+        val pc = questionPc(turn).copy(features = setOf("outbox", "steer"))
+        assertTrue(turn.codexApproval && !turn.cursorApproval)
+        assertEquals("Codex 正在等待审批，请在电脑上查看。", turn.question)
+        assertEquals("Codex 待审批", pc.activity(turn).label)
+        assertTrue(turn.text.isEmpty() && turn.questionHint.isEmpty() && turn.choices.isEmpty())
+        assertFalse(turn.asyncQuestion || turn.questionHidden || turn.stop || turn.submit || turn.freeform)
+        assertFalse(turn.canAnswer || turn.canWriteAnswer || turn.canQuickReply || turn.canQuickSubmit)
+        assertNull(AnswerTarget(pin, turn, null).control(pc, "旧回答"))
+        assertNull(pc.composerAction(turn, true, null))
+        assertFalse(pc.canQueue(turn, false, null))
+        val task = Task.read(row.put("id", "t").put("status", "question").put("at", 1))
+        assertTrue(task.codexApproval && task.unfinished)
+        assertEquals("Codex 待审批", task.statusLabel)
+        assertEquals(turn.question, task.text)
+        assertFalse(Task.read(row.put("status", "done")).codexApproval)
+        assertTrue(Turn.read(row.put("codexApproval", false).put("question", "请回答").put("questionHidden", false)).canWriteAnswer)
+    }
+
+    @Test fun approvalNoticeMatchesTaskAndViewForOnlyOneTurn() {
+        val dest = Destination(pin, "cursor:uia-one", "s", "t")
+        val item = InboxItem(dest, "Cursor", "approval", "round")
+        assertTrue(item.sameApproval(dest.copy(task = "turn:round"), "round"))
+        assertTrue(item.copy(status = Approval.Codex.status).sameApproval(dest, "round"))
+        assertFalse(item.sameApproval(dest, "another"))
+        assertFalse(item.sameApproval(dest.copy(session = "other"), "round"))
+        assertFalse(item.copy(status = "question").sameApproval(dest, "round"))
+    }
+
+    @Test fun singleAndSequentialRepliesDoNotSendGroup() {
+        val cursor = Turn("cursor:uia-one", "test", "s", pin, "", "", true, false,
+            "输入路径", emptyList(), false, freeform = true)
+        val codex = cursor.copy(target = "codex:local", freeform = false)
+        for (turn in listOf(cursor, codex, codex.copy(asyncQuestion = true), cursor.copy(target = "codex:debug"),
+            cursor.copy(target = "cursor:debug"))) {
+            assertTrue(turn.canQuickReply)
+            val form = AnswerTarget(pin, turn, null)
+            val message = form.control(questionPc(turn), "  自定义方案  ")!!
+            assertEquals(-3, message.getInt("index"))
+            assertEquals("自定义方案", message.getString("reply"))
+            assertFalse(message.has("group"))
+            assertNull(AnswerTarget(pin, turn, 1).control(questionPc(turn), "误投"))
+            assertNull(form.control(questionPc(turn), "  "))
+            assertNull(form.control(questionPc(turn), "a".repeat(16001)))
+        }
+        assertFalse(cursor.copy(freeform = false).canQuickReply)
+        assertFalse(cursor.canQuickSubmit)
+        val answered = cursor.copy(customAnswered = listOf(1), submit = true)
+        assertTrue(answered.canQuickSubmit)
+        assertFalse(answered.copy(readOnly = true).canQuickSubmit)
+    }
+
+    @Test fun groupedCursorReplyIsBoundToItsOriginalQuestion() {
+        val turn = Turn.read(obj("target" to "cursor:uia-test", "session" to "one", "revision" to pin,
+            "turnId" to "turn", "title" to "demo", "prompt" to "", "text" to "", "question" to "两题",
+            "choices" to org.json.JSONArray(), "freeform" to true, "freeformGroup" to 1,
+            "freeformGroups" to org.json.JSONArray(listOf(1, 3)), "customAnswered" to org.json.JSONArray(listOf(3)),
+            "busy" to true, "stop" to false, "submit" to false))
+        assertEquals(1, turn.freeformGroup)
+        assertEquals(listOf(1, 3), turn.customTargets)
+        assertFalse(turn.canQuickReply)
+        assertFalse(turn.canQuickSubmit)
+        assertTrue(turn.copy(submit = true).canQuickSubmit)
+        val form = AnswerTarget(pin, turn, 3)
+        val message = form.control(questionPc(turn.copy(freeform = false)), "方案")!!
+        assertEquals(3, message.getInt("group"))
+        assertEquals(pin, message.getString("revision"))
+        assertNull(AnswerTarget(pin, turn, 2).control(questionPc(turn), "错题"))
+        assertNull(AnswerTarget(pin, turn, null).control(questionPc(turn), "缺少题号"))
+        assertNull(form.control(questionPc(turn).copy(online = false), "离线"))
+        for (changed in listOf(turn.copy(readOnly = true), turn.copy(minimized = true),
+            turn.copy(session = "two"), turn.copy(turnId = "other"), turn.copy(revision = "new"),
+            turn.copy(freeformGroups = listOf(1)), turn.copy(question = ""))) {
+            assertNull(form.control(questionPc(changed), "过期"))
+        }
+    }
+
     @Test fun pairing() {
         val token = "b".repeat(64)
         val qr = endpoint.saved().put("v", 1).put("token", token)

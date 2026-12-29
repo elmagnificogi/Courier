@@ -28,7 +28,7 @@ internal enum class ComposerAction(val label: String) {
 }
 
 internal fun Pc.composerAction(turn: Turn?, idle: Boolean, lane: JobLane?): ComposerAction? = when {
-    turn == null || !live(turn.target) || turn.readOnly -> null
+    turn == null || !live(turn.target) || turn.readOnly || turn.approval != null -> null
     turn.canWriteAnswer -> ComposerAction.Answer
     turn.question.isNotBlank() || turn.questionHidden -> null
     idle && !turn.busy && turn.state != "running" && lane == null -> ComposerAction.Send

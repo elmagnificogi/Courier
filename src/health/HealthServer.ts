@@ -186,6 +186,9 @@ export function startHealthServer(mobileIdle?: () => boolean): void {
           pid: process.pid, started: Date.now()-process.uptime()*1000, port: config.port
         }));
       } catch { logger.warn("无法记录托盘服务状态"); }
+      const address = server.address();
+      if (process.connected && process.send && address && typeof address !== "string")
+        process.send({ type: "listening", port: address.port });
     }
     logger.info({ port: config.port }, "Health/API endpoint started");
   });

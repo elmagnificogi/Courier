@@ -45,6 +45,7 @@ partial class CursorWindow {
     [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern int GetClassName(IntPtr w,StringBuilder s,int len);
 
     public class Request {
+        public Review review {get;set;}
         public string op {get;set;}
         public string target {get;set;}
         public string expected {get;set;}
@@ -52,6 +53,11 @@ partial class CursorWindow {
         public string stoppedPrompt {get;set;}
         public int index {get;set;}
         [ScriptIgnore] public bool submitAttempted;
+    }
+    public class Review {
+        public string commandHash {get;set;}
+        public string key {get;set;}
+        public string action {get;set;}
     }
     class Fault:Exception { public Fault(string text):base(text){} }
     class DesktopRequired:Fault {
@@ -149,43 +155,126 @@ partial class CursorWindow {
         return root.GetUpdatedCache(cache);
     }
     class Frame {
+        public string reviewKey;
+        [ScriptIgnore] public E allowOnce,skipOnce;
         public string stamp="",tab="",tabId="",prompt="",question="",hint="",text="",messageKey="",editorKey="";
+        public string formState="";
         [ScriptIgnore] public string context="";
         public bool busy,stop,submit,freeform,minimized,available,keyboardAvailable;
         public string[] choices=new string[0];
         public int[] selected=new int[0];
         public object[] tabs=new object[0];
         [ScriptIgnore] public E[] options=new E[0],tabNodes=new E[0];
-        [ScriptIgnore] public E ok,other,editor,run,halt,create;
+        public int[] freeformGroups,customAnswered=new int[0];
+        public int freeformGroup;
+        [ScriptIgnore] public string formKey="";
+        [ScriptIgnore] public string[] answers=new string[0];
+        [ScriptIgnore] public E[] fields=new E[0];
+        [ScriptIgnore] public E ok,editor,run,halt,create;
     }
-    static bool Selected(E e) {
+    static bool Selected(E e) {return Selected(e,true);}
+    static bool Selected(E e,bool allowActive) {
         var p=Pattern<SelectionItemPattern>(e,SelectionItemPattern.Pattern);
         if(p!=null&&p.Current.IsSelected)return true;
         var t=Pattern<TogglePattern>(e,TogglePattern.Pattern);
-        return (t!=null&&t.Current.ToggleState==ToggleState.On)||Has(e,"selected")||Has(e,"active")||
+        return (t!=null&&t.Current.ToggleState==ToggleState.On)||Has(e,"selected")||(allowActive&&Has(e,"active"))||
             Has(e,Form+"-option-selected")||Has(e,"checked")||Walk(e).Any(n=>Has(n,Form+"-option-letter-selected"));
     }
+    static string Caption(E node) {
+        var text=Read(node);
+        return text.Length>0?text:Name(node);
+    }
     static void Questionnaire(Frame f,E form) {
-        var box=Only(Shown(form).Where(x=>Has(x,Form+"-scroll-container")));
-        var rows=Walk(box).ToList();
-        var first=rows.FindIndex(x=>Has(x,Form+"-question-number"));
-        var last=rows.FindIndex(x=>Has(x,Form+"-option"));
+        // Include scrolled-out questions. Only the active questionnaire may supply controls.
+        var rows=Walk(form).ToList();
         f.busy=true;
-        f.hint="正在读取 Cursor 原生提问…";
-        if(first<0||last<=first||rows.Count(x=>Has(x,Form+"-question-number"))!=1)return;
-        var number=Walk(rows[first]).ToList();
-        var title=string.Join(" ",rows.Skip(first+1).Take(last-first-1)
-            .Where(x=>x.Cached.ControlType==ControlType.Text&&!number.Contains(x)).Select(Name)).Trim();
-        var presets=rows.Where(x=>Has(x,Form+"-option")&&!Has(x,Form+"-option-freeform")).ToArray();
-        var labels=presets.Select(Read).ToArray();
-        var free=Only(rows.Where(x=>Has(x,Form+"-freeform-input")&&x.Cached.ControlType==ControlType.Edit));
-        if(title.Length==0||title.Length>4000||labels.Length>50||labels.Any(x=>x.Length==0||x.Length>4000)||
-           (labels.Length==0&&free==null))return;
-        f.options=presets;f.choices=labels;f.question=title;f.other=free;
-        f.freeform=free!=null;f.selected=Enumerable.Range(0,presets.Length).Where(i=>Selected(presets[i])).ToArray();
-        f.ok=Only(Shown(form).Where(x=>Has(x,"composer-run-button")&&Regex.IsMatch(Read(x),@"^(Continue|Next|Submit|继续|下一步|提交)(\s|$)",RegexOptions.IgnoreCase)));
-        f.submit=f.ok!=null;
-        f.hint=f.submit?"选择后点「提交选择」，由 Cursor 继续。":"在 Cursor 中选择一项。";
+        f.hint="未能识别完整的 Cursor 问卷，正在重新读取。";
+        var starts=Enumerable.Range(0,rows.Count).Where(i=>Has(rows[i],Form+"-question-number")).ToArray();
+        f.formState="groups="+starts.Length+" options="+rows.Count(x=>Has(x,Form+"-option"))+
+            " other="+rows.Count(x=>Has(x,Form+"-option-freeform"))+" buttons="+rows.Count(x=>Has(x,"composer-run-button"));
+        if(starts.Length==0||starts.Length>50||rows.Take(starts[0]).Any(x=>Has(x,Form+"-option")))return;
+        var multi=starts.Length>1;
+        var fields=new E[starts.Length];
+        var answers=new string[starts.Length];
+        var writable=new List<int>();
+        var custom=new List<int>();
+        int firstMissing=0;
+        var titles=new List<string>();
+        var options=new List<E>();
+        var labels=new List<string>();
+        var selected=new List<int>();
+        var complete=true;
+        // Keep labels, accessible nodes and selection indices in the same order.
+        for(var i=0;i<starts.Length;i++){
+            int begin=starts[i],end=i+1<starts.Length?starts[i+1]:rows.Count;
+            var group=rows.GetRange(begin,end-begin);
+            var first=group.FindIndex(x=>Has(x,Form+"-option")||Has(x,Form+"-freeform-input"));
+            if(first<=0){f.formState+=" missing-option";return;}
+            var number=Walk(group[0]).ToList();
+            var title=string.Join(" ",group.Skip(1).Take(first-1)
+                .Where(x=>x.Cached.ControlType==ControlType.Text&&!number.Contains(x)).Select(Name)).Trim();
+            if(title.Length==0){f.formState+=" missing-title";return;}
+            titles.Add(multi?(i+1)+". "+title:title);
+            var items=group.Where(x=>Has(x,Form+"-option")).ToArray();
+            var presets=items.Where(x=>!Has(x,Form+"-option-freeform")&&!Walk(x).Any(n=>Has(n,Form+"-freeform-input"))).ToArray();
+            var others=items.Except(presets).ToArray();
+            var free=Only(group.Where(x=>Has(x,Form+"-freeform-input")).SelectMany(Walk)
+                .Where(x=>x.Cached.ControlType==ControlType.Edit).Distinct());
+            if(others.Length>1||free!=null&&others.Length==1&&!Walk(others[0]).Any(x=>Id(x)==Id(free))){
+                f.formState+=" ambiguous-field";return;
+            }
+            var value=free==null?null:Pattern<ValuePattern>(free,ValuePattern.Pattern);
+            var raw=value==null?"":value.Current.Value??"";
+            var marked=others.Any(x=>Selected(x,false)) || (others.Length==0 && free!=null && Selected(free,false));
+            fields[i]=free;
+            if((presets.Length==0&&free==null)||options.Count+presets.Length>50){
+                f.formState+=" unsupported-options";return;
+            }
+            var seen=new HashSet<string>();
+            var offset=options.Count;
+            var answered=false;
+            foreach(var preset in presets){
+                var label=Caption(preset);
+                if(label.Length==0||(multi&&!seen.Add(label))){f.formState+=" ambiguous-label";return;}
+                labels.Add(multi?"第 "+(i+1)+" 题 · "+label:label);
+                if(Selected(preset,false)){selected.Add(options.Count);answered=true;}
+                options.Add(preset);
+            }
+            // Never expose a desktop draft. Only an empty, writable, unique
+            // Other field may be targeted. A blank focused field is not an answer.
+            if(value!=null && !value.Current.IsReadOnly && free.Cached.IsEnabled && raw.Length==0)
+                writable.Add(i+1);
+            bool filled=!string.IsNullOrWhiteSpace(raw) && (marked||presets.Length==0);
+            if(filled)custom.Add(i+1);
+            answered=filled || (answered && !marked);
+            if(!answered&&firstMissing==0)firstMissing=i+1;
+            answers[i]=Hash(Id(free),raw,marked,selected.Where(x=>x>=offset).ToArray());
+            complete&=answered;
+        }
+        var question=string.Join("\n",titles);
+        if(question.Length>4000||labels.Any(x=>x.Length>4000))return;
+        f.options=options.ToArray();f.choices=labels.ToArray();f.question=question;
+        f.fields=fields;f.answers=answers;f.selected=selected.ToArray();f.customAnswered=custom.ToArray();
+        if(multi)f.freeformGroups=writable.ToArray();
+        // Unscoped replies from older phones always use the announced question.
+        f.freeformGroup=!multi&&writable.Contains(1)?1:writable.Contains(firstMissing)?firstMissing:0;
+        f.freeform=f.freeformGroup>0;
+        f.formKey=Hash(Id(form),starts.Select(i=>Id(rows[i])).ToArray(),question,f.choices,f.options.Select(Id).ToArray());
+        f.ok=Only(Shown(form).Where(x=>Has(x,"composer-run-button")&&Regex.IsMatch(Caption(x),@"^(Continue|Next|Submit|继续|下一步|提交(?:选择|答案)?)(\s|$)",RegexOptions.IgnoreCase)));
+        f.submit=f.ok!=null&&complete&&f.ok.Cached.IsEnabled;
+        f.formState+=" ready="+labels.Count+" fields="+fields.Count(x=>x!=null)+" writable="+writable.Count+" submit="+(f.ok!=null?1:0);
+        f.hint=f.submit?"请核对答案后点「提交选择」。":complete?"等待 Cursor 确认。":
+            multi&&f.freeform?"底部输入框回答第 "+firstMissing+" 题。":multi?"请按题号逐题回答。":
+            f.freeform?"可以直接填写自己的方案。":"请选择一项。";
+        if(custom.Count>0)f.hint=(multi?"第 "+string.Join("、",custom)+" 题已自填。":"已填写自定义答案。")+f.hint;
+    }
+    static bool SameReplyTarget(Frame before,Frame next,int slot) {
+        if(slot<0 || slot>=before.fields.Length || !next.available || next.minimized ||
+            before.tabId!=next.tabId || before.prompt!=next.prompt || before.messageKey!=next.messageKey ||
+            before.formKey.Length==0 || before.formKey!=next.formKey || before.fields.Length!=next.fields.Length ||
+            before.fields[slot]==null || Id(before.fields[slot])!=Id(next.fields[slot]))return false;
+        for(int i=0;i<before.answers.Length;i++)if(i!=slot&&before.answers[i]!=next.answers[i])return false;
+        return true;
     }
     // Agents has its own transcript, input and tab strip. Do not collect
     // arbitrary window text, activity groups, tool output or side panels.
@@ -226,6 +315,7 @@ partial class CursorWindow {
         var forms=all.Where(x=>Has(x,Form)).ToArray();
         if(forms.Length==1)Questionnaire(f,forms[0]);
         else if(forms.Length>1||all.Any(x=>Has(x,"has-pending-questionnaire")||Has(x,"glass-questionnaire-tray"))){
+            f.formState="agents forms="+forms.Length;
             f.busy=true;f.hint="请在电脑上处理 Cursor Agents 当前提问。";
         }
         var nodes=log!=null?Walk(log).ToList():all;
@@ -239,11 +329,49 @@ partial class CursorWindow {
         f.text=string.Join("\n\n",blocks);
         if(f.tab.Length==0)f.tab=f.prompt.Length>0?f.prompt.Substring(0,Math.Min(90,f.prompt.Length)):"Cursor Agents";
         f.context=Hash(host.target,f.tabId,Id(input),Id(editor),Id(log),f.tab,Id(f.halt),f.busy,
-            f.question,f.choices,f.selected,f.submit,tabs.Select(Id).ToArray());
+            f.question,f.choices,f.selected,f.submit,tabs.Select(Id).ToArray(),f.formKey,f.answers,f.freeformGroups,f.freeform,Id(f.ok));
         f.stamp=Hash(f.context,f.prompt,f.messageKey);
         return f;
     }
-    static Frame Inspect(Host host) {
+    static string CommandHash(string text) {
+        using(var hash=SHA256.Create()) {
+            var bytes=Encoding.UTF8.GetBytes(text.Replace("\r\n","\n"));
+            return BitConverter.ToString(hash.ComputeHash(bytes)).Replace("-","").ToLowerInvariant();
+        }
+    }
+    // Only the two native per-command controls in the same visible review.
+    // Never infer a decision from generic Run/OK buttons, menu items, or focus.
+    static void TerminalReview(Frame f, E bar, string commandHash) {
+        if(bar==null || !f.available || f.minimized || string.IsNullOrEmpty(f.tabId) ||
+            f.question!="" || f.formState!="" || string.IsNullOrEmpty(commandHash))return;
+        var scope=Shown(bar).ToList();
+        var run=Only(scope.Where(x=>Has(x,"composer-run-button")));
+        var skip=Only(scope.Where(x=>Has(x,"composer-skip-button")));
+        if(run==null||skip==null||run==skip||!run.Cached.IsEnabled||!skip.Cached.IsEnabled||
+           run.Cached.ControlType!=ControlType.Button||skip.Cached.ControlType!=ControlType.Button)return;
+        if(!Regex.IsMatch(Name(run),@"^(Run|Run once|Allow once|运行|仅运行一次|允许一次|仅允许一次)(?:\s*(?:\(?(?:Ctrl\+)?(?:Enter|Return|↵)\)?))?$",RegexOptions.IgnoreCase)||
+           !Regex.IsMatch(Name(skip),@"^(Skip|Deny|Reject|跳过|拒绝)(?:\s*\(?(?:Esc|Escape)\)?)?$",RegexOptions.IgnoreCase))return;
+        var card=scope.LastOrDefault(x=>(Has(x,"virtualized-composer-messages-row")||Has(x,"tool-call-wrapper")||
+            Has(x,"tool-call-layout")||Has(x,"run-command-review-active"))&&
+            Shown(x).Contains(run)&&Shown(x).Contains(skip));
+        if(card==null)return;
+        var nodes=Shown(card).ToList();
+        if(nodes.Any(x=>Has(x,"composer-human-message")||Has(x,"anysphere-markdown-container-root")||
+            Has(x,"allowlist-toggle")&&Selected(x)))return;
+        // No partial, truncated, whitespace-insensitive, or case-insensitive matches.
+        var code=nodes.FirstOrDefault(x=>{
+            if(x==run||x==skip||x.Cached.ControlType==ControlType.Button)return false;
+            if(x.Cached.ControlType==ControlType.Text)return CommandHash(x.Cached.Name??"")==commandHash;
+            var parts=Shown(x).Where(n=>n.Cached.ControlType==ControlType.Text).Select(n=>n.Cached.Name??"").ToArray();
+            return parts.Length>1 && (CommandHash(string.Concat(parts))==commandHash ||
+                CommandHash(string.Join("\n",parts))==commandHash);
+        });
+        if(code==null)return;
+        f.reviewKey=Hash(f.stamp,commandHash,Id(card),Id(code),Id(run),Id(skip),Name(run),Name(skip));
+        f.allowOnce=run;
+        f.skipOnce=skip;
+    }
+    static Frame Inspect(Host host, string commandHash=null) {
         var f=new Frame();
         if(IsIconic(host.handle)){
             f.minimized=true; f.stamp=Hash(host.target,"minimized");return f;
@@ -274,6 +402,7 @@ partial class CursorWindow {
         var forms=scope.Where(x=>Has(x,Form)).ToArray();
         if(forms.Length==1)Questionnaire(f,forms[0]);
         else if(forms.Length>1||scope.Any(x=>Has(x,"has-pending-questionnaire"))) {
+            f.formState="editor forms="+forms.Length;
             f.busy=true;f.hint="请在电脑上展开当前问题。";
         }else{
             // Restrict send to the agent input area. Never use an approval or inline tool button.
@@ -296,11 +425,11 @@ partial class CursorWindow {
             }
         }
         f.text=string.Join("\n\n",blocks);
-        var otherValue=f.other==null?null:Pattern<ValuePattern>(f.other,ValuePattern.Pattern);
         f.context=Hash(host.target,Id(bar),Id(label),f.tab,f.busy,Id(Only(forms)),f.question,f.choices,
             f.selected,f.submit,Id(f.editor),Id(f.halt),tabs.Select(x=>Id(x)).ToArray(),
-            otherValue==null?"":otherValue.Current.Value);
+            f.formKey,f.answers,f.freeformGroups,f.freeform,Id(f.ok));
         f.stamp=Hash(f.context,f.tabId,f.prompt);
+        if(commandHash!=null)TerminalReview(f,bar,commandHash);
         return f;
     }
     static string Value(E field) {
@@ -507,17 +636,18 @@ partial class CursorWindow {
         }
         throw new Fault("Cursor 未确认完整输入，未提交。请检查草稿。");
     }
-    static void Fill(Host h,Frame before,string text,bool reply,string stoppedPrompt=null) {
-        var field=reply?before.other:before.editor;
+    static void Fill(Host h,Frame before,string text,int slot,string stoppedPrompt=null) {
+        bool reply=slot>=0;
+        var field=reply?before.fields[slot]:before.editor;
         Require(field!=null && field.Current.IsEnabled && !field.Current.IsOffscreen &&
-            !string.IsNullOrWhiteSpace(text) && text.Length<=16000,"输入框不可用或内容为空。");
+            !field.Current.IsPassword && !string.IsNullOrWhiteSpace(text) && text.Length<=16000,"输入框不可用或内容为空。");
         var existing=Draft(Value(field));
         if(existing==Draft(text)) return;
         Require(CanFill(existing,stoppedPrompt),"电脑上有未发送的草稿，操作已取消。");
         Func<E> checkEditor=delegate {
             var ready=Inspect(h);
-            Require(ready.available && SameDraftContext(before,ready,stoppedPrompt),"Cursor 会话已变化，未发送。");
-            var editor=reply?ready.other:ready.editor;
+            Require(ready.available && (reply?SameReplyTarget(before,ready,slot):SameDraftContext(before,ready,stoppedPrompt)),"Cursor 会话已变化，未发送。");
+            var editor=reply?ready.fields[slot]:ready.editor;
             Require(editor!=null && Automation.Compare(field,editor) && editor.Current.IsEnabled &&
                 !editor.Current.IsOffscreen && !editor.Current.IsPassword && Valid(h.handle,h.pid) && !IsIconic(h.handle),
                 "Cursor 输入框已变化，未发送。");
@@ -565,17 +695,63 @@ partial class CursorWindow {
         }
         var h=windows.SingleOrDefault(i=>i.target==r.target);
         Require(h!=null,"Cursor 窗口已关闭。");
-        var f=Inspect(h);
+        var f=Inspect(h,r.op=="review"&&r.review!=null?r.review.commandHash:null);
         if(r.op=="read"){f.keyboardAvailable=KeyboardAvailable();return f;}
         Require(f.stamp==r.expected,"窗口、会话或选项已变化，请重新核对。");
+        if(r.op=="review"){
+            Require(r.review!=null && !string.IsNullOrEmpty(f.reviewKey),"没有与命令完全匹配的审批。");
+            if(r.review.action=="inspect")return new {reviewKey=f.reviewKey};
+            Require(f.reviewKey==r.review.key && (r.review.action=="allowOnce"||r.review.action=="deny") &&
+                Valid(h.handle,h.pid)&&!IsIconic(h.handle),"审批已变化。");
+            var button=r.review.action=="allowOnce"?f.allowOnce:f.skipOnce;
+            Require(button.Current.Name==button.Cached.Name&&button.Current.ClassName==button.Cached.ClassName,"审批按钮已变化。");
+            Invoke(button);
+            return new {reviewKey=f.reviewKey};
+        }
         if(r.op=="restore"&&f.minimized){
             var w=Pattern<WindowPattern>(E.FromHandle(h.handle),WindowPattern.Pattern);
             Require(w!=null,"无法恢复 Cursor 窗口。");
             w.SetWindowVisualState(WindowVisualState.Normal);
         }else if(r.op=="choose"&&r.index>=0&&r.index<f.options.Length) {
-            Invoke(f.options[r.index]);
-        }else if(r.op=="reply"&&f.freeform) {
-            Fill(h,f,r.text,true);
+            var option=f.options[r.index];
+            if(option.Current.IsOffscreen){
+                var scroll=Pattern<ScrollItemPattern>(option,ScrollItemPattern.Pattern);
+                Require(scroll!=null,"该选项不在可见区域，Cursor 暂不支持滚动到此项。");
+                scroll.ScrollIntoView();
+                Thread.Sleep(120);
+                var visible=Inspect(h);
+                Require(visible.stamp==r.expected && r.index<visible.options.Length &&
+                    Automation.Compare(option,visible.options[r.index]),"滚动后问卷已变化，请重新核对。");
+                option=visible.options[r.index];
+            }
+            Require(option.Current.IsEnabled&&!option.Current.IsOffscreen,"该选项当前不可用。");
+            var select=Pattern<SelectionItemPattern>(option,SelectionItemPattern.Pattern);
+            var toggle=Pattern<TogglePattern>(option,TogglePattern.Pattern);
+            if(Pattern<InvokePattern>(option,InvokePattern.Pattern)!=null)Invoke(option);
+            else if(select!=null)select.Select();
+            else if(toggle!=null)toggle.Toggle();
+            else throw new Fault("Cursor 未提供该选项的操作接口。");
+        }else if(r.op=="reply" && f.question.Length>0 && r.index>0 && r.index<=f.fields.Length &&
+            (f.freeformGroups==null?f.freeform&&r.index==1:f.freeformGroups.Contains(r.index))) {
+            int slot=r.index-1;
+            var field=f.fields[slot];
+            if(field.Current.IsOffscreen){
+                var scroll=Pattern<ScrollItemPattern>(field,ScrollItemPattern.Pattern);
+                Require(scroll!=null,"无法滚动到该题的输入框。");
+                scroll.ScrollIntoView();
+                Thread.Sleep(120);
+                var visible=Inspect(h);
+                Require(visible.stamp==r.expected&&SameReplyTarget(f,visible,slot),"滚动后提问已变化，未填写。");
+                f=visible;
+            }
+            Fill(h,f,r.text,slot);
+            for(int i=0;i<5;i++){
+                Thread.Sleep(140);
+                var after=Inspect(h);
+                Require(SameReplyTarget(f,after,slot),"问卷已变化，请核对答案。");
+                if(after.customAnswered.Contains(r.index)&&Draft(Value(after.fields[slot]))==Draft(r.text))return after;
+            }
+            throw new Fault("Cursor 尚未确认这一题的自填答案，请核对后再提交。");
         }else if(r.op=="submit"&&f.question!=""&&f.submit){
             Invoke(f.ok);
         }else if(r.op=="stop"&&f.stop&&f.question=="") {
@@ -588,7 +764,7 @@ partial class CursorWindow {
         }else if(r.op=="new"&&!f.busy) {
             Invoke(f.create);
         }else if(r.op=="send"&&f.available&&!f.busy&&f.question=="") {
-            Fill(h,f,r.text,false,r.stoppedPrompt);
+            Fill(h,f,r.text,-1,r.stoppedPrompt);
             var ready=Inspect(h);
             Require(ready.available && !ready.busy && ready.question=="" && SameDraftContext(f,ready,r.stoppedPrompt) &&
                 ready.editor!=null && Automation.Compare(f.editor,ready.editor) && Valid(h.handle,h.pid) &&

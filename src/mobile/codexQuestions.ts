@@ -46,6 +46,12 @@ export function itemPrompt(item: QuestionItem) {
   return item.content?.filter(c => c.type === "text").map(c => c.text).join("\n") ?? "";
 }
 
+// A free reply is an answer to this question, never a new chat message.
+export function validAnswer(answer: string | undefined): answer is string {
+  return !!answer?.trim() && answer.length <= 16000 && TextSecurityGuard.evaluatePrompt(answer).allowed &&
+    TextSecurityGuard.sanitizeOutbound(answer) === answer;
+}
+
 export function displayPrompt(raw: string) {
   const rows = readAnswers(raw);
   return rows.length ? rows.map(r => "回答「" + r.question + "」\n" + r.answer).join("\n\n") : raw;
@@ -63,11 +69,12 @@ export function openQuestions(items: QuestionItem[]): AsyncQuestion[] {
       }
     }
     if (item.type !== "agentMessage" || item.delivery !== "async" || !item.id || !Array.isArray(item.questions)) continue;
+    // Never allow partial submission of a group that includes a private question.
+    if (item.questions.some(q => !q || q.isSecret || typeof q.title !== "string" || !q.title.trim() ||
+        (q.options != null && (!Array.isArray(q.options) || q.options.some(v => typeof v !== "string"))) ||
+        [q.title, ...(q.options ?? [])].some(v => TextSecurityGuard.sanitizeOutbound(v) !== v))) continue;
     item.questions.forEach((q, index) => {
-      if (!q || q.isSecret || typeof q.title !== "string" || !q.title.trim() ||
-          (q.options != null && (!Array.isArray(q.options) || q.options.some(v => typeof v !== "string")))) return;
       const choices = q.options ?? [];
-      if ([q.title, ...choices].some(v => TextSecurityGuard.sanitizeOutbound(v) !== v)) return;
       const id = JSON.stringify(["request_user_input_async", item.id, index]);
       pending.set(id, { id, group: item.id, title: q.title, choices });
     });
@@ -122,7 +129,8 @@ export class CodexQuestions {
     if (!current) return queued ? { ...view, questionHint: "答案已加入桌面队列，当前轮结束后可能才会收到。" } : view;
     const count = group.length > 1 ? "第 " + (group.indexOf(current) + 1) + " / " + group.length + " 题 · " : "";
     return { ...view, revision: current.key, question: current.q.title, choices: current.q.choices,
-      asyncQuestion: true, questionHint: count + "选择一项或输入回答，最后一题答完后提交。" };
+      freeform: true, asyncQuestion: true, questionHint: count + (current.q.choices.length ? "选择一项或填写其他答案。" : "请填写答案。") +
+        (group.length > 1 ? "最后一题答完后一起提交。" : "") };
   }
 
   async answer(view: View, turn: string, rows: AsyncQuestion[], index: number, reply: string | undefined,
@@ -148,7 +156,7 @@ export class CodexQuestions {
     };
     if (index === -4) { finish("dismissed"); return "已收起这组问题，没有发送答案。"; }
     const answer = index === -3 ? reply?.trim() : current.q.choices[index];
-    if (!answer || !TextSecurityGuard.evaluatePrompt(answer).allowed) throw new Error("回答无效或已被安全策略拦截。");
+    if (!validAnswer(answer)) throw new Error("回答无效或已被安全策略拦截。");
     const row = { questionItemId: current.q.id, question: current.q.title, answer };
     if (group.some(e => e !== current && !e.answer)) {
       this.drafts.set(current.key, row);

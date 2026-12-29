@@ -103,7 +103,7 @@ export function queueReason(lane: Lane, previous?: Task, view?: View): string {
     switch (previous.status) {
       case "stopped": return "上一项已停止";
       case "failed": return previous.failure === "unconfirmed" ? "上一项接收情况未确认" : "上一项失败";
-      case "question": return "等待回答上一项提问";
+      case "question": return previous.codexApproval ? "等待电脑上的 Codex 审批" : "等待回答上一项提问";
       case "interrupted": return "上一项跟踪中断";
       case "done": break;
       default: return "等待上一项完成";
@@ -112,6 +112,7 @@ export function queueReason(lane: Lane, previous?: Task, view?: View): string {
   if (!view) return "等待原窗口上线";
   if (view.session !== lane.session) return "当前窗口已切换会话";
   if (view.readOnly) return "原会话当前只读";
+  if (view.codexApproval) return "等待电脑上的 Codex 审批";
   if (view.question || view.questionHidden) return "等待回答提问";
   if (view.busy) return "等待当前任务完成";
   return readyForNext(lane,view,previous) ? "" : "会话已变化，请核对后继续";

@@ -393,8 +393,15 @@ private fun DeviceCard(app: CourierApp, pc: Pc, hideIp: Boolean, reconnect: () -
                     }
                 }
                 val unread = app.unread.values.filter { it.dest.pin == pc.endpoint.pin }
-                if (unread.isNotEmpty()) Text((if (unread.any { it.status == "question" }) "● 待回答  " else "") +
-                    unread.size + " 个会话未读", color = if (unread.any { it.status == "question" }) Color(0xFFBD322A) else pine, fontSize = 13.sp)
+                if (unread.isNotEmpty()) {
+                    val approval = unread.firstNotNullOfOrNull { Approval.fromStatus(it.status) }
+                    val pending = when {
+                        approval != null -> "● ${approval.label}  "
+                        unread.any { it.status == "question" } -> "● 待回答  "
+                        else -> ""
+                    }
+                    Text(pending + unread.size + " 个会话未读", color = if (pending.isNotEmpty()) Color(0xFFBD322A) else pine, fontSize = 13.sp)
+                }
                 val address = if (pc.via == "中转") pc.endpoint.relay?.host.orEmpty() else pc.endpoint.host
                 Label(if (hideIp || address.isBlank()) pc.connectionLabel else address + "  ·  " + pc.connectionLabel,
                     if (pc.online) pine else muted)

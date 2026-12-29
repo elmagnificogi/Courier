@@ -28,20 +28,6 @@ function Write-Log([string]$message) {
   Add-SharedLogText $line
 }
 
-function Reset-LogIfFree {
-  try {
-    $stream = New-Object System.IO.FileStream(
-      $log,
-      [System.IO.FileMode]::Create,
-      [System.IO.FileAccess]::Write,
-      [System.IO.FileShare]::ReadWrite
-    )
-    $stream.Dispose()
-  } catch {
-    Write-Host ("Log file is in use, appending instead: {0}" -f $log)
-  }
-}
-
 function Get-RegistryPathEntries {
   $entries = @()
   foreach ($scope in @(
@@ -173,7 +159,7 @@ function Read-Port([string]$filePath, [int]$fallback) {
   if (-not $filePath) {
     return $fallback
   }
-  $match = Select-String -LiteralPath $filePath -Pattern '^\s*PORT\s*=\s*(\d+)' | Select-Object -First 1
+  $match = Select-String -LiteralPath $filePath -Pattern '^\s*PORT\s*=\s*["'']?(\d+)' | Select-Object -First 1
   if ($match) {
     return [int]$match.Matches[0].Groups[1].Value
   }
@@ -186,13 +172,16 @@ if ($envFile) {
 }
 
 $port = Read-Port $envFile 8787
+if ($env:PORT) { $port = [int]$env:PORT }
 $listening = Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue
 if ($listening) {
   Write-Host ("Courier is already listening on port {0}. Run stop-courier.ps1 before starting again." -f $port)
   exit 0
 }
 
-Reset-LogIfFree
+if ((Test-Path -LiteralPath $log) -and (Get-Item -LiteralPath $log).Length -gt 5242880) {
+  Move-Item -LiteralPath $log -Destination ($log + ".1") -Force -ErrorAction SilentlyContinue
+}
 if ($script:envNote) {
   Write-Log $script:envNote
 }
@@ -208,9 +197,9 @@ if (-not $node) {
   exit 1
 }
 
-$tsx = Join-Path $root "node_modules\tsx\dist\cli.mjs"
-if (-not (Test-Path -LiteralPath $tsx)) {
-  Write-Log "tsx not found; run npm install in $root"
+$watch = Join-Path $PSScriptRoot "courier-watch.cjs"
+if (!(Test-Path -LiteralPath $watch)) {
+  Write-Log "Courier watch script missing"
   exit 1
 }
 
@@ -218,12 +207,11 @@ $nodeDir = Split-Path $node -Parent
 $env:Path = "$nodeDir;$env:Path"
 $env:NO_COLOR = "1"
 $env:COURIER_LOG_FILE = $log
-$entry = Join-Path $root "src\index.ts"
-Write-Log "Starting Courier: $node $tsx src/index.ts"
+Write-Log "Starting Courier watchdog: $node $watch"
 
 $psi = New-Object System.Diagnostics.ProcessStartInfo
 $psi.FileName = $node
-$psi.Arguments = ('"{0}" "{1}"' -f $tsx, $entry)
+$psi.Arguments = ('"{0}"' -f $watch)
 $psi.WorkingDirectory = $root
 $psi.UseShellExecute = $false
 $psi.RedirectStandardError = $true

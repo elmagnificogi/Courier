@@ -2,10 +2,12 @@ import { setTimeout as delay } from "node:timers/promises";
 import type { BridgeResponse, SendPromptOptions } from "../types";
 import { awaitingReply, missingReply, replyGraceMs } from "../tasks/TaskFlow";
 import { TextSecurityGuard } from "../security/TextSecurityGuard";
+import { logger } from "../logger";
 import type { View, WindowInfo } from "./desktop";
 import { sha, type Task } from "./store";
 import { CursorDesktopRequired, CursorNotSubmitted, type CursorCall, type CursorFrame } from "./cursorUIA";
 import { CursorHistory, type Transcript } from "./cursorHistory";
+import { cursorReviewDetails, displayableReview } from "./cursorPending";
 
 const stale = "Cursor 窗口、会话或提问已变化，请核对后再操作。";
 const clean = (s:string) => TextSecurityGuard.sanitizeOutbound(s);
@@ -21,6 +23,7 @@ function activeTab(frame: CursorFrame) {
 // check may defer a send. IM calls still get the same background UIA attempt.
 interface CursorSendOptions extends SendPromptOptions {
   waitForDesktop?: () => boolean;
+  waitingForApproval?: (session:string, turn:Transcript, hasQuestion:boolean) => boolean;
 }
 
 interface CursorOrigin {
@@ -38,7 +41,7 @@ export class NativeCursor {
   private pending = false;
   private tracking: AbortController | undefined;
   private closed = false;
-  private selection: { stamp:string; index:number } | undefined;
+  private formState = "";
   private ongoing: Promise<CursorFrame> | undefined;
   constructor(readonly info:WindowInfo, private readonly call:CursorCall, history?:CursorHistory,
     private readonly lastTask?:()=>Task | undefined) {
@@ -102,7 +105,6 @@ export class NativeCursor {
         if(text.endsWith(mirror))text=text.slice(0,-mirror.length).trimEnd();
       }
     }
-    if(this.selection?.stamp!==f.stamp)this.selection=undefined;
     const selected=f.selected;
     // Native selection and custom input are already part of the frame stamp.
     const revision=sha(JSON.stringify([target,f.stamp,session,turn?.turnId]));
@@ -111,6 +113,18 @@ export class NativeCursor {
       busy:f.busy,stop:f.stop,failed:!!turn?.failed,stopped:!!turn?.stopped,submit:f.submit,freeform:f.freeform,questionHint:f.hint};
     if (question && (question!==f.question || choices.some((c,i)=>c!==f.choices[i]))) {
       Object.assign(view,{question:"",choices:[],submit:false,freeform:false,questionHint:"提问含有敏感信息，请在电脑上操作。"});
+    } else if (question) {
+      if(f.customAnswered?.length)view.customAnswered=f.customAnswered;
+      if(f.freeformGroups){
+        view.freeformGroups=f.freeformGroups;
+        if(f.freeformGroup && f.freeform)view.freeformGroup=f.freeformGroup;
+      }
+    }
+    // Only structural counts and fixed parser states, never questions or answers.
+    const formState = (f.formState || "") + (question && !view.question ? " filtered" : "");
+    if (formState !== this.formState) {
+      this.formState = formState;
+      if (formState) logger.info("Cursor form %s", formState);
     }
     return turn?{view,turn}:{view};
   }
@@ -118,6 +132,43 @@ export class NativeCursor {
   get project() { return this.history.project; }
 
   async view() {return (await this.snapshot(await this.inspect())).view;}
+
+  // The browser supplies neither a command nor a UI selector. At each stage
+  // match the active native tab, transcript, pending call and visible buttons.
+  async reviewTerminal(task: Task, action: "inspect" | "allowOnce" | "deny",
+    guard: (digest:string, key:string, commit:boolean) => void) {
+    if (this.pending) throw new Error("正在核对审批，请稍候。");
+    const staleReview = "审批已变化，请重新核对。";
+    const unsupported = "未匹配到当前审批的完整命令和按钮，请在 Cursor 核对。";
+    if (this.closed || this.info.agentWindow || this.archive || this.info.target !== task.target ||
+        !task.turnId || !task.cursorProject || task.cursorProject !== this.project) throw new Error(staleReview);
+    this.pending = true;
+    try {
+      const frame = await this.call("read");
+      const {view,turn} = await this.snapshot(frame);
+      if (!turn || this.closed || !activeTab(frame) || frame.formState || view.question || view.readOnly ||
+          !frame.available || view.session !== task.session || view.turnId !== task.turnId) throw new Error(staleReview);
+      const details = cursorReviewDetails(task, turn);
+      if (!details) throw new Error("当前审批不支持手机处理，请在 Cursor 核对。");
+      if (!displayableReview(details)) throw new Error("命令包含敏感信息或无法完整显示，请在 Cursor 核对。");
+      const commandHash = sha(details.command.replace(/\r\n/g,"\n"));
+      const native = await this.call("review",frame.stamp,undefined,undefined,undefined,
+        {action:"inspect",commandHash,key:""}).catch(() => undefined);
+      const key = native?.reviewKey;
+      if (!key || !/^[a-f0-9]{64}$/.test(key)) throw new Error(unsupported);
+      const verify = (commit: boolean) => {
+        if (this.closed || cursorReviewDetails(task,turn)?.digest !== details.digest) throw new Error(staleReview);
+        guard(details.digest,key,commit);
+      };
+      verify(false);
+      if (action !== "inspect") {
+        // The helper is serialized across windows. Recheck authorization
+        // and consume the receipt at the front of that queue, just before I/O.
+        await this.call("review",frame.stamp,undefined,undefined,undefined,{action,commandHash,key},() => verify(true));
+      }
+      return details;
+    } finally { this.pending=false; }
+  }
 
   async historyPage(session: string, cursor: string) {
     const row = (await this.history.list()).find(r => r.id === session);
@@ -180,8 +231,9 @@ export class NativeCursor {
     });
   }
 
-  async control(revision:string,index:number,reply?:string) {
+  async control(revision:string,index:number,reply?:string,group?:number) {
     return this.exclusive(revision,async (f,v)=>{
+      if(group!==undefined && (index!==-3 || !v.freeformGroups?.includes(group)))throw new Error(stale);
       if(v.minimized && index===-5) {await this.call("restore",f.stamp);return "已请求还原 Cursor。";}
       if(v.readOnly)throw new Error(stale);
       if(index===-1 && v.stop) {
@@ -191,20 +243,40 @@ export class NativeCursor {
         return "已停止任务。";
       }
       if(!v.question)throw new Error(stale);
+      const sameTab=(after:CursorFrame)=>after.available && !after.minimized &&
+        !!activeTab(f) && activeTab(f)===activeTab(after);
+      if(!activeTab(f))throw new Error(stale);
       if(index===-2 && v.submit) {
-        if(this.selection?.index!==-3&&!f.selected.length)throw new Error("请先选择一项或填写其他答案。");
+        if(!f.customAnswered?.length&&!f.selected.length)throw new Error("请先选择一项或填写其他答案。");
         const after=await this.call("submit",f.stamp);
-        this.selection=undefined;
-        if(after.stamp===f.stamp)throw new Error("尚未确认 Cursor 已继续，请检查电脑上的提问。");
+        if(!sameTab(after) || after.stamp===f.stamp || after.question===f.question ||
+            (!after.question && after.formState))
+          throw new Error("尚未确认 Cursor 已继续，请核对当前提问。");
         return "选择已提交给 Cursor。";
       }
-      const custom=index===-3&&v.freeform&&reply?.trim();
-      if (!custom && !(index>=0 && index<v.choices.length))throw new Error(stale);
-      const after=await this.call(custom?"reply":"choose",f.stamp,index,reply);
-      this.selection=after.question===f.question && after.tab===f.tab ? {stamp:after.stamp,index}:undefined;
-      if (this.selection && index>=0 && after.submit && !after.selected.includes(index) && !f.selected.includes(index))
-        throw new Error("Cursor 未确认选中该项，请查看电脑。");
-      return this.selection && after.submit?"请核对后点「提交选择」。":"已操作 Cursor 选项。";
+      if (index===-3) {
+        // Resolve a legacy unscoped answer against the exact revision shown on
+        // that phone. No shared "current input" state between paired devices.
+        const slot=group??(v.freeform?(v.freeformGroups?v.freeformGroup:1):undefined);
+        const text=reply?.trim();
+        if(!slot || (v.freeformGroups&&!v.freeformGroups.includes(slot)))throw new Error(stale);
+        if(!text || text.length>16000 || !TextSecurityGuard.evaluatePrompt(text).allowed)
+          throw new Error("回答为空、过长或已被安全策略拦截。");
+        const after=await this.call("reply",f.stamp,slot,text);
+        if(!sameTab(after) || after.stamp===f.stamp || after.question!==f.question ||
+            JSON.stringify(f.choices)!==JSON.stringify(after.choices) || !after.customAnswered?.includes(slot))
+          throw new Error("未确认 Cursor 收到本题的自定义答案，请刷新后核对。");
+        return after.submit?"已填写，请核对后点「提交选择」。":"已填写，请继续回答。";
+      }
+      if (!(index>=0 && index<v.choices.length))throw new Error(stale);
+      const after=await this.call("choose",f.stamp,index);
+      if (!sameTab(after)) throw new Error(stale);
+      if (after.question===f.question) {
+        if (JSON.stringify(f.choices)!==JSON.stringify(after.choices)) throw new Error(stale);
+        if (index>=0 && !after.selected.includes(index) && !f.selected.includes(index))
+          throw new Error("Cursor 未确认选中该项，请刷新后核对。");
+      } else if (after.formState && !after.question) throw new Error(stale);
+      return after.question===f.question && after.submit?"请核对后点「提交选择」。":"已操作 Cursor 选项。";
     });
   }
 
@@ -274,7 +346,7 @@ export class NativeCursor {
     }
   }
 
-  private async followCursor(signal:AbortSignal,start:number,origin:CursorOrigin,prompt:string,options:SendPromptOptions,
+  private async followCursor(signal:AbortSignal,start:number,origin:CursorOrigin,prompt:string,options:CursorSendOptions,
     onSelected?: (id:string,title:string)=>void):Promise<BridgeResponse> {
     const before=origin.view;
     let seen=false, previous="", lastDisplay="", stable=0, misses=0;
@@ -331,8 +403,13 @@ export class NativeCursor {
       if (view.minimized || displaced) {
         if (session && turnId) {
           const row = (await this.history.list().catch(() => [])).find(r => r.id === session);
-          const snapshot = row && await this.history.findTurn(row,turnId).catch(() => undefined);
+          const current = row && await this.history.read(row).catch(() => undefined);
+          const snapshot = current?.turnId===turnId ? current :
+            row && await this.history.findTurn(row,turnId).catch(() => undefined);
           if (snapshot?.turnId === turnId) {
+            if (current === snapshot && options.waitingForApproval?.(session,snapshot,false)) {
+              stable=0;emptySince=undefined;continue;
+            }
             await progress(snapshot.text, !!snapshot.text.trim() && !snapshot.stepsOnly);
             if (snapshot.ended) {
               const result=finish(snapshot);
@@ -394,6 +471,11 @@ export class NativeCursor {
         if(session!==before.session) onSelected?.(session,view.title);
       }
       if (turn?.turnId) turnId=turn.turnId;
+      // A terminal approval can stay open for minutes without the composer
+      // reporting busy. Don't mistake a stable frame for a final answer.
+      if (turn?.turnId && options.waitingForApproval?.(view.session,turn,!!view.question)) {
+        stable=0;emptySince=undefined;continue;
+      }
       this.onView?.(view);
       if(!view.question) {
         const hasBody=!!view.text.trim() && (!turn?.stepsOnly || (!!frame.prompt && !!frame.text.trim()));

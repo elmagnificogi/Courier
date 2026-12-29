@@ -103,6 +103,12 @@ export async function testMobileFlow(root: string, pin: string, tls: { ca: strin
   store.save(deferred);
   store.interrupt();
   assert.equal(store.task(sample.id)?.queue?.turn, "known");
+  store.save({ ...sample, status: "question", codexApproval: true, text: "待审批", liveForm: true, awaitingReceipt: false });
+  store.interrupt();
+  assert.equal(store.task(sample.id)?.status, "tracking");
+  assert.ok(!store.task(sample.id)?.codexApproval);
+  assert.equal(store.task(sample.id)?.text, "");
+  assert.equal(store.task(sample.id)?.queue?.turn, "known");
   assert.equal(store.task(deferred.id)?.status,"interrupted");
   assert.equal(store.task(deferred.id)?.waitingForDesktop,undefined);
   assert.equal(store.task(deferred.id)?.awaitingReceipt,false);
@@ -201,8 +207,10 @@ export async function testMobileFlow(root: string, pin: string, tls: { ca: strin
   let current: View | undefined;
   let lane: Lane | undefined;
   const errors: string[] = [];
+  const approvalNotices: string[] = [];
   socket.on("message", raw => {
     const msg = JSON.parse(raw.toString());
+    if (msg.type === "notice" && msg.text.includes("未授权")) approvalNotices.push(msg.text);
     if (msg.type === "view") current = msg.view;
     if (msg.type === "receipt" && msg.accepted) receipts.push(msg.id);
     if (msg.type === "outbox") lane = msg.lanes[0];
@@ -284,6 +292,36 @@ export async function testMobileFlow(root: string, pin: string, tls: { ca: strin
     send("send", { id: first, text: "A" });
     await wait(() => !!current?.stop);
     assert.equal(store.task(first)?.turnId, runs[0]?.turnId);
+    const flag = (activeFlags: string[]) => runs[0]!.writer.onEvent!({ method: "thread/status/changed",
+      params: {threadId: "a", status: {type: "active", activeFlags}} });
+    flag(["waitingOnApproval"]);
+    await wait(() => !!current?.codexApproval);
+    assert.equal(store.task(first)?.codexApproval, true);
+    assert.equal(store.task(first)?.status, "question");
+    assert.equal(current!.question, "");
+    assert.equal(current!.stop, false);
+    assert.equal(current!.questionHint, store.task(first)?.text);
+    change("add", { text: "not queued" });
+    await wait(() => errors.length === 1);
+    assert.match(errors.pop()!, /审批/);
+    assert.ok(!lane?.items.length);
+    send("control", {index:-3, reply:"test"});
+    await wait(() => errors.length === 1);
+    assert.match(errors.pop()!, /审批/);
+    assert.equal(steers.length, 0);
+    flag([]);
+    await wait(() => !!current?.stop);
+    assert.ok(!current!.codexApproval && !store.task(first)?.codexApproval);
+    assert.equal(store.task(first)?.status, "running");
+    const denied: object[] = [];
+    runs[0]!.writer.write = msg => { denied.push(msg); };
+    const requests = ["other", "a", "a"];
+    for (const [id, threadId] of requests.entries())
+      runs[0]!.writer.onEvent!({method:"item/fileChange/requestApproval",id,params:{threadId,turnId:runs[0]!.turnId}});
+    await wait(() => approvalNotices.length === 1);
+    assert.equal(denied.length, 3);
+    assert.ok(denied.every(reply => "error" in reply && !("result" in reply)));
+    assert.ok(!current!.codexApproval && !store.task(first)?.codexApproval);
     runs[0]!.writer.onEvent!({method:"item/completed",params:{ threadId:"a",turnId:runs[0]!.turnId,item:output }});
     await wait(() => current?.images?.[0] === imageKey);
     assert.deepEqual(store.task(first)?.images, [imageKey]);

@@ -69,7 +69,15 @@ async function main() {
     return;
   }
   if (action === "list") {
-    console.table(store.db.prepare("SELECT pin,label,datetime(created/1000, 'unixepoch','localtime') AS paired FROM devices").all());
+    console.table(store.db.prepare("SELECT pin,label,datetime(created/1000, 'unixepoch','localtime') AS paired FROM devices").all()
+      .map(row => ({ ...row, cursorReview: store.canReviewCursor(String(row.pin)) })));
+    return;
+  }
+  if (action === "cursor-review") {
+    const mode = process.argv[4];
+    if (!pin || (mode !== "on" && mode !== "off")) throw new Error("cursor-review <手机完整指纹> on|off");
+    store.setCursorReview(pin, mode === "on");
+    console.log(mode === "on" ? "已允许这台手机逐条核对 Cursor 终端命令，请重新连接。" : "已关闭这台手机的 Cursor 审批。");
     return;
   }
   if (action === "revoke" && pin) {

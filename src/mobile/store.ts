@@ -35,6 +35,8 @@ export interface Task {
   waitingForDesktop?: boolean;
   failure?: "delivery" | "unconfirmed" | "execution";
   liveForm?: boolean;
+  cursorApproval?: boolean;
+  codexApproval?: boolean;
   cursorProject?: string;
   images?: string[];
   artifacts?: Array<{ name: string; key: string; size: number; at: number }>;
@@ -47,8 +49,10 @@ export interface Task {
 export function recoveryTask(task: Task): Task | undefined {
   if (!task.session || !task.turnId) return;
   if (task.target === "codex:local") return { ...task, status: "tracking", awaitingReceipt: false, liveForm: false,
+    ...(task.codexApproval ? { codexApproval: false, text: "" } : {}),
     queue: { turn: task.turnId, after: "", digest: "", since: task.startedAt ?? task.at } };
-  if (task.cursorProject) return { ...task, status: "tracking", awaitingReceipt: false, liveForm: false };
+  if (task.cursorProject) return { ...task, status: "tracking", awaitingReceipt: false, liveForm: false, cursorApproval: false,
+    text: task.liveForm ? "" : task.text };
 }
 
 export class MobileStore {
@@ -63,6 +67,7 @@ export class MobileStore {
       "CREATE TABLE IF NOT EXISTS identity(id INTEGER PRIMARY KEY, cert TEXT, key TEXT);" +
       "CREATE TABLE IF NOT EXISTS selections(pin TEXT, target TEXT, choice TEXT, PRIMARY KEY(pin,target));" +
       "CREATE TABLE IF NOT EXISTS devices(pin TEXT PRIMARY KEY, label TEXT, created INTEGER);" +
+      "CREATE TABLE IF NOT EXISTS cursor_review_devices(pin TEXT PRIMARY KEY, paired INTEGER NOT NULL);" +
       "CREATE TABLE IF NOT EXISTS question_receipts(id TEXT PRIMARY KEY, state TEXT, created INTEGER);" +
       "CREATE TABLE IF NOT EXISTS tickets(hash TEXT PRIMARY KEY, expires INTEGER, pin TEXT, label TEXT, code TEXT);" +
       "CREATE TABLE IF NOT EXISTS tasks(seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE, data TEXT);" +
@@ -110,12 +115,24 @@ export class MobileStore {
     const row = this.db.prepare("DELETE FROM tickets WHERE hash=? AND code=? AND expires>? RETURNING pin,label")
       .get(sha(token), code, Date.now());
     if (!row) return false;
+    this.db.prepare("DELETE FROM cursor_review_devices WHERE pin=?").run(row.pin!);
     this.db.prepare("INSERT OR REPLACE INTO devices VALUES (?,?,?)").run(row.pin!, row.label!, Date.now());
     return true;
   }
 
   authorized(pin: string) {
     return !!this.db.prepare("SELECT 1 FROM devices WHERE pin=?").get(pin);
+  }
+
+  canReviewCursor(pin: string) {
+    return !!this.db.prepare("SELECT 1 FROM devices d JOIN cursor_review_devices r ON d.pin=r.pin AND d.created=r.paired WHERE d.pin=?").get(pin);
+  }
+
+  // Local administration only. Pairing a phone never grants terminal review.
+  setCursorReview(pin: string, enabled: boolean) {
+    if (!this.authorized(pin)) throw new Error("请使用已配对手机的完整指纹。");
+    if (enabled) this.db.prepare("INSERT OR REPLACE INTO cursor_review_devices SELECT pin,created FROM devices WHERE pin=?").run(pin);
+    else this.db.prepare("DELETE FROM cursor_review_devices WHERE pin=?").run(pin);
   }
 
   receipt(id: string) {
@@ -141,6 +158,7 @@ export class MobileStore {
   }
 
   revoke(pin: string) {
+    this.db.prepare("DELETE FROM cursor_review_devices WHERE pin=?").run(pin);
     this.db.prepare("DELETE FROM selections WHERE pin=?").run(pin);
     return this.db.prepare("DELETE FROM devices WHERE pin=?").run(pin).changes === 1;
   }

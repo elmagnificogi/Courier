@@ -49,12 +49,18 @@ class CourierApp : Application() {
         unread.values.filter { it.dest.pin == pin }.forEach { markRead(it.dest.tag) }
     }
     private val requests = mutableMapOf<Pair<String, String>, CompletableDeferred<JSONObject>>()
+    // Keep only request IDs so late failures cannot turn into generic toasts after a review closes.
+    private val reviews = linkedSetOf<Pair<String, String>>()
     private val pendingAnswers = mutableMapOf<String, Pair<String, String>>()
 
     suspend fun request(pin: String, message: JSONObject): JSONObject {
         val key = pin to message.getString("id")
         val result = CompletableDeferred<JSONObject>()
         check(key !in requests) { "请求正在进行" }
+        if (message.optString("type") == "cursorReview") {
+            if (reviews.size >= 64) reviews.remove(reviews.first())
+            reviews.add(key)
+        }
         requests[key] = result
         try {
             if (!send(pin, message)) throw LinkLost()
@@ -71,6 +77,7 @@ class CourierApp : Application() {
             it.completeExceptionally(LinkLost())
         }
         pendingAnswers.keys.removeAll { it.startsWith(pin) }
+        reviews.removeAll { it.first == pin }
     }
 
     fun answerFromNotification(dest: Destination, turn: Turn, index: Int, text: String?) {
@@ -258,7 +265,21 @@ class CourierApp : Application() {
 
     fun send(id: String, data: JSONObject): Boolean {
         val target = data.optString("target")
+        val turn = pcs[id]?.turns?.get(target)
+        val approval = turn?.approval
+        if (data.optString("type") == "cursorReview") {
+            val expected = ReviewTarget.current(pcs[id], target) ?: return false
+            if (!visible || getSystemService(KeyguardManager::class.java).isDeviceLocked ||
+                (id to data.optString("id")) !in reviews || reading != Destination(id, target, expected.session) ||
+                data.optString("session") != expected.session || data.optString("turnId") != expected.turnId ||
+                data.optString("revision") != expected.revision) return false
+        }
         val draftEdit = data.optString("type") == "outbox" && data.optString("op") in setOf("cancel","edit","up","down","skip","clear")
+        if (turn != null && approval != null && !draftEdit && data.optString("session", turn.session) == turn.session &&
+            data.optString("type") in setOf("control", "send", "steer", "outbox")) {
+            note(approval.notice)
+            return false
+        }
         if (!draftEdit && target.isNotEmpty() && pcs[id]?.live(target) != true) {
             note("正在同步此窗口，请稍后再操作。")
             return false
@@ -281,11 +302,15 @@ class CourierApp : Application() {
         return builder.build()
     }
 
-    private fun alert(dest: Destination, computer: String, title: String, status: String, turn: Turn? = null) {
+    private fun alert(dest: Destination, computer: String, title: String, status: String, turn: Turn? = null,
+                      approvalTurn: String = "") {
         if (visible && reading?.tag == dest.tag) return
         val alert = settings.alert(computer, title, status) ?: return
-        val item = InboxItem(dest, title, status, turn?.revision.orEmpty())
-        if (unread[dest.tag] == item) return
+        val approval = Approval.fromStatus(status)
+        val item = if (approval != null) InboxItem(dest, approval.ide, status, approvalTurn)
+            else InboxItem(dest, title, status, turn?.revision.orEmpty())
+        val old = unread[dest.tag]
+        if (old == item || approval != null && old != null && old.status == status && old.sameApproval(dest, approvalTurn)) return
         unread[dest.tag] = item
         if (visible) { banner = item; return }
         if (!canNotify()) return
@@ -475,6 +500,10 @@ class CourierApp : Application() {
                     }
                     val ticket = msg.optString("id")
                     val kind = msg.optString("type")
+                    if (kind == "cursorReviewResult" || kind == "error" && (id to ticket) in reviews) {
+                        if (reviews.remove(id to ticket)) requests[id to ticket]?.complete(msg)
+                        return@post
+                    }
                     if (kind == "outboxResult" || kind == "trackingResult" || kind == "maintenanceResult" || kind == "file" || kind == "history" || kind == "error" || kind == "launchResult") {
                         val waiter = requests[id to ticket]
                         if (waiter != null) {
@@ -495,7 +524,8 @@ class CourierApp : Application() {
                                 val tag = slot.removePrefix(id)
                                 val revision = pendingAnswers.remove(slot)?.second
                                 val current = previous.turns.values.find { Destination(id, it.target, it.session).tag == tag }
-                                if (msg.optBoolean("ok") && (current == null || !current.canAnswer || current.revision == revision))
+                                if (msg.optBoolean("ok") && Approval.fromStatus(unread[tag]?.status) == null &&
+                                    (current == null || !current.canAnswer || current.revision == revision))
                                     markRead(tag)
                             }
                         }
@@ -538,14 +568,17 @@ class CourierApp : Application() {
                             val task = Task.read(msg.getJSONObject("task"))
                             drafts.receipt(id, task.id, true)
                             val turn = next.turns[task.target]?.takeIf { it.session == task.session }
+                            val latest = next.tasks.firstOrNull { it.id == task.id } ?: return@post
+                            if (latest.noticeStatus != task.noticeStatus || latest.seq > msg.optLong("seq") && msg.optLong("seq") > 0) return@post
                             val newlyFinished = previous.tasks.any { it.id == task.id && it.unfinished && it.status != task.status }
                             val dest = Destination(id, task.target, task.session, task.id)
+                            if (task.approval == null && unread[dest.tag]?.sameApproval(dest, task.turnId) == true) markRead(dest.tag)
                             if (task.status != "question" && unread[dest.tag]?.dest?.task == task.id &&
                                 unread[dest.tag]?.status == "question" && turn?.canAnswer != true) markRead(dest.tag)
                             if ((!msg.optBoolean("replay") || newlyFinished) && !task.inFlight &&
-                                next.tasks.firstOrNull { it.id == task.id }?.status == task.status &&
-                                task.issueKey() !in next.clearedIssues && turn?.canAnswer != true)
-                                alert(dest, next.endpoint.name, task.title, task.status)
+                                task.issueKey() !in next.clearedIssues && turn?.canAnswer != true &&
+                                !(task.approval != null && turn != null && turn.approval == task.approval && task.turnId == turn.turnId))
+                                alert(dest, next.endpoint.name, task.title, task.noticeStatus, approvalTurn = task.turnId)
                         }
                         "view" -> {
                             val target = msg.getJSONObject("view").getString("target")
@@ -554,8 +587,14 @@ class CourierApp : Application() {
                             val task = next.activity(turn).task
                             val ticket = task?.id ?: turn.turnId.takeIf { it.isNotBlank() }?.let { "turn:$it" }.orEmpty()
                             val dest = Destination(id, target, turn.draftScope, ticket)
+                            val approval = turn.approval
+                            if (approval == null && Approval.fromStatus(unread[dest.tag]?.status) != null) markRead(dest.tag)
                             if (turn.question.isBlank() && unread[dest.tag]?.status == "question") markRead(dest.tag)
-                            if (!turn.readOnly && turn.question.isNotBlank() && (old?.readOnly == true || old?.question != turn.question || old.session != turn.session ||
+                            if (!turn.readOnly && approval != null) {
+                                if (old == null || old.approval != approval || old.readOnly || old.session != turn.session ||
+                                    old.turnId != turn.turnId || old.revision != turn.revision)
+                                    alert(dest, next.endpoint.name, turn.title, approval.status, approvalTurn = turn.turnId)
+                            } else if (!turn.readOnly && turn.question.isNotBlank() && (old?.readOnly == true || old?.approval != null || old?.question != turn.question || old.session != turn.session ||
                                     old.revision != turn.revision))
                                 alert(dest, next.endpoint.name, turn.title, "question", turn)
                             else if (turn.question.isBlank() && old?.busy == true && old.session == turn.session && !turn.busy &&
@@ -581,7 +620,14 @@ class CourierApp : Application() {
     }
 }
 
+// The task receipt and the live view can arrive in either order, with different ticket IDs.
+internal fun InboxItem.sameApproval(other: Destination, turnId: String) = Approval.fromStatus(status) != null &&
+    dest.tag == other.tag && (turnId.isNotEmpty() && revision.isNotEmpty() && revision == turnId ||
+        (turnId.isEmpty() || revision.isEmpty()) && dest.task.isNotEmpty() && dest.task == other.task)
+
 fun statusText(status: String) = when (status) {
+    Approval.Cursor.status -> Approval.Cursor.label
+    Approval.Codex.status -> Approval.Codex.label
     "queued" -> "桌面排队中"
     "running", "tracking" -> "执行中"
     "done" -> "已完成"
