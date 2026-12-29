@@ -77,12 +77,44 @@ export function cursorReviewDetails(task: Task, latest: Transcript, appData = pr
 }
 
 const reviewFields = z.object({command:z.string().min(1).max(12000),cwd:z.string().max(2048).optional()});
-export function displayableReview({command, cwd}: ReviewDetails) {
+// Mask values before returning the preview to the paired device. Only the
+// desktop has the original command, including for the second identity check.
+const credential = /(?:\b|_)(?:password|passwd|secret|token|authorization|cookie|api[_-]?key|private[_-]?key)\b["']?[ \t]*(?:[:=][ \t]*|[ \t]+(?=\S))/gi;
+function reviewLine(line: string): string | undefined {
+  let result = "", at = 0;
+  for (const field of line.matchAll(credential)) {
+    if (field.index < at) continue;
+    const from = field.index + field[0].length;
+    const tail = line.slice(from);
+    // Don't guess where a multiline value ends. Quoted arguments may contain
+    // spaces; keep any following arguments and operators visible.
+    const value = /^(?:(?:Bearer|Basic)[ \t]+)?(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[a-zA-Z0-9+_.~\/=-]+)(?=$|[\s"'&,;|)\]}])/i.exec(tail);
+    if (!tail.trim() || /^(?:"""|'''|@["']|<<)/.test(tail) ||
+        (!value && /^(?:(?:Bearer|Basic)[ \t]+)?["']/i.test(tail))) return;
+    result += line.slice(at, from);
+    if (!value || /cookie/i.test(field[0])) {
+      if (/[\x60\\]$/.test(line)) return;
+      return result + "[本行剩余内容已隐藏]";
+    }
+    result += "[已隐藏]";
+    at = from + value[0].length;
+  }
+  return result + line.slice(at);
+}
+
+export function phoneReview({command, cwd, digest}: ReviewDetails): ReviewDetails | undefined {
   const text = command + "\n" + cwd;
-  return !!command.trim() && !/[\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u.test(text) &&
-    !/\p{Cc}/u.test(text.replace(/\r?\n/g,"")) && !/[\r\n]/.test(cwd) &&
-    !/(?:\b(?:password|passwd|secret|token|authorization|cookie|api[_-]?key|private[_-]?key)\b\s*["']?\s*(?:[:=]|\s+\S)|-----BEGIN |:\/\/[^/\s@]+@)/i.test(text) &&
-    TextSecurityGuard.evaluatePrompt(text).allowed && TextSecurityGuard.sanitizeOutbound(text) === text;
+  if (!command.trim() || !cwd.trim() || /[\r\n]/.test(cwd) || !TextSecurityGuard.evaluatePrompt(text).allowed ||
+      /[\p{Cf}\p{Cs}\p{Zl}\p{Zp}\p{Cc}]/u.test(text.replace(/\r?\n/g,"")) ||
+      /-----BEGIN |:\/\/[^/\s@]+@/i.test(text)) return;
+  if (/(?:\b|_)(?:password|passwd|secret|token|authorization|cookie|api[_-]?key|private[_-]?key)\b["']?[ \t]*\r?\n\s*[:=]/i.test(text)) return;
+  const lines = command.split(/\r?\n/).map(reviewLine);
+  const directory = reviewLine(cwd);
+  if (lines.includes(undefined) || !directory) return;
+  const preview = TextSecurityGuard.sanitizeOutbound(lines.join("\n"));
+  const safeDir = TextSecurityGuard.sanitizeOutbound(directory);
+  const masked = preview !== command.replace(/\r\n/g,"\n") || safeDir !== cwd;
+  return { command: masked ? "【部分内容已隐藏，执行时仍使用原值】\n" + preview : command, cwd: safeDir, digest };
 }
 
 // Cursor sometimes writes only the prompt to the transcript until the tool

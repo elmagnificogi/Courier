@@ -7,7 +7,7 @@ import type { View, WindowInfo } from "./desktop";
 import { sha, type Task } from "./store";
 import { CursorDesktopRequired, CursorNotSubmitted, type CursorCall, type CursorFrame } from "./cursorUIA";
 import { CursorHistory, type Transcript } from "./cursorHistory";
-import { cursorReviewDetails, displayableReview } from "./cursorPending";
+import { cursorReviewDetails, phoneReview } from "./cursorPending";
 
 const stale = "Cursor 窗口、会话或提问已变化，请核对后再操作。";
 const clean = (s:string) => TextSecurityGuard.sanitizeOutbound(s);
@@ -150,7 +150,8 @@ export class NativeCursor {
           !frame.available || view.session !== task.session || view.turnId !== task.turnId) throw new Error(staleReview);
       const details = cursorReviewDetails(task, turn);
       if (!details) throw new Error("当前审批不支持手机处理，请在 Cursor 核对。");
-      if (!displayableReview(details)) throw new Error("命令包含敏感信息或无法完整显示，请在 Cursor 核对。");
+      const preview = phoneReview(details);
+      if (!preview) throw new Error("命令包含敏感信息或无法完整显示，请在 Cursor 核对。");
       const commandHash = sha(details.command.replace(/\r\n/g,"\n"));
       const native = await this.call("review",frame.stamp,undefined,undefined,undefined,
         {action:"inspect",commandHash,key:""}).catch(() => undefined);
@@ -166,7 +167,7 @@ export class NativeCursor {
         // and consume the receipt at the front of that queue, just before I/O.
         await this.call("review",frame.stamp,undefined,undefined,undefined,{action,commandHash,key},() => verify(true));
       }
-      return details;
+      return preview;
     } finally { this.pending=false; }
   }
 

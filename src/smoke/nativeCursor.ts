@@ -5,7 +5,7 @@ import { CursorReviews, cursorReviewCommand } from "../mobile/cursorReview";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { approvalNotice, cursorApprovalView, pendingCursorInput, updateCursorApproval } from "../mobile/cursorPending";
+import { approvalNotice, cursorApprovalView, pendingCursorInput, phoneReview, updateCursorApproval } from "../mobile/cursorPending";
 import { NativeCursor } from "../mobile/nativeCursor";
 import { CursorHistory, readTranscript } from "../mobile/cursorHistory";
 import { CursorDesktopRequired, CursorNotSubmitted, type CursorCall, type CursorFrame } from "../mobile/cursorUIA";
@@ -270,7 +270,24 @@ async function testPendingQuestion() {
     const beforeAppData=process.env.APPDATA;
     process.env.APPDATA=dir;
     try {
-      const command="git status\ngit diff", cwd="D:\\demo";
+      const command="echo --token=demo-value --dry-run\necho MODE=sample-value", cwd="D:\\demo";
+      const preview=(cmd:string)=>phoneReview({command:cmd,cwd,digest:"local"})?.command;
+      assert.equal(preview("git status\r\ngit diff"),"git status\r\ngit diff");
+      for (const line of ['echo --password "demo value" --dry-run',"echo --token=demo-value && git status",
+        "echo 'Authorization: Bearer demo-value'", "echo API_KEY=demo-value", 'echo {"token":"demo-value"}',
+        "echo --secret=demo-value --token=demo-value", "echo Cookie: a=demo-value; b=demo-value"]) {
+        const masked=preview(line);
+        assert.ok(masked?.includes("隐藏")&&!masked.includes("demo"));
+      }
+      assert.ok(preview("echo --token=demo-value && git status")?.endsWith(" && git status"));
+      assert.equal(preview("echo --token=\nprivate"),undefined);
+      assert.equal(preview("echo --password\n=private"),undefined);
+      assert.equal(preview("echo process.env"),undefined);
+      assert.equal(preview("echo https://user:demo-value@example.invalid"),undefined);
+      assert.equal(preview("echo --secret='demo\nvalue'"),undefined);
+      assert.equal(phoneReview({command:"git status",cwd:"D:\\token=demo-value",digest:"test"})?.cwd,
+        "D:\\token=[已隐藏]");
+      let desktopCommand=command;
       const prepare=(cmd=command,choices:string[]=[],id="one")=>put("terminal",{type:2,toolFormerData:{
         name:"run_terminal_command_v2",toolCallId:id,status:"loading",params:JSON.stringify({command:cmd,cwd}),
         additionalData:{status:"pending",reviewData:{status:"Requested",isShowingInput:false,
@@ -295,7 +312,7 @@ async function testPendingQuestion() {
           assert.equal(op,"review");
           assert.equal(expected,frame.stamp);
           assert.equal(text,undefined);
-          assert.equal(control?.commandHash,sha(command));
+          assert.equal(control?.commandHash,sha(desktopCommand));
           if(control!.action!=="inspect"){
             if(revoked)store.setCursorReview(pin,false);
             guard!();
@@ -312,7 +329,9 @@ async function testPendingQuestion() {
       assert.ok(!cursorReviewCommand.safeParse({...inspect,command:"replacement"}).success);
       const read=async()=>{
         const response=await reviews.handle(channel,pin,inspect,agent,current);
-        assert.ok("challenge" in response && response.command===command && response.cwd===cwd);
+        assert.ok("challenge" in response && response.command===preview(command) && response.cwd===cwd);
+        assert.ok(response.command.includes("--dry-run")&&!JSON.stringify(response).includes("demo-value"));
+        assert.ok(!JSON.stringify(response).includes("sample-value"));
         return {...inspect,id:randomUUID(),action:"allowOnce",confirm:true,challenge:response.challenge} as const;
       };
       await assert.rejects(read(),/未开通/);
@@ -324,13 +343,23 @@ async function testPendingQuestion() {
       nativeKey=sha("changed");
       await assert.rejects(reviews.handle(channel,pin,first,agent,current),/已变化/);
       const secondReview=await read();
-      prepare(command,[],"different-call");
+      desktopCommand=command.replace("demo-value","next-value");
+      assert.equal(preview(desktopCommand),preview(command));
+      prepare(desktopCommand);
       await assert.rejects(reviews.handle(channel,pin,secondReview,agent,current),/已变化/);
+      desktopCommand=command;
+      prepare();
+      const sameCommand=await read();
+      prepare(command,[],"different-call");
+      await assert.rejects(reviews.handle(channel,pin,sameCommand,agent,current),/已变化/);
       prepare(command,["always"]);
       await assert.rejects(read(),/不支持/);
-      prepare("git diff --token=secret");
-      await assert.rejects(read(),/敏感/);
+      for (const hidden of ["\u202e", "\u200b", "\u0000", "\r"]) {
+        prepare("git diff"+hidden+" --stat");
+        await assert.rejects(read(),/无法完整显示/);
+      }
       prepare();
+      assert.ok(!JSON.stringify([pendingCursorInput(task,latest,dir),card,saved]).includes("demo-value"));
       const third=await read();
       const clock=Date.now;
       try {
@@ -345,6 +374,7 @@ async function testPendingQuestion() {
       const decision=await read();
       const reply=await reviews.handle(channel,pin,decision,agent,current);
       assert.ok("text" in reply && reply.text.includes("允许"));
+      assert.ok(!JSON.stringify([decision,reply]).includes("demo-value"));
       await assert.rejects(read(),/已提交/);
       await assert.rejects(new CursorReviews(store).handle({},pin,inspect,agent,current),/已提交/);
       put("another",{type:2,toolFormerData:{name:"run_terminal_command_v2",toolCallId:"last",status:"loading",
