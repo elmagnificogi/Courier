@@ -35,6 +35,22 @@ class CourierApp : Application() {
     private val saved by lazy { getSharedPreferences("computers", MODE_PRIVATE) }
     private val notifications by lazy { getSystemService(NotificationManager::class.java) }
     private val cache by lazy { OfflineCache(this) }
+    internal val recentHistory = RecentHistory(transferScope, SystemClock::elapsedRealtime) { key, message ->
+        fun current() = pcs[key.pin]?.let { pc ->
+            val turn = pc.turns[key.target]
+            pc.live(key.target) && turn?.session == key.session && turn.historyKey(key.pin) == key
+        } == true
+        if (!current()) throw LinkLost()
+        request(key.pin, message).also { if (!current()) throw LinkLost() }
+    }
+
+    private fun preload(pc: Pc, turn: Turn) {
+        if (!visible || "history" !in pc.features || !pc.live(turn.target) ||
+            turn.session.isBlank() || turn.historyOrigin.isNotEmpty() || turn.minimized) return
+        // Avoid fetching every open editor on computers with many windows.
+        if (pc.windows.indexOfFirst { it.target == turn.target } !in 0..1) return
+        recentHistory.prefetch(pc.endpoint.pin, turn, "historyDelta" in pc.features)
+    }
     val drafts by lazy { DraftBook(this) }
     internal var incoming by mutableStateOf<Incoming?>(null)
     var destination by mutableStateOf<Destination?>(null)
@@ -135,6 +151,7 @@ class CourierApp : Application() {
 
     fun clearCache(notify: Boolean = true) {
         thumbnails.evictAll()
+        recentHistory.clear()
         cache.configure(settings, clear = notify)
         pcs.toMap().forEach { (pin, pc) ->
             if (!pc.online) pcs[pin] = pc.copy(turns = emptyMap(), windows = emptyList(), tasks = emptyList(), sequence = 0)
@@ -178,6 +195,7 @@ class CourierApp : Application() {
 
     fun add(pc: Endpoint, token: String? = null) {
         links.remove(pc.pin)?.stop()
+        recentHistory.clear(pc.pin)
         val mode = RouteMode.entries.find { it.name == preferences.getString("route." + pc.pin,null) }
             ?.takeIf { pc.paths(it).isNotEmpty() } ?: RouteMode.AUTO
         val base = alias(Pc(pc, mode = mode, clearedIssues = clearedIssues(pc.pin),
@@ -219,6 +237,7 @@ class CourierApp : Application() {
         clearAlerts(id)
         transfers.values.filter { it.pin == id }.forEach { it.job.cancel() }
         downloadedFiles.forget(id)
+        recentHistory.clear(id)
         drafts.forget(id)
         forgetSessions(id)
         thumbnails.evictAll()
@@ -249,6 +268,7 @@ class CourierApp : Application() {
         } else {
             reading?.let { markRead(it.tag) }
             updates.check()
+            pcs.values.forEach { pc -> pc.turns.values.forEach { preload(pc, it) } }
         }
         if (show && settings.background && (!backgroundActive || !canNotify())) setBackground(true)
         updateConnections()
@@ -267,8 +287,8 @@ class CourierApp : Application() {
 
     fun send(id: String, data: JSONObject): Boolean {
         val target = data.optString("target")
-        // Background quota reads must not show toasts if the link drops mid-refresh.
-        if (data.optString("type") == "usage") return pcs[id]?.live(target) == true &&
+        // Speculative reads must not show toasts if the link drops mid-refresh.
+        if (data.optString("type") == "usage" || data.optString("type") == "history") return pcs[id]?.live(target) == true &&
             links[id]?.socket?.send(data.toString()) == true
         val turn = pcs[id]?.turns?.get(target)
         val approval = turn?.approval
@@ -468,6 +488,7 @@ class CourierApp : Application() {
             blocked = fatal
             if (fatal) {
                 clearAlerts(id)
+                recentHistory.clear(id)
                 thumbnails.evictAll()
                 cache.forget(id)
             }
@@ -602,6 +623,8 @@ class CourierApp : Application() {
                             val target = msg.getJSONObject("view").getString("target")
                             val turn = next.turns.getValue(target)
                             val old = previous.turns[target]
+                            if (!previous.live(target) || old?.historySession != turn.historySession ||
+                                old.historyOrigin.isNotEmpty() && turn.historyOrigin.isEmpty()) preload(next, turn)
                             val task = next.activity(turn).task
                             val ticket = task?.id ?: turn.turnId.takeIf { it.isNotBlank() }?.let { "turn:$it" }.orEmpty()
                             val dest = Destination(id, target, turn.draftScope, ticket)

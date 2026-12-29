@@ -297,7 +297,7 @@ export async function testMobileFlow(root: string, pin: string, tls: { ca: strin
     otherSocket.send(JSON.stringify(upload));
     await wait(()=>ack?.offset === 3);
     assert.ok(!service.idle());
-    assert.ok(features.includes("imagePreview") && features.includes("steer") && features.includes("usage"));
+    assert.ok(features.includes("imagePreview") && features.includes("steer") && features.includes("usage") && features.includes("historyDelta"));
     for (const [key, detail] of [[imageKey, false], [file!.key, true]] as const) {
       const id = randomUUID();
       otherSocket.send(JSON.stringify({type:"file", op:"preview", key, id, detail}));

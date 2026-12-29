@@ -647,7 +647,7 @@ fun Conversation(app: CourierApp, pc: Pc, target: String, back: () -> Unit, tick
                 val canLoad = turn != null && turn.session.isNotBlank() && "history" in pc.features
                 // Native history belongs to the session. A queue receipt or a new turn
                 // must not discard pages, selection, search or the reading position.
-                val history = if (turn != null && canLoad) key(id, target, turn.historySession) {
+                val history = if (turn != null && canLoad) key(turn.historyKey(id)) {
                     conversationHistory(app, pc, turn, currentTask, arriving, prompt, sentHistory, scroll, anchor, if (seeking) ticket else "", consumed) { follow = false }
                 } else null
                 val archived = history?.archived == true

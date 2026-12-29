@@ -845,7 +845,7 @@ async function test() {
       const socket = new WebSocket(url + "?since=" + since, { ...tls, key: phone.private, cert: phone.cert });
       const events: Array<{ type: string; code?: string; replay?: boolean; task?: Task; seq?: number;
         id?: string; accepted?: boolean; data?: string; done?: boolean; path?: string; offset?: number;
-        diff?: string; files?: {key:string}[]; rows?: {prompt:string}[]; features?: string[] }> = [];
+        diff?: string; files?: {key:string}[]; rows?: {prompt:string; stamp?:string; reuse?:string}[]; features?: string[] }> = [];
       socket.on("message", data => events.push(JSON.parse(data.toString())));
       const get = async (type: string, status?: string) => {
         for (let i = 0; i < 120; i++) {
@@ -971,7 +971,15 @@ async function test() {
     first.send({type:"history",target:w.target,session:"wrong",id:randomUUID()});
     await first.get("error");
     first.send({type:"history",target:w.target,session:"a",id:randomUUID()});
-    assert.equal((await first.get("history")).rows![0]!.prompt,"hello");
+    const legacyRow = (await first.get("history")).rows![0]!;
+    assert.equal(legacyRow.prompt,"hello");
+    assert.equal(legacyRow.stamp, undefined);
+    first.send({type:"history",target:w.target,session:"a",id:randomUUID(),known:[]});
+    const fresh = (await first.get("history")).rows![0]!;
+    assert.equal(fresh.prompt, "hello");
+    assert.match(fresh.stamp!, /^[a-f0-9]{64}$/);
+    first.send({type:"history",target:w.target,session:"a",id:randomUUID(),known:[fresh.stamp]});
+    assert.deepEqual((await first.get("history")).rows![0], {reuse:fresh.stamp});
     first.send({type:"receipt",id:send.id});
     assert.equal((await first.get("task","done")).replay,true);
     first.send({type:"receipt",id:randomUUID()});

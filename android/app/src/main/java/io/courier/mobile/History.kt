@@ -192,15 +192,17 @@ internal fun conversationHistory(app: CourierApp, pc: Pc, turn: Turn, task: Task
     val pin = pc.endpoint.pin
     val live = pc.live(turn.target) && turn.historyOrigin.isEmpty()
     val scope = rememberCoroutineScope()
-    var rows by remember { mutableStateOf(emptyList<PastTurn>()) }
-    var cursor by remember { mutableStateOf("") }
-    var more by remember { mutableStateOf(true) }
+    val seed = remember { app.recentHistory.peek(turn.historyKey(pin)) }
+    var rows by remember { mutableStateOf(seed?.rows.orEmpty().asReversed().filter { it.hasContent() }) }
+    var cursor by remember { mutableStateOf(seed?.next.orEmpty()) }
+    var more by remember { mutableStateOf(seed == null || cursor.isNotBlank()) }
+    var seeded by remember { mutableStateOf(seed != null) }
     var loading by remember { mutableStateOf(false) }
     val head = turn.turnId to turn.historyScope(prompt)?.second
     var requestedHead by remember { mutableStateOf<Pair<String, String?>?>(null) }
     var updatingHead by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf("") }
-    var source by remember { mutableStateOf("") }
+    var source by remember { mutableStateOf(seed?.source.orEmpty()) }
     var query by remember { mutableStateOf<String?>(null) }
     val onPause by rememberUpdatedState(pause)
     val previous by rememberUpdatedState(sent?.takeIf { it.replaced(turn, task) })
@@ -222,15 +224,14 @@ internal fun conversationHistory(app: CourierApp, pc: Pc, turn: Turn, task: Task
                         return@launch
                     }
                 }
-                val msg = app.request(pin, obj("type" to "history", "id" to UUID.randomUUID().toString(),
-                    "target" to turn.target, "session" to turn.session, "cursor" to if (refresh || initial) "" else cursor))
-                check(msg.getString("target") == turn.target && msg.getString("session") == turn.session)
-                val page = msg.getJSONArray("rows").mapRows {
-                    PastTurn(it.getString("id"), it.optLong("at"), it.getString("prompt"), it.optString("steps"), it.getString("text"), it.optLong("finishedAt"), it.imageKeys())
-                }
+                val result = if (initial) app.recentHistory.latest(pin, turn, "historyDelta" in pc.features)
+                else readHistoryPage(turn.historyKey(pin), app.request(pin, obj("type" to "history",
+                    "id" to UUID.randomUUID().toString(), "target" to turn.target, "session" to turn.session,
+                    "cursor" to if (refresh) "" else cursor)))
+                val page = result.rows
+                val origin = result.source
                 if (refresh) {
                     // Keep the reading position, older pages and their pagination cursor.
-                    val origin = msg.getString("source")
                     val reply = turn.historyReply(origin, page.singleOrNull { it.id == turn.turnId })
                     if (reply != null && (source == origin || rows.isEmpty())) {
                         source = origin
@@ -238,15 +239,29 @@ internal fun conversationHistory(app: CourierApp, pc: Pc, turn: Turn, task: Task
                     }
                     return@launch
                 }
-                val origin = msg.getString("source")
                 val recent = page.asReversed().filter { it.hasContent() }
                 // A transient task-only fallback has different IDs and cursors.
                 // It must never replace an already loaded native transcript.
                 if (origin == "tasks" && source.isNotBlank() && source != origin) return@launch
                 if (initial && source.isNotBlank() && source == origin) {
+                    if (seeded) {
+                        // A gap wider than a page must not splice two unrelated
+                        // ranges together or skip the turns between them.
+                        seeded = false
+                        if (recent.isNotEmpty()) {
+                            val updated = mergeRecent(rows.filter { old -> recent.any { it.id == old.id } }, recent)
+                            if (updated.size > rows.size && query.isNullOrBlank()) anchor.onPrepend()
+                            rows = updated
+                            cursor = result.next
+                            more = cursor.isNotBlank()
+                        }
+                        return@launch
+                    }
                     // Refresh only the newest page. The cursor still belongs to
                     // the oldest page the user has loaded.
-                    rows = mergeRecent(rows, recent)
+                    val updated = mergeRecent(rows, recent)
+                    if (updated.size > rows.size && query.isNullOrBlank()) anchor.onPrepend()
+                    rows = updated
                     return@launch
                 }
                 val merged = when {
@@ -256,9 +271,10 @@ internal fun conversationHistory(app: CourierApp, pc: Pc, turn: Turn, task: Task
                     else -> recent
                 }
                 if (merged.size > rows.size && query.isNullOrBlank()) anchor.onPrepend()
+                seeded = false
                 source = origin
                 rows = merged
-                val next = msg.optString("next")
+                val next = result.next
                 more = next.isNotBlank() && next != cursor
                 cursor = next
             } catch (e: Exception) {

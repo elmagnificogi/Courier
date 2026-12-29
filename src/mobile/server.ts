@@ -44,7 +44,7 @@ const command = z.discriminatedUnion("type", [
   z.object({ type: z.literal("ping") }),
   z.object({ type: z.literal("receipt"), id: z.string().uuid() }),
   z.object({ type: z.literal("history"), target, session: z.string().max(2048), id: z.string().uuid(),
-    cursor: z.string().max(8192).default("") }),
+    cursor: z.string().max(8192).default(""), known: z.array(hex).max(6).optional() }),
   z.object({ type: z.literal("forget") }),
   z.object({ type: z.literal("sessions"), target }),
   z.object({ type: z.literal("switch"), target, revision: hex, key: z.string().min(1).max(2048).optional() }),
@@ -591,8 +591,16 @@ export async function serveMobile(store: MobileStore, host: string, port: number
         }
       }
       if (!allowed(socket) || !sameSession()) throw new Error("会话已切换，请重新打开。");
+      const result = page ?? taskHistory(store.history(), msg.target, msg.session, msg.cursor);
+      // The complete ordered list still describes the page boundary. Only omit
+      // payloads the caller already holds, after the normal session checks.
+      const known = !msg.cursor && msg.known;
+      const rows = known ? result.rows.map(row => {
+        const stamp = sha(JSON.stringify([result.source, row]));
+        return known.includes(stamp) ? { reuse: stamp } : { ...row, stamp };
+      }) : result.rows;
       return emit(socket, { type: "history", id: msg.id, target: msg.target, session: msg.session,
-        ...(page ?? taskHistory(store.history(), msg.target, msg.session, msg.cursor)) });
+        source: result.source, next: result.next, rows });
     }
     const view = browser.views.get(msg.target);
     if (msg.type === "outbox") {
@@ -1054,7 +1062,7 @@ export async function serveMobile(store: MobileStore, host: string, port: number
       clients.set(socket, pin);
       browse(pin);
       emit(socket, { type: "ready", v: 1, version, maintenance: maintenanceText, name, pin: identity.pin, ...(host ? {} : { routes: paths.routes }),
-        features: [...(streams.has(socket) ? ["fileResume", "queueActions", "outbox", "parallel", "tracking", "stream", "delivery", "usage", ...(local ? ["steer"] : [])] : []), "history", "receipts", "delta", "files", "imagePreview", "codexProjects", ...(launch ? ["launchDesktop"] : []),
+        features: [...(streams.has(socket) ? ["fileResume", "queueActions", "outbox", "parallel", "tracking", "stream", "delivery", "usage", "historyDelta", ...(local ? ["steer"] : [])] : []), "history", "receipts", "delta", "files", "imagePreview", "codexProjects", ...(launch ? ["launchDesktop"] : []),
           ...(access?.cursor ? ["cursorReviewSetup", ...(reviews.accessChange(socket,pin)?.enabled ? ["cursorReview"] : [])] : []),
           ...(launch && access?.cursor ? ["launchAgents"] : []), ...(maintenance ? ["restart"] : []),
           ...(maintenance?.upgrade ? ["upgrade"] : [])] });
