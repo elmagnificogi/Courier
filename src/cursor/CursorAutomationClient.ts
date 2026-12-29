@@ -239,14 +239,14 @@ export class CursorAutomationClient {
         }
         const focused = await this.focusChatInput(client, focusOptions);
         if (!focused) {
-          return { delivered: false, responseSnippet: null as string | null, cancelled: false };
+          return { delivered: false, responseSnippet: null, cancelled: false };
         }
 
         const baseline = await this.readTurnSnapshot(client);
         await options?.beforeSubmit?.(client);
         const injected = await this.injectPromptText(client, prompt);
         if (!injected) {
-          return { delivered: false, responseSnippet: null as string | null, cancelled: false };
+          return { delivered: false, responseSnippet: null, cancelled: false };
         }
 
         await this.cdp.sendShortcut(client, "Enter", "Enter", 13, 0);
@@ -268,8 +268,8 @@ export class CursorAutomationClient {
 
       if (relayResult.responseSnippet) {
         return {
-          text: relayResult.responseSnippet,
-          metadata: { status: "delivered" }
+          text: relayResult.responseSnippet.text,
+          metadata: { status: relayResult.responseSnippet.status, turnId: relayResult.responseSnippet.turnId ?? "" }
         };
       }
 

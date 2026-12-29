@@ -33,7 +33,7 @@ export interface View {
   target: string; session: string; title: string; revision: string; prompt: string; text: string;
   tabKey?: string; turnId?: string; startedAt?: number; finishedAt?: number;
   projectKey?: string;
-  busy: boolean; stop: boolean; question: string; choices: string[]; submit: boolean;
+  busy: boolean; stop: boolean; stopped?: boolean; failed?: boolean; question: string; choices: string[]; submit: boolean;
   asyncQuestion?: boolean; questionHidden?: boolean; questionHint?: string;
   selected?: number[]; freeform?: boolean; readOnly?: boolean; minimized?: boolean;
 }
@@ -126,7 +126,8 @@ export class Desktop {
     const busy = !!(turn.busy || turn.stop || controls.stop);
     const revision = sha(JSON.stringify([this.target, session, turn.key, turn.prompt, busy, controls, busy ? "" : text]));
     return { target: this.target, session, title: clean(active[0]?.title ?? "当前会话").slice(0, 180),
-      revision, prompt: clean(turn.prompt), text: clean(text), busy, ...controls,
+      revision, prompt: clean(turn.prompt), text: clean(text), busy, stopped: turn.stopped, ...controls,
+      turnId: clean(turn.key || "").slice(0, 256),
       question: clean(controls.question), choices: controls.choices.map(clean) };
   }
 

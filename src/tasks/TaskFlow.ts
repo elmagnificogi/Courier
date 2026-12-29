@@ -23,12 +23,28 @@ export function finalDisplay(event: AgentProgressEvent | undefined, reply: strin
   return prior + "\n\n" + reply;
 }
 
-export function resultStatus(text: string, meta?: BridgeResponse["metadata"]): TaskStatus {
-  if (meta?.status === "queued" || meta?.status === "failed" || meta?.status === "tracking" ||
-      meta?.status === "question" || meta?.status === "interrupted") return meta.status;
-  if (meta?.stopped || meta?.status === "stopped" || /任务已停止/.test(text)) return "stopped";
-  if ((meta?.status && meta.status !== "delivered" && meta.status !== "done") || text.includes("已到等待上限")) return "interrupted";
-  return /[?？]\s*$/.test(text) ? "question" : "done";
+// Only the adapter knows whether a question is actionable. Reply text can
+// contain arbitrary instructions, punctuation and even quoted error messages.
+export function resultStatus(_text: string, meta?: BridgeResponse["metadata"]): TaskStatus {
+  if (meta?.stopped === true) return "stopped";
+  switch (meta?.status) {
+    case "queued": case "failed": case "tracking": case "running":
+    case "question": case "stopped": case "interrupted": return meta.status;
+    case undefined: case "done": case "delivered": return "done";
+    default: return "interrupted";
+  }
+}
+
+export type ViewState = "idle" | "readonly" | "running" | "question" | "stopped" | "failed" | "done";
+
+export function viewState(view: { readOnly?: boolean; question: string; busy: boolean; text: string;
+  stopped?: boolean; failed?: boolean }): ViewState {
+  if (view.readOnly) return "readonly";
+  if (view.question.trim()) return "question";
+  if (view.busy) return "running";
+  if (view.failed) return "failed";
+  if (view.stopped) return "stopped";
+  return view.text.trim() ? "done" : "idle";
 }
 
 // A single timeline per request. The IM transport can stream display while

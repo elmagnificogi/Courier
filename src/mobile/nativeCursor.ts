@@ -98,7 +98,7 @@ export class NativeCursor {
     const revision=sha(JSON.stringify([target,f.stamp,session,turn?.turnId]));
     const view:View={...base,session,revision,tabKey:activeTab(f),prompt,text:text.slice(-120000),question,choices,selected,
       turnId:turn?.turnId ?? "", startedAt:turn?.startedAt ?? 0, finishedAt:turn?.finishedAt ?? 0,
-      busy:f.busy,stop:f.stop,submit:f.submit,freeform:f.freeform,questionHint:f.hint};
+      busy:f.busy,stop:f.stop,failed:!!turn?.failed,submit:f.submit,freeform:f.freeform,questionHint:f.hint};
     if (question && (question!==f.question || choices.some((c,i)=>c!==f.choices[i]))) {
       Object.assign(view,{question:"",choices:[],submit:false,freeform:false,questionHint:"提问含有敏感信息，请在电脑上操作。"});
     }
@@ -290,11 +290,11 @@ export class NativeCursor {
         await options.onProgress?.({phase:"working",text:"Cursor 正在处理",display:previous});
       }
       if (view.busy || view.question) {stable=0;continue;}
-      if(turn?.failed)return {text:previous||"Cursor 执行失败。",metadata:{status:"failed"}};
-      if((turn?.ended && turn.at>=start)|| (previous&&++stable>=5))return {text:previous||"Cursor 本轮没有返回正文。",metadata:{status:"delivered"}};
+      if(turn?.failed)return {text:previous||"Cursor 执行失败。",metadata:{turnId:turnId ?? "",status:"failed"}};
+      if((turn?.ended && turn.at>=start)|| (previous&&++stable>=5))return {text:previous||"Cursor 本轮没有返回正文。",metadata:{turnId:turnId ?? "",status:"delivered"}};
     }
-    if (options.signal?.aborted) return {text:"已取消等待，桌面任务可能仍在执行。",metadata:{status:"interrupted"}};
-    if (signal.aborted) return {text:previous+"\n任务已停止。",metadata:{status:"delivered",stopped:true}};
-    return {text:previous+"\n会话已切换或跟踪中断，请查看桌面任务。",metadata:{status:"interrupted"}};
+    if (options.signal?.aborted) return {text:"已取消等待，桌面任务可能仍在执行。",metadata:{turnId:turnId ?? "",status:"interrupted"}};
+    if (signal.aborted) return {text:previous+"\n任务已停止。",metadata:{turnId:turnId ?? "",status:"delivered",stopped:true}};
+    return {text:previous+"\n会话已切换或跟踪中断，请查看桌面任务。",metadata:{turnId:turnId ?? "",status:"interrupted"}};
   }
 }

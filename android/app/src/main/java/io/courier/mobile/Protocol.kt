@@ -78,7 +78,7 @@ data class Turn(val target: String, val title: String, val session: String, val 
     val freeform: Boolean = false, val selected: List<Int> = emptyList(),
     val readOnly: Boolean = false, val minimized: Boolean = false,
     val turnId: String = "", val startedAt: Long = 0, val finishedAt: Long = 0,
-    val projectKey: String = "") {
+    val projectKey: String = "", val state: String = "") {
     val draftScope get() = session.ifEmpty { projectKey }
     val cursorWindow get() = target.startsWith("cursor:uia-")
     val canAnswer get() = !readOnly && question.isNotBlank() && (cursorWindow || target == "codex:local" || choices.isNotEmpty())
@@ -92,28 +92,53 @@ data class Turn(val target: String, val title: String, val session: String, val 
                 o.optBoolean("asyncQuestion"), o.optString("questionHint"), o.optBoolean("questionHidden"),
                 o.optBoolean("freeform"), o.optJSONArray("selected")?.let { a -> List(a.length()) { a.getInt(it) } }.orEmpty(),
                 o.optBoolean("readOnly"), o.optBoolean("minimized"), o.optString("turnId"),
-                o.optLong("startedAt"), o.optLong("finishedAt"), o.optString("projectKey"))
+                o.optLong("startedAt"), o.optLong("finishedAt"), o.optString("projectKey"), o.optString("state"))
         }
     }
 }
 data class Task(val id: String, val target: String, val session: String, val title: String, val prompt: String,
-    val text: String, val status: String, val at: Long, val startedAt: Long = at, val seq: Long = 0) {
+    val text: String, val status: String, val at: Long, val startedAt: Long = at, val seq: Long = 0,
+    val turnId: String = "", val revision: String = "") {
     val desktopPending get() = status == "queued" || status == "tracking"
     val inFlight get() = desktopPending || status == "running"
+    val unfinished get() = inFlight || status == "question"
+    fun matches(turn: Turn): Boolean {
+        if (target != turn.target || session != turn.draftScope) return false
+        if (turnId.isNotEmpty() && turn.turnId.isNotEmpty()) {
+            if (turnId == turn.turnId) return true
+            // A desktop queue receipt can arrive before its view.
+            return inFlight && startedAt > maxOf(turn.startedAt, turn.finishedAt) && turn.startedAt > 0
+        }
+        if (inFlight) return true
+        if (maxOf(turn.startedAt, turn.finishedAt) > at) return false
+        if (status == "failed" || status == "interrupted") {
+            if (turn.busy || turn.question.isNotBlank()) return false
+            if (revision.isNotEmpty()) return revision == turn.revision
+            return turn.text.isBlank() && (prompt.trim() == turn.prompt.trim() ||
+                turn.session.isEmpty() && turn.projectKey.isNotEmpty())
+        }
+        if (prompt.trim() != turn.prompt.trim()) return false
+        if (status == "question") return turn.question.isNotBlank()
+        return turn.text.isNotBlank() && text.trimEnd().endsWith(turn.text.trim()) &&
+            (turn.startedAt <= 0 || turn.startedAt >= startedAt - 2000)
+    }
+
     fun showsCurrentTurn(turn: Turn?): Boolean {
         if (turn == null || target != turn.target || session != turn.session) return false
         if (turn.cursorWindow) return false
         // Local Codex publishes one coherent view for chat. Only the initial queue
         // receipt may precede it. Task history can contain a text copy of a card.
         if (target == "codex:local") {
-            return status == "queued" && turn.question.isBlank() && prompt.trim() != turn.prompt.trim()
+            return status == "queued" && turn.question.isBlank() &&
+                (prompt.trim() != turn.prompt.trim() || revision.isNotBlank() && revision == turn.revision)
         }
         if (inFlight) return true
         return prompt.trim() == turn.prompt.trim() && turn.text.isNotBlank() && text.trimEnd().endsWith(turn.text.trim())
     }
     companion object {
         fun read(o: JSONObject) = Task(o.getString("id"), o.getString("target"), o.getString("session"),
-            o.getString("title"), o.getString("prompt"), o.getString("text"), o.getString("status"), o.getLong("at"), o.optLong("startedAt", o.getLong("at")))
+            o.getString("title"), o.getString("prompt"), o.getString("text"), o.getString("status"), o.getLong("at"), o.optLong("startedAt", o.getLong("at")),
+            o.optLong("seq"), o.optString("turnId"), o.optString("revision"))
     }
 }
 data class Pc(val endpoint: Endpoint, val status: String = "正在连接", val online: Boolean = false, val code: String = "",
@@ -123,7 +148,8 @@ data class Pc(val endpoint: Endpoint, val status: String = "正在连接", val o
     val synced: Set<String> = emptySet(), val firstSnapshot: Boolean = false,
     val features: Set<String> = emptySet(), val sequence: Long = 0, val replaying: Boolean = false,
     val via: String = "", val rtt: Long = 0, val mode: RouteMode = RouteMode.AUTO,
-    val offlineSince: Long = System.currentTimeMillis(), val busySince: Map<String,Long> = emptyMap()) {
+    val offlineSince: Long = System.currentTimeMillis(), val busySince: Map<String,Long> = emptyMap(),
+    val version: String = "", val maintenance: String = "", val lastOnline: Long = 0, val serverName: String = endpoint.name) {
     val connectionLabel get() = if (!online || via.isEmpty()) status
         else via + "在线" + if (rtt > 0) " · " + rtt + " ms" else ""
     // Cached views are for reading only. A new connection must confirm each target.
@@ -141,12 +167,21 @@ data class Pc(val endpoint: Endpoint, val status: String = "正在连接", val o
             val features = m.optJSONArray("features")?.let { a -> List(a.length()) { a.getString(it) }.toSet() }.orEmpty()
             val updated = m.optJSONObject("routes")?.let { endpoint.withRoutes(it) } ?: endpoint
             copy(endpoint = updated.copy(name = m.getString("name")), status = "在线", online = true,
+                version = m.optString("version"), maintenance = m.optString("maintenance"), serverName = m.getString("name"), lastOnline = System.currentTimeMillis(),
                 features = features, replaying = "delta" in features,
                 code = "", synced = emptySet(), firstSnapshot = true, sessions = emptyMap(),
                 controlId = "", controlOk = false)
         }
+        "maintenanceState" -> copy(maintenance = m.getString("text"))
         "routes" -> copy(endpoint = endpoint.withRoutes(m.getJSONObject("routes")))
-        "synced" -> copy(sequence = m.getLong("seq"), replaying = false)
+        "synced" -> {
+            val high = m.getLong("seq")
+            val ids = m.optJSONArray("ids")?.let { a -> List(a.length()) { a.getString(it) }.toSet() }
+            // A long-offline task can finish and be pruned before we reconnect.
+            // Preserve events newer than this replay's high-water mark.
+            copy(sequence = high, replaying = false, tasks = if (ids == null) tasks
+                else tasks.filter { it.id in ids || it.seq > high })
+        }
         "pending" -> copy(code = m.getString("code"), status = "待电脑确认")
         "controlResult" -> copy(controlId = m.getString("id"), controlOk = m.getBoolean("ok"))
         "windows" -> {
@@ -182,9 +217,46 @@ data class Pc(val endpoint: Endpoint, val status: String = "正在连接", val o
             val checkpoint = if (replaying) sequence else maxOf(sequence, seq)
             if (cached == task || cached != null && (seq > 0 && cached.seq > seq ||
                     m.optBoolean("replay") && cached.at >= task.at && cached.seq >= seq)) this
-            else copy(sequence = checkpoint, tasks = (listOf(task) + tasks.filterNot { it.id == task.id })
-                .sortedByDescending { it.at }.take(200))
+            else copy(sequence = checkpoint, tasks = retainTasks(listOf(task) + tasks.filterNot { it.id == task.id }))
         }
         else -> this
     }
+}
+
+internal fun retainTasks(tasks: List<Task>): List<Task> {
+    var finished = 0
+    return tasks.sortedByDescending { it.at }.filter { it.unfinished || ++finished <= 200 }
+}
+
+internal data class ActivityState(val task: Task?, val state: String) {
+    val pending get() = state == "question"
+    val busy get() = state == "running" || state == "queued" || state == "tracking"
+    val problem get() = state == "failed" || state == "interrupted"
+    val label get() = when (state) {
+        "question" -> "待回答"
+        "cached" -> "只读缓存"
+        "readonly" -> "只读"
+        "idle" -> "空闲"
+        "answered" -> "已回复"
+        "failed" -> if (task?.status == "failed") "发送失败" else "执行失败"
+        else -> statusText(state)
+    }
+}
+
+// Only consider the newest receipt in this scope. Searching older receipts by
+// matching prompt would resurrect a previous failed send after a desktop reply.
+internal fun Pc.activity(turn: Turn): ActivityState {
+    val task = tasks.firstOrNull { it.target == turn.target && it.session == turn.draftScope }?.takeIf { it.matches(turn) }
+    val state = when {
+        !live(turn.target) -> "cached"
+        turn.readOnly || turn.state == "readonly" -> "readonly"
+        turn.question.isNotBlank() || turn.state == "question" -> "question"
+        task?.desktopPending == true -> task.status
+        turn.busy || turn.state == "running" || task?.inFlight == true -> "running"
+        turn.state == "failed" || turn.state == "stopped" -> turn.state
+        task != null && task.status != "question" -> task.status
+        turn.text.isNotBlank() || turn.state == "done" -> "answered"
+        else -> "idle"
+    }
+    return ActivityState(task, state)
 }

@@ -111,6 +111,10 @@ export class CodexQuestions {
     return { current, group, hidden: entries.filter(e => e.state === "dismissed"), queued: entries.some(e => e.state === "queued") };
   }
 
+  pending(session: string, turn: string, rows: AsyncQuestion[]) {
+    return !!this.form(session, turn, rows).current;
+  }
+
   decorate(view: View, turn: string, rows: AsyncQuestion[]): View {
     if (!rows.length || view.question) return view;
     const { current, group, hidden, queued } = this.form(view.session, turn, rows);

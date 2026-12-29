@@ -67,28 +67,17 @@ fun dashboard(pc: Pc): List<DeskRow> {
         if (pc.online) 0 else pc.offlineSince, problem = !pc.online))
     for (w in pc.windows) {
         val v = pc.turns[w.target] ?: continue
-        val t = latest.find { it.target == w.target && it.session == v.draftScope &&
-            (it.inFlight || it.prompt.trim() == v.prompt.trim() ||
-                it.status in listOf("failed", "interrupted") && it.at >= maxOf(v.startedAt, v.finishedAt)) }
+        val activity = pc.activity(v)
+        val t = activity.task
         val live = pc.live(w.target)
-        val pending = live && (v.question.isNotBlank() ||
-            !v.busy && !v.readOnly && (t?.status == "question" || v.text.trimEnd().lastOrNull() in listOf('?', '？')))
-        val busy = live && (v.busy || t?.inFlight == true)
-        val status = when {
-            !live -> "只读缓存"
-            pending -> "待回答"
-            t?.desktopPending == true -> statusText(t.status)
-            busy -> "执行中"
-            v.readOnly -> "只读"
-            t != null && t.status != "question" -> statusText(t.status)
-            v.text.isNotBlank() -> "已回复"
-            else -> "空闲"
-        }
+        val pending = activity.pending
+        val busy = activity.busy
+        val status = activity.label
         rows.add(DeskRow(Destination(pin, w.target, v.draftScope, t?.id.orEmpty()), v.title.ifBlank { w.title },
             v.question.ifBlank { t?.prompt ?: v.prompt.ifBlank { w.title } }, status,
             when { pending -> 0; busy -> 1; live -> 3; else -> 5 }, t?.at ?: maxOf(v.startedAt, v.finishedAt),
             if (busy && !pending) v.startedAt.takeIf { it > 0 } ?: t?.takeIf { it.inFlight }?.startedAt ?: pc.busySince[w.target] ?: 0 else 0,
-            problem = live && !pending && !busy && t?.status in listOf("failed", "interrupted")))
+            problem = activity.problem))
     }
     for (t in latest) {
         if (pc.turns[t.target]?.draftScope == t.session) continue
@@ -172,6 +161,7 @@ fun LazyListScope.workbench(app: CourierApp, pcs: List<Pc>, now: Long, query: St
             Row(verticalAlignment = Alignment.CenterVertically) {
                 val ide = row.dest.target.substringBefore(':').replaceFirstChar { it.uppercase() }
                 Label(listOf(pc.endpoint.name, ide, pc.via).filter(String::isNotBlank).joinToString("  /  "), pine, Modifier.weight(1f))
+                if (app.unread.containsKey(row.dest.tag)) Text("●  ", color = Color(0xFFBD322A))
                 Badge(row.status, row.rank == 0 || row.problem)
             }
             Text(row.title, fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
@@ -188,8 +178,9 @@ fun TaskLanding(app: CourierApp, pc: Pc, d: Destination, back: () -> Unit) {
     val turn = pc.turns[d.target]
     val live = pc.live(d.target)
     val task = pc.tasks.find { it.id == d.task && it.session == d.session && it.target == d.target }
-        ?: pc.tasks.find { it.session == d.session && it.target == d.target }
+        ?: pc.tasks.find { d.task.isEmpty() && it.session == d.session && it.target == d.target }
     LaunchedEffect(live, d) {
+        if (task != null) app.markRead(d.tag)
         if (live) app.send(d.pin, obj("type" to "sessions", "target" to d.target))
     }
     val draft = d.target == "codex:local" && d.session.startsWith("project:")
@@ -213,6 +204,7 @@ fun TaskLanding(app: CourierApp, pc: Pc, d: Destination, back: () -> Unit) {
                 "key" to if (draft) row.projectKey else row.key))
         }) { Text(if (draft) "返回项目 · " + row.projectLabel else "打开会话 · " + row.title) }
         if (task != null) TaskCard(task, pc.endpoint.name, showOpen = false, open = back)
+        else if (d.task.isNotBlank()) Label("原任务未同步或已过期。")
         if (!pc.online) OutlinedButton({ app.reconnect(d.pin) }) { Text("重连电脑") }
     }
 }

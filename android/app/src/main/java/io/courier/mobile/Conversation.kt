@@ -141,12 +141,19 @@ fun TaskCard(task: Task, computer: String, showOpen: Boolean = true, open: () ->
 }
 
 @Composable
-fun Conversation(app: CourierApp, pc: Pc, target: String, back: () -> Unit) {
+fun Conversation(app: CourierApp, pc: Pc, target: String, back: () -> Unit, ticket: String, consumed: () -> Unit) {
     val id = pc.endpoint.pin
     val turn = pc.turns[target]
     val window = pc.windows.find { it.target == target }
+    DisposableEffect(id, target, turn?.draftScope) {
+        val dest = turn?.let { Destination(id, target, it.draftScope) }
+        app.reading = dest
+        if (dest != null) app.markRead(dest.tag)
+        onDispose { if (app.reading == dest) app.reading = null }
+    }
     val live = turn != null && pc.live(target)
-    val task = pc.tasks.firstOrNull { it.target == target && it.session == turn?.draftScope }
+    val activity = turn?.let { pc.activity(it) }
+    val task = activity?.task
     val running = task?.inFlight == true
     val idle = live && !running && turn?.busy == false && turn.question.isBlank() && !turn.readOnly
     val local = target == "codex:local"
@@ -167,7 +174,7 @@ fun Conversation(app: CourierApp, pc: Pc, target: String, back: () -> Unit) {
     var answerId by remember(turn?.session) { mutableStateOf("") }
     var answerText by remember(turn?.session) { mutableStateOf("") }
     var dismissed by rememberSaveable { mutableStateOf("") }
-    val failure = task?.takeIf { it.status in listOf("failed", "interrupted") && it.id != dismissed }
+    val failure = task?.takeIf { activity?.problem == true && it.id != dismissed }
     var showList by remember(live) { mutableStateOf(false) }
     var confirm by remember(target, live, turn?.stop) { mutableStateOf("") }
     fun command(type: String) = obj("type" to type, "target" to target, "revision" to (turn?.revision ?: ""))
@@ -239,10 +246,9 @@ fun Conversation(app: CourierApp, pc: Pc, target: String, back: () -> Unit) {
                     !live -> "等待窗口"
                     turn?.minimized == true -> "窗口已最小化"
                     turn?.readOnly == true -> "只读"
-                    !turn?.question.isNullOrEmpty() -> "等待回答"
-                    task?.desktopPending == true -> statusText(task.status)
-                    turn?.busy == true || running -> "执行中"
+                    activity?.pending == true || activity?.busy == true -> activity.label
                     failure != null -> statusText(failure.status)
+                    task == null && (activity?.problem == true || activity?.state == "stopped") -> activity.label
                     local && turn?.session.isNullOrEmpty() -> "新对话"
                     else -> "已同步"
                 }, pine)
@@ -264,6 +270,8 @@ fun Conversation(app: CourierApp, pc: Pc, target: String, back: () -> Unit) {
         // Start at the end on the first layout, including when reopening an already loaded conversation.
         val scroll = remember(turn?.draftScope) { ScrollState(Int.MAX_VALUE) }
         val anchor = remember(scroll) { ConversationAnchor() }
+        var selectedMessage by remember(scroll) { mutableStateOf(false) }
+        LaunchedEffect(selectedMessage) { if (selectedMessage) { kotlinx.coroutines.delay(2200); selectedMessage = false } }
         val autoFollow = app.settings.followReplies
         val scope = rememberCoroutineScope()
         var follow by remember(scroll, autoFollow) { mutableStateOf(autoFollow) }
@@ -279,13 +287,23 @@ fun Conversation(app: CourierApp, pc: Pc, target: String, back: () -> Unit) {
             Column(Modifier.fillMaxSize().conversationScroll(scroll, anchor, follow).padding(16.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp, Alignment.Bottom)) {
                 if (!live && turn != null) Label("只读缓存")
-                if (turn != null && turn.session.isNotBlank() && "history" in pc.features) key(turn.session, turn.turnId, prompt) {
-                    History(app, pc, turn, task, prompt, scroll, anchor) { follow = false }
+                val seeking = ticket.isNotBlank() && task?.id != ticket && ticket != "turn:" + turn?.turnId
+                val canLoad = turn != null && turn.session.isNotBlank() && "history" in pc.features
+                if (turn != null && canLoad) key(turn.session, turn.turnId, prompt) {
+                    History(app, pc, turn, task, prompt, scroll, anchor, if (seeking) ticket else "", consumed) { follow = false }
+                }
+                if (seeking && !canLoad && !pc.replaying) TaskFallback(pc, ticket, target, turn?.draftScope, consumed)
+                if (!seeking && ticket.isNotBlank()) LaunchedEffect(ticket) {
+                    selectedMessage = true
+                    scroll.scrollTo(scroll.maxValue)
+                    consumed()
                 }
                 if (prompt.isNotBlank()) {
                     val at = turn?.startedAt?.takeIf { it > 0 && !useTask }
                         ?: task?.takeIf { it.prompt.trim() == prompt.trim() }?.startedAt ?: 0
-                    OutgoingMessage(prompt, at)
+                    Box(Modifier.fillMaxWidth().then(if (selectedMessage) Modifier.background(mint, rounded) else Modifier)) {
+                        OutgoingMessage(prompt, at)
+                    }
                 }
                 if (answer.isNotEmpty()) Column(Modifier.fillMaxWidth().background(Color.White, rounded).padding(16.dp)) {
                     val split = remember(answer) { answer.split("\n\n").let { parts ->

@@ -1,5 +1,6 @@
 import { execFile, spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { promisify } from "node:util";
+import { version as courierVersion } from "../../package.json";
 import { existsSync, readdirSync, statSync } from "node:fs";
 import { stat } from "node:fs/promises";
 import { basename, delimiter, dirname, isAbsolute, join, resolve } from "node:path";
@@ -103,7 +104,7 @@ export class CodexRpc {
       }
       else this.pending.get(message.id)?.(message.result, message.error);
     });
-    return this.invoke("initialize", { clientInfo: { name: "courier_mobile", title: "Courier", version: "0.2.0" },
+    return this.invoke("initialize", { clientInfo: { name: "courier_mobile", title: "Courier", version: courierVersion },
       capabilities: { experimentalApi: true } }).then(() => this.write({ method: "initialized", params: {} }))
       .catch(error => { child.kill(); throw error; });
   }
@@ -218,7 +219,7 @@ export class LocalCodex {
   }
 
   private activeView() {
-    return this.forms.decorate({ ...this.active! }, this.turnId, openQuestions(this.liveItems));
+    return this.forms.decorate({ ...this.active!, turnId: this.turnId }, this.turnId, openQuestions(this.liveItems));
   }
 
   async sessions(): Promise<Session[]> {
@@ -305,7 +306,8 @@ export class LocalCodex {
       ...(project ? { projectKey: project.key } : {}),
       title: thread ? sanitize((thread.name || thread.preview || "本机会话").slice(0, 160)) :
       "新任务 · " + (project?.label ?? basename(process.cwd())), session, prompt: sanitize(displayPrompt(prompt)).slice(0, 16000), text: sanitize(text).slice(-120000),
-      busy: pending, stop: false, question: "", choices: [], submit: false,
+      busy: pending, stop: false, stopped: !pending && turn?.status === "interrupted",
+      failed: turn?.status === "failed", question: "", choices: [], submit: false,
       revision: sha(JSON.stringify([session, turn?.id, turn?.status, pending, prompt, text, project?.key])) };
     this.readVersion++;
     if (thread) this.lastRead = { id: thread.id, time: Date.now(), view, turn: turn?.id ?? "", questions };
@@ -373,13 +375,15 @@ export class LocalCodex {
     delete recovered.missingSince;
     if (!turn) return queue.missingSince ? { ...task, queue: recovered } : undefined;
     const text = sanitize(turn.items.map(itemText).filter(Boolean).join("\n\n")).slice(-160000);
+    const waiting = this.forms.pending(task.session, turn.id, openQuestions(turn.items));
     if (unfinished(turn)) {
+      const status = waiting ? "question" : "tracking";
       const display = text || "桌面 Codex 正在执行，等待回复…";
-      if (!queue.missingSince && task.status === "tracking" && task.text === display && queue.turn === turn.id) return;
-      return { ...task, status: "tracking", text: display, queue: { ...recovered, turn: turn.id } };
+      if (!queue.missingSince && task.status === status && task.text === display && queue.turn === turn.id) return;
+      return { ...task, turnId: turn.id, status, text: display, queue: { ...recovered, turn: turn.id } };
     }
-    const done: Task = { ...task, status: turn.status === "failed" ? "failed" : turn.status === "interrupted" ? "stopped" :
-      resultStatus(text), text: text || "本轮没有返回正文，请查看桌面 Codex。" };
+    const done: Task = { ...task, turnId: turn.id, status: turn.status === "failed" ? "failed" : turn.status === "interrupted" ? "stopped" :
+      resultStatus(text, { status: waiting ? "question" : "done" }), text: text || "本轮没有返回正文，请查看桌面 Codex。" };
     delete done.queue;
     return done;
   }
@@ -479,7 +483,7 @@ export class LocalCodex {
       options.signal?.throwIfAborted();
       this.active = { ...before, session: thread.id, title: before.session ? before.title : sanitize(prompt.slice(0, 64)),
         revision: sha(JSON.stringify([thread.id, before.revision, prompt, Date.now()])),
-        prompt: sanitize(prompt), turnId: "", startedAt: Date.now(), finishedAt: 0, text: "", busy: true, stop: false };
+        prompt: sanitize(prompt), turnId: "", stopped: false, failed: false, startedAt: Date.now(), finishedAt: 0, text: "", busy: true, stop: false };
       delete this.active.projectKey;
       onSelected?.(thread.id, this.active.title);
       this.turnId = "";
@@ -531,8 +535,9 @@ export class LocalCodex {
             for (const item of p.turn.items ?? []) if (itemText(item)) entries.set(item.id, itemText(item));
             const result = sanitize([...entries.values()].join("\n\n"));
             const stopped = p.turn.status === "interrupted";
+            const waiting = this.forms.pending(thread.id, p.turn.id, openQuestions(p.turn.items ?? this.liveItems));
             finish({ text: stopped ? result + "\n任务已停止。" : result || "本轮没有返回正文，请查看 Codex。",
-              metadata: { status: p.turn.status === "failed" ? "failed" : "delivered" } });
+              metadata: { turnId: p.turn.id, stopped, status: p.turn.status === "failed" ? "failed" : waiting ? "question" : "delivered" } });
             return;
           } else return;
           const text = sanitize([...entries].filter(([id]) => !cards.has(id)).map(([, value]) => value).join("\n\n")).slice(-120000);

@@ -2,6 +2,8 @@ package io.courier.mobile
 
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -22,9 +24,32 @@ private fun Steps(steps: String) {
     if (show) SelectionContainer { Label(steps, ink) }
 }
 
+internal fun findHistoryRow(rows: List<PastTurn>, source: String, task: Task): PastTurn? {
+    if (source == "tasks") return rows.find { it.id == task.id }
+    if (task.turnId.isNotBlank()) return rows.find { it.id == task.turnId }
+    // Older services have no stable ID. Require both times and exact prompt.
+    return rows.singleOrNull { it.at > 0 && it.at in (task.startedAt - 1000)..task.at &&
+        it.prompt.trim() == task.prompt.trim() && it.finishedAt > 0 &&
+        kotlin.math.abs(it.finishedAt - task.at) <= 2000 && it.text.isNotBlank() && task.text.endsWith(it.text) }
+}
+
+@Composable
+internal fun TaskFallback(pc: Pc, ticket: String, target: String, session: String?, consumed: () -> Unit) {
+    val task = pc.tasks.find { it.id == ticket && it.target == target && it.session == session }
+    AlertDialog(onDismissRequest = consumed, title = { Text("原任务") }, text = {
+        Column(Modifier.verticalScroll(rememberScrollState())) {
+            if (task != null) {
+                Label("暂时无法定位原对话，以下是该任务的记录。")
+                TaskCard(task, pc.endpoint.name, showOpen = false, open = consumed)
+            } else Label("原任务尚未同步或已过期。")
+        }
+    }, confirmButton = { TextButton(consumed) { Text("返回当前对话") } })
+}
+
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 internal fun History(app: CourierApp, pc: Pc, turn: Turn, task: Task?, prompt: String,
-                     scroll: ScrollState, anchor: ConversationAnchor, pause: () -> Unit) {
+                     scroll: ScrollState, anchor: ConversationAnchor, ticket: String, consumed: () -> Unit, pause: () -> Unit) {
     val pin = pc.endpoint.pin
     val live = pc.live(turn.target)
     val scope = rememberCoroutineScope()
@@ -72,6 +97,35 @@ internal fun History(app: CourierApp, pc: Pc, turn: Turn, task: Task?, prompt: S
         val sameTurn = it.id == currentId || (currentId.isEmpty() && it.text.isNotBlank() && turn.text.trimEnd().endsWith(it.text.trim()))
         sameTurn && prompt.isNotBlank() && it.prompt.trim() == prompt.trim()
     }
+    val requested = pc.tasks.find { it.id == ticket && it.target == turn.target && it.session == turn.draftScope }
+    val nativeId = ticket.takeIf { it.startsWith("turn:") }?.removePrefix("turn:")
+    val canSeek = requested != null || nativeId != null
+    val match = if (nativeId != null && source != "tasks") rows.find { it.id == nativeId }
+        else requested?.let { findHistoryRow(rows, source, it) }
+    var budget by remember(ticket) { mutableIntStateOf(12) }
+    var highlight by remember { mutableStateOf("") }
+    val jump = remember { BringIntoViewRequester() }
+    LaunchedEffect(ticket, match?.id, live, loading, cursor, pc.replaying, requested?.id, error) {
+        if (ticket.isEmpty() || pc.replaying || loading) return@LaunchedEffect
+        query = null
+        if (match != null && match != current) {
+            onPause()
+            highlight = match.id
+            withFrameNanos { }
+            jump.bringIntoView()
+            consumed()
+        } else if (match == null && live && canSeek && more && error.isEmpty() && budget > 0) {
+            budget--
+            delay(400)
+            loadPage()
+        }
+    }
+    LaunchedEffect(highlight) { if (highlight.isNotEmpty()) { delay(2200); highlight = "" } }
+    if (ticket.isNotBlank() && !pc.replaying && !loading &&
+        (!live || !canSeek || match == current && current != null ||
+            match == null && (!more || error.isNotEmpty() || budget == 0))) {
+        TaskFallback(pc, ticket, turn.target, turn.draftScope, consumed)
+    }
     val needle = query.orEmpty().trim()
     if (rows.isNotEmpty() || cursor.isNotEmpty() || error.isNotBlank()) Row(Modifier.fillMaxWidth().heightIn(min = 48.dp),
         verticalAlignment = Alignment.CenterVertically) {
@@ -90,8 +144,10 @@ internal fun History(app: CourierApp, pc: Pc, turn: Turn, task: Task?, prompt: S
         it.prompt.contains(needle, true) || it.text.contains(needle, true) || it.steps.contains(needle, true)) }
     if (needle.isNotBlank()) Label("匹配 " + filtered.size + " 条历史记录")
     for (row in filtered) key(row.id) {
-        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            OutgoingMessage(row.prompt, row.at)
+        val focus = row.id == highlight
+        Column(Modifier.fillMaxWidth().then(if (focus) Modifier.background(mint, rounded) else Modifier),
+            verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Box(if (focus) Modifier.bringIntoViewRequester(jump) else Modifier) { OutgoingMessage(row.prompt, row.at) }
             Steps(row.steps)
             if (row.text.isNotBlank()) Column(Modifier.fillMaxWidth().background(Color.White, rounded).padding(14.dp)) {
                 Label("最终结果  " + messageTime(row.finishedAt), pine)

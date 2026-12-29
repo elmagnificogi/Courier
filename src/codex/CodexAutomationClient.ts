@@ -142,7 +142,7 @@ export class CodexAutomationClient {
       const relay = await this.sessions.relay(async (client) => {
         const focused = await this.focusComposer(client);
         if (!focused) {
-          return { status: "failed-focus" as const, text: null as string | null };
+          return { status: "failed-focus" as const, text: null };
         }
         const baseline = await this.readTurn(client);
         await options?.beforeSubmit?.(client);
@@ -158,7 +158,7 @@ export class CodexAutomationClient {
         };
       }
       if (relay.text) {
-        return { text: relay.text, metadata: { status: "delivered" } };
+        return { text: relay.text.text, metadata: { status: relay.text.status, turnId: relay.text.turnId ?? "" } };
       }
       return {
         text: `提示已发给 ${IDE}，但还没有抓到完整回复。可以发 /last 再看一次。`,

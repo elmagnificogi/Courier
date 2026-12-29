@@ -131,14 +131,17 @@ async function testQuestionSnapshot() {
   assert.equal(updates[0]?.question, "");
   latest = { ...turn, items: [...items, card] };
   // Adding only the structured fields must publish a card, even when the history string was unchanged.
-  assert.equal(await local.follow(tracking), undefined);
+  const asking = (await local.follow(tracking))!;
+  assert.equal(asking.status, "question");
+  assert.equal(asking.turnId, turn.id);
+  assert.ok(asking.queue);
   assert.equal(updates[1]?.text, "正在处理");
   assert.equal(updates[1]?.question, "颜色？");
   assert.deepEqual(updates[1]?.choices, ["红色", "绿色"]);
   assert.equal((await local.view()).revision, updates[1]?.revision);
   assert.ok(tracking.text.includes(text), "full task history retained");
   pause = true;
-  const late = local.follow(tracking);
+  const late = local.follow(asking);
   await local.switch(updates[1]!.revision, other.id);
   release!();
   await late;
@@ -433,7 +436,11 @@ async function testTimeline(dir: string) {
   const corrected = new TaskFlow();
   corrected.progress(update);
   assert.equal(corrected.finish({text:"修订后"}).text, "› 检查\n\n修订后");
-  assert.equal(new TaskFlow().finish({text:"确认？"}).status, "question");
+  for (const text of ["你好，有什么可以帮你的？", "把提示语改成任务已停止。", "已到等待上限"]) {
+    assert.equal(new TaskFlow().finish({text}).status, "done");
+    assert.equal(new TaskFlow().finish({text, metadata:{status:"delivered"}}).status, "done");
+  }
+  assert.equal(new TaskFlow().finish({text:"确认", metadata:{status:"question"}}).status, "question");
   assert.equal(new TaskFlow().finish({text:"撤回",metadata:{stopped:true}}).status, "stopped");
   assert.equal(new TaskFlow().fail(new Error("ghp_123456789abcd")).reply, "[REDACTED_TOKEN]");
 
@@ -490,6 +497,7 @@ async function test() {
     busy: false, stop: false, question: "", choices: [], submit: false };
   let sends = 0;
   const launches: string[] = [];
+  const maintenance: string[] = [];
   const server = await serveMobile(db, "127.0.0.1", 0, async () => [w], () => ({
     view: async () => view, sessions: async () => [], switch: async () => "ok", control: async () => {},
     send: async (_rev, prompt, options) => {
@@ -497,7 +505,10 @@ async function test() {
       await options.onProgress?.({ phase: "working", text: "step" });
       return { text: prompt, metadata: { status: "delivered" } };
     }
-  }), async client => { launches.push(client); return "已启动"; });
+  }), async client => { launches.push(client); return "已启动"; }, {
+    restart: async () => { maintenance.push("restart"); return "restart"; },
+    upgrade: (version, allowed, report) => { assert.ok(allowed()); maintenance.push(version); report("test"); }
+  });
   const address = server.server.address() as AddressInfo;
   const url = "wss://127.0.0.1:" + address.port + "/mobile/v1";
   const phone = await generate([{ name: "commonName", value: "test" }], { algorithm: "sha256" });
@@ -537,9 +548,20 @@ async function test() {
     assert.equal(db.approve(token, "invalid"), false);
     assert.equal(db.approve(token, code!), true);
     assert.equal(db.approve(token, code!), false);
-    assert.deepEqual((await first.get("ready")).features, ["history","receipts","delta","files","codexProjects","launchDesktop"]);
+    assert.deepEqual((await first.get("ready")).features,
+      ["history","receipts","delta","files","codexProjects","launchDesktop","restart","upgrade"]);
     await first.get("view");
     await first.get("synced");
+    const invalid = connect();
+    await invalid.get("ready");
+    const closedInvalid = once(invalid.socket, "close");
+    invalid.send({ type: "maintenance", action: "restart", id: randomUUID() });
+    assert.equal((await closedInvalid)[0], 4002);
+    assert.deepEqual(maintenance, []);
+    const upgradeId = randomUUID();
+    first.send({ type: "maintenance", action: "upgrade", id: upgradeId, confirm: true, version: "0.9.0" });
+    assert.equal((await first.get("maintenanceResult")).id, upgradeId);
+    assert.deepEqual(maintenance, ["0.9.0"]);
     for (const client of ["cursor","codex"]) {
       const message={type:"launch",id:randomUUID(),ide:client};
       first.send(message);
@@ -647,11 +669,29 @@ async function test() {
     await resumed.get("ready");
     assert.equal((await resumed.get("task")).seq,next);
     assert.equal((await resumed.get("synced")).seq,next);
+    const pending = (["running", "tracking", "queued", "question"] as const).map(status => {
+      const task = { ...saved, id: randomUUID(), status };
+      db.save(task);
+      return task;
+    });
     for (let i = 0; i < 201; i++) db.save({...saved,id:randomUUID()});
     assert.equal(db.task(send.id),undefined);
+    assert.equal(db.history().length, 204);
+    for (const task of pending) assert.equal(db.task(task.id)?.status, task.status);
+    assert.equal(db.pendingQuestions(saved.target, saved.session)[0]!.id, pending[3]!.id);
+    db.save({ ...pending[3]!, status: "done" });
+    assert.equal(db.history().length, 203);
     resumed.send(send);
     assert.equal((await resumed.get("receipt")).accepted,true);
     assert.equal(sends,1);
+    const restartId = randomUUID();
+    resumed.send({ type: "maintenance", action: "restart", id: restartId, confirm: true });
+    assert.equal((await resumed.get("maintenanceResult")).id, restartId);
+    assert.deepEqual(maintenance, ["0.9.0", "restart"]);
+    const duringRestart = { ...send, id: randomUUID() };
+    resumed.send(duringRestart);
+    assert.equal((await resumed.get("error")).id, duringRestart.id);
+    assert.equal(sends, 1);
     resumed.socket.close();
     db.revoke(pin);
     const closed = once(second.socket, "close");

@@ -29,6 +29,8 @@ export interface Task {
   text: string;
   status: TaskStatus;
   startedAt?: number;
+  turnId?: string;
+  revision?: string;
   queue?: { since: number; after: string; digest: string; turn?: string; missingSince?: number };
   at: number;
 }
@@ -116,8 +118,9 @@ export class MobileStore {
     try {
       this.db.prepare("INSERT OR IGNORE INTO task_receipts VALUES(?)").run(task.id);
       const row = this.db.prepare("INSERT OR REPLACE INTO tasks(id,data) VALUES(?,?)").run(task.id, payload);
-      this.db.exec(`DELETE FROM tasks WHERE seq <= (SELECT seq FROM tasks ORDER BY seq DESC LIMIT 1 OFFSET 200)
-        AND json_extract(data,'$.status') NOT IN ('running','queued','tracking')`);
+      this.db.exec(`DELETE FROM tasks WHERE seq IN (SELECT seq FROM tasks
+          WHERE json_extract(data,'$.status') NOT IN ('running','queued','tracking','question')
+          ORDER BY seq DESC LIMIT -1 OFFSET 200)`);
       this.db.exec("COMMIT");
       return Number(row.lastInsertRowid);
     } catch (error) {
@@ -133,7 +136,8 @@ export class MobileStore {
   changes(after: number) {
     const high = Number(this.db.prepare("SELECT max(seq) AS seq FROM tasks").get()?.seq ?? 0);
     const rows = this.db.prepare("SELECT seq,data FROM tasks WHERE seq>? ORDER BY seq").all(after <= high ? after : 0);
-    return { high, rows: rows.map(row => ({ seq: Number(row.seq), task: JSON.parse(String(row.data)) as Task })) };
+    const ids = this.db.prepare("SELECT id FROM tasks").all().map(row => String(row.id));
+    return { high, ids, rows: rows.map(row => ({ seq: Number(row.seq), task: JSON.parse(String(row.data)) as Task })) };
   }
 
   task(id: string): Task | undefined {
@@ -147,6 +151,12 @@ export class MobileStore {
     return row && JSON.parse(String(row.data));
   }
 
+  pendingQuestions(target: string, session: string) {
+    return this.db.prepare(`SELECT data FROM tasks WHERE json_extract(data,'$.status')='question'
+      AND json_extract(data,'$.target')=? AND json_extract(data,'$.session')=?`)
+      .all(target, session).map(row => JSON.parse(String(row.data)) as Task);
+  }
+
   history() {
     return this.db.prepare("SELECT data FROM tasks ORDER BY seq").all().map(r => JSON.parse(String(r.data)) as Task);
   }
@@ -154,6 +164,10 @@ export class MobileStore {
   interrupt() {
     for (const task of this.history()) {
       if (task.status === "running") this.save({ ...task, status: "interrupted" });
+      // Legacy releases inferred questions from punctuation. Real forms are
+      // restored from the desktop's live view, never from that heuristic.
+      if (task.status === "question" && !task.turnId && !task.revision && !task.queue)
+        this.save({ ...task, status: "done" });
     }
   }
 }

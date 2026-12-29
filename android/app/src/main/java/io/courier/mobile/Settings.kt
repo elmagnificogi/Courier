@@ -16,7 +16,8 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material3.*
-import androidx.compose.runtime.Composable
+import androidx.compose.runtime.*
+import androidx.activity.compose.BackHandler
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -39,7 +40,9 @@ data class AppSettings(
     val questionAlerts: Boolean = true,
     val resultAlerts: Boolean = true,
     val hideDetails: Boolean = false,
-    val hiddenTabs: Set<HomeTab> = emptySet()
+    val hiddenTabs: Set<HomeTab> = emptySet(),
+    val cacheEnabled: Boolean = false, val cacheDays: Int = 7, val cacheMb: Int = 16,
+    val defaultPc: String = "", val pcOrder: List<String> = emptyList()
 ) {
     val visibleTabs get() = HomeTab.entries.filterNot { it in hiddenTabs }
 
@@ -49,10 +52,16 @@ data class AppSettings(
     fun homeTab(preferred: HomeTab?): HomeTab? =
         preferred?.takeUnless { it in hiddenTabs } ?: visibleTabs.firstOrNull()
 
+    fun ordered(pcs: Collection<Pc>) = pcs.sortedWith(compareBy<Pc> {
+        pcOrder.indexOf(it.endpoint.pin).takeIf { index -> index >= 0 } ?: Int.MAX_VALUE
+    }.thenBy { it.endpoint.name })
+
     fun save(prefs: SharedPreferences) {
         prefs.edit().putBoolean("hideIp", hideIp).putBoolean("followReplies", followReplies)
             .putBoolean("background", background).putBoolean("questionAlerts", questionAlerts)
             .putBoolean("resultAlerts", resultAlerts).putBoolean("hideDetails", hideDetails)
+            .putBoolean("cacheEnabled", cacheEnabled).putInt("cacheDays", cacheDays).putInt("cacheMb", cacheMb)
+            .putString("defaultPc", defaultPc).putString("pcOrder", pcOrder.joinToString(","))
             .putStringSet("hiddenHomeTabs", hiddenTabs.map { it.name }.toSet()).apply()
     }
 
@@ -64,6 +73,11 @@ data class AppSettings(
             questionAlerts = prefs.getBoolean("questionAlerts", true),
             resultAlerts = prefs.getBoolean("resultAlerts", true),
             hideDetails = prefs.getBoolean("hideDetails", false),
+            cacheEnabled = prefs.getBoolean("cacheEnabled", false),
+            cacheDays = prefs.getInt("cacheDays", 7).coerceIn(1, 30),
+            cacheMb = prefs.getInt("cacheMb", 16).coerceIn(4, 64),
+            defaultPc = prefs.getString("defaultPc", "").orEmpty(),
+            pcOrder = prefs.getString("pcOrder", "").orEmpty().split(",").filter { it.isFingerprint() }.distinct(),
             hiddenTabs = prefs.getStringSet("hiddenHomeTabs", null).orEmpty().mapNotNull { key ->
                 HomeTab.entries.find { it.name == key }
             }.toSet()
@@ -106,6 +120,12 @@ private fun Option(title: String, description: String, checked: Boolean, enabled
 
 @Composable
 fun SettingsScreen(app: CourierApp, back: () -> Unit) {
+    var managing by remember { mutableStateOf(false) }
+    if (managing) {
+        BackHandler { managing = false }
+        ComputerSettings(app) { managing = false }
+        return
+    }
     val settings = app.settings
     val context = LocalContext.current
     val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -119,6 +139,16 @@ fun SettingsScreen(app: CourierApp, back: () -> Unit) {
         }
         Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState())
             .padding(start = 16.dp, end = 16.dp, bottom = 28.dp)) {
+            SettingsGroup("电脑与版本") {
+                TextButton({ managing = true }, Modifier.fillMaxWidth()) {
+                    if (app.desktopUpdates) {
+                        UpdateDot()
+                        Spacer(Modifier.width(8.dp))
+                    }
+                    Text("管理电脑 · " + app.pcs.size)
+                }
+                UpdateSettings(app)
+            }
             SettingsGroup("显示") {
                 Option("隐藏 IP 地址", "电脑列表只显示名称和连接状态", settings.hideIp) {
                     app.updateSettings(settings.copy(hideIp = it))
@@ -162,19 +192,22 @@ fun SettingsScreen(app: CourierApp, back: () -> Unit) {
                     }
                 }
             }
-            if (app.pcs.isNotEmpty()) SettingsGroup("每台电脑的连接线路") {
-                app.pcs.values.sortedBy { it.endpoint.name }.forEach { pc ->
-                    Column(Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 12.dp)) {
-                        Text(pc.endpoint.name, fontWeight = FontWeight.Medium)
-                        Label(pc.connectionLabel, if (pc.online) pine else muted)
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            RouteMode.entries.forEach { mode ->
-                                FilterChip(pc.mode == mode, { app.setMode(pc.endpoint.pin,mode) },
-                                    label = { Text(mode.label) }, enabled = pc.endpoint.paths(mode).isNotEmpty())
-                            }
-                        }
-                        if (pc.endpoint.relay == null) Label("未配置中转，直连或扫码同步")
+            SettingsGroup("离线阅读") {
+                Option("加密缓存", "在手机保留最近的任务与各窗口当前对话，重连前仅供阅读", settings.cacheEnabled) {
+                    app.updateSettings(settings.copy(cacheEnabled = it))
+                }
+                if (settings.cacheEnabled) Column(Modifier.padding(horizontal = 18.dp)) {
+                    Label("保留时间")
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        for (days in listOf(1, 7, 30)) FilterChip(settings.cacheDays == days,
+                            { app.updateSettings(settings.copy(cacheDays = days)) }, { Text("$days 天") })
                     }
+                    Label("所有电脑合计上限")
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        for (mb in listOf(4, 16, 64)) FilterChip(settings.cacheMb == mb,
+                            { app.updateSettings(settings.copy(cacheMb = mb)) }, { Text("$mb MB") })
+                    }
+                    TextButton({ app.clearCache() }) { Text("清除离线缓存") }
                 }
             }
             SettingsGroup("任务提醒") {

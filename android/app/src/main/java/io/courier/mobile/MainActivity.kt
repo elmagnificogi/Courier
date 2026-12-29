@@ -8,7 +8,6 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.*
-import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -26,11 +25,6 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.hapticfeedback.HapticFeedbackType
-import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.platform.LocalHapticFeedback
-import androidx.compose.ui.semantics.onLongClick
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -71,6 +65,7 @@ class MainActivity : ComponentActivity() {
                 Surface(color = fog) {
                     Box(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing).imePadding()) {
                         Home(app)
+                        InboxBanner(app)
                     }
                 }
             }
@@ -122,7 +117,7 @@ fun Home(app: CourierApp) {
     var inviting by rememberSaveable { mutableStateOf(false) }
     var detailPin by rememberSaveable { mutableStateOf("") }
     var input by remember { mutableStateOf("") }
-    val pcs = app.pcs.values.sortedBy { it.endpoint.name }
+    val pcs = app.settings.ordered(app.pcs.values).sortedByDescending { it.endpoint.pin == app.settings.defaultPc }
     var requested by rememberSaveable { mutableStateOf<String?>(null) }
     var ticket by rememberSaveable { mutableStateOf("") }
     LaunchedEffect(app.destination) {
@@ -159,23 +154,22 @@ fun Home(app: CourierApp) {
     }
     val current = app.pcs[selected]
     if (current != null && target.isNotEmpty()) {
-        val back = { target = ""; requested = null }
+        val back = { target = ""; requested = null; ticket = "" }
         BackHandler { back() }
         val route = requested?.let { Destination(selected, target, it, ticket) }
         if (route != null && !route.matches(current)) TaskLanding(app, current, route, back)
         else {
             if (route != null && current.live(target)) LaunchedEffect(route) { requested = null }
-            key(selected, target) { Conversation(app, current, target, back) }
+            key(selected, target) { Conversation(app, current, target, back, ticket) { ticket = "" } }
         }
         return
     }
     @Composable
     fun computerCard(pc: Pc) {
-        DeviceCard(app, pc, app.settings.hideIp, onRemoveConfirmed = {
+        DeviceCard(app, pc, app.settings.hideIp, reconnect = { app.reconnect(pc.endpoint.pin) }) {
             detailPin = ""
-            app.remove(pc.endpoint.pin)
-        }, reconnect = { app.reconnect(pc.endpoint.pin) }) {
-            detailPin = ""
+            requested = null
+            ticket = ""
             selected = pc.endpoint.pin
             target = it
         }
@@ -193,7 +187,12 @@ fun Home(app: CourierApp) {
             Button(onClick = { pairing = true }, contentPadding = PaddingValues(horizontal = 14.dp)) {
                 Icon(Icons.Default.Add, null); Text("配对")
             }
-            IconButton({ settingsOpen = true }) { Icon(Icons.Default.Settings, "设置", tint = pine) }
+            val hasUpdate = app.updates.release?.phoneUpdate(BuildConfig.VERSION_NAME) == true || app.desktopUpdates
+            IconButton({ settingsOpen = true }) {
+                BadgedBox(badge = { if (hasUpdate) UpdateDot() }) {
+                    Icon(Icons.Default.Settings, if (hasUpdate) "设置，有可用更新" else "设置", tint = pine)
+                }
+            }
         }
         val canSearch = page != null && page != HomeTab.Computers && pcs.isNotEmpty()
         if (tabs.isNotEmpty()) Row(Modifier.fillMaxWidth().padding(horizontal = 18.dp), horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -364,45 +363,21 @@ private fun LaunchMenu(app: CourierApp, pc: Pc) {
 }
 
 @Composable
-private fun RemoveComputerDialog(pc: Pc, dismiss: () -> Unit, onConfirm: () -> Unit) {
-    AlertDialog(
-        onDismissRequest = dismiss,
-        title = { Text("移除「" + pc.endpoint.name + "」？") },
-        text = {
-            Text("将删除手机上这台电脑的配对记录、草稿和会话标记。" +
-                if (pc.online) "同时会尝试撤销电脑端授权。"
-                else "电脑当前离线，请在电脑端手动撤销授权。")
-        },
-        confirmButton = { TextButton(onConfirm) { Text("移除", color = rust) } },
-        dismissButton = { TextButton(dismiss) { Text("取消") } }
-    )
-}
-
-@Composable
-private fun DeviceCard(app: CourierApp, pc: Pc, hideIp: Boolean, onRemoveConfirmed: () -> Unit, reconnect: () -> Unit, open: (String) -> Unit) {
-    var confirming by remember(pc.endpoint.pin) { mutableStateOf(false) }
-    val haptics = LocalHapticFeedback.current
-    val requestRemoval = {
-        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-        confirming = true
-    }
-    if (confirming) {
-        RemoveComputerDialog(pc, dismiss = { confirming = false }) {
-            confirming = false
-            onRemoveConfirmed()
-        }
-    }
-    // Child buttons and window rows handle their own presses. Only listen on the card surface.
-    Column(Modifier.fillMaxWidth().background(Color.White, rounded)
-        .pointerInput(pc.endpoint.pin, haptics) {
-            detectTapGestures(onLongPress = { requestRemoval() })
-        }.padding(16.dp)) {
+private fun DeviceCard(app: CourierApp, pc: Pc, hideIp: Boolean, reconnect: () -> Unit, open: (String) -> Unit) {
+    Column(Modifier.fillMaxWidth().background(Color.White, rounded).padding(16.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Box(Modifier.size(10.dp).background(if (pc.online) pine else Color(0xFFA8B6B3), CircleShape))
-            Column(Modifier.padding(start = 10.dp).weight(1f).semantics(mergeDescendants = true) {
-                onLongClick(label = "移除电脑") { requestRemoval(); true }
-            }) {
+            Column(Modifier.padding(start = 10.dp).weight(1f)) {
                 Text(pc.endpoint.name, fontSize = 19.sp, fontWeight = FontWeight.SemiBold)
+                if (app.updates.release?.desktopUpdate(pc.version) == true) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        UpdateDot()
+                        Label("有可用更新")
+                    }
+                }
+                val unread = app.unread.values.filter { it.dest.pin == pc.endpoint.pin }
+                if (unread.isNotEmpty()) Text((if (unread.any { it.status == "question" }) "● 待回答  " else "") +
+                    unread.size + " 个会话未读", color = if (unread.any { it.status == "question" }) Color(0xFFBD322A) else pine, fontSize = 13.sp)
                 val address = if (pc.via == "中转") pc.endpoint.relay?.host.orEmpty() else pc.endpoint.host
                 Label(if (hideIp || address.isBlank()) pc.connectionLabel else address + "  ·  " + pc.connectionLabel,
                     if (pc.online) pine else muted)
@@ -417,7 +392,7 @@ private fun DeviceCard(app: CourierApp, pc: Pc, hideIp: Boolean, onRemoveConfirm
         pc.windows.forEach { w ->
             val turn = pc.turns[w.target]
             val live = pc.live(w.target)
-            val task = pc.tasks.firstOrNull { it.target == w.target && it.session == turn?.draftScope }
+            val activity = turn?.let { pc.activity(it) }
             HorizontalDivider(Modifier.padding(top = 12.dp), color = fog)
             Row(Modifier.fillMaxWidth().clickable(enabled = live || turn != null) { open(w.target) }.padding(vertical = 12.dp),
                 verticalAlignment = Alignment.CenterVertically) {
@@ -440,16 +415,38 @@ private fun DeviceCard(app: CourierApp, pc: Pc, hideIp: Boolean, onRemoveConfirm
                     turn == null -> Label("读取中")
                     turn.minimized -> Label("已最小化")
                     turn.readOnly -> Label("只读")
-                    turn.question.isNotBlank() -> Badge("待回答", true)
-                    task?.desktopPending == true -> Badge(statusText(task.status), false)
-                    turn.busy || task?.inFlight == true -> Badge("执行中")
-                    task?.status == "failed" -> Badge("发送失败", true)
+                    activity?.pending == true || activity?.problem == true -> Badge(activity.label, true)
+                    activity?.busy == true -> Badge(activity.label)
                     w.target == "codex:local" && turn.session.isEmpty() -> Label("未选会话")
-                    turn.text.trimEnd().lastOrNull() in listOf('?', '？') -> Badge("待回答", true)
                     else -> Label("空闲")
                 }
                 Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, tint = muted)
             }
+        }
+    }
+}
+
+data class InboxItem(val dest: Destination, val title: String, val status: String, val revision: String)
+
+@Composable
+private fun InboxBanner(app: CourierApp) {
+    val item = app.banner ?: return
+    val pc = app.pcs[item.dest.pin] ?: return
+    val alert = app.settings.alert(pc.endpoint.name, item.title, item.status) ?: return
+    LaunchedEffect(item) {
+        kotlinx.coroutines.delay(6500)
+        if (app.banner == item) app.banner = null
+    }
+    Surface(Modifier.fillMaxWidth().padding(12.dp), shape = rounded, shadowElevation = 6.dp, color = Color.White) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f).clickable {
+                app.banner = null
+                app.destination = item.dest
+            }.padding(16.dp)) {
+                Text(alert.title, fontWeight = FontWeight.Bold, color = pine, maxLines = 1)
+                Text(alert.text, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            }
+            IconButton({ app.banner = null }) { Icon(Icons.Default.Close, "关闭提醒") }
         }
     }
 }

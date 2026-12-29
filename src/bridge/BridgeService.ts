@@ -64,6 +64,10 @@ export class BridgeService {
   }
 
   async restart(): Promise<string> {
+    return BridgeService.restartCourier();
+  }
+
+  static async restartCourier(): Promise<string> {
     // Relaunch Courier itself (not the IDE). A detached watchdog waits for this
     // process to release the port, then runs start-courier.ps1 / npm run start.
     const cwd = path.resolve(__dirname, "..", "..");

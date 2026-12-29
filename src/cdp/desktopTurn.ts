@@ -159,8 +159,8 @@ export class TurnTracker {
     for (const row of baseline?.rows ?? []) this.baselineRows.set(row.id, row.text);
   }
 
-  observe(turn: DesktopTurn, now: number): { progress?: AgentProgressEvent; result?: string } {
-    const result: { progress?: AgentProgressEvent; result?: string } = {};
+  observe(turn: DesktopTurn, now: number): { progress?: AgentProgressEvent; result?: string; stopped?: boolean } {
+    const result: { progress?: AgentProgressEvent; result?: string; stopped?: boolean } = {};
     const different = Boolean(turn.key && this.baseline?.key !== turn.key);
     const visiblePrompt = compact(turn.prompt);
     const matched = Boolean(this.prompt && (visiblePrompt.includes(this.prompt) ||
@@ -213,6 +213,7 @@ export class TurnTracker {
       if (!this.quietSince) this.quietSince = now;
       const settleMs = turn.stopped ? 800 : turn.finalized ? 1500 : this.sawStop && !turn.liveTail ? 3500 : 9000;
       if (now - this.quietSince >= settleMs) {
+        result.stopped = turn.stopped || !body;
         result.result = turn.stopped ? [body, "任务已停止。"].filter(Boolean).join("\n\n") : body || "任务已停止，未收到正文。";
       }
     }
@@ -227,11 +228,11 @@ export class TurnTracker {
 export async function watchDesktopTurn(
   read: () => Promise<DesktopTurn | null>, baseline: DesktopTurn | null, prompt: string,
   maxMs: number, options?: SendPromptOptions
-): Promise<string | null> {
+): Promise<{text: string; turnId?: string; status: "delivered" | "stopped" | "interrupted"} | null> {
   const tracker = new TurnTracker(baseline, prompt);
   const deadline = Date.now() + maxMs;
   while (Date.now() < deadline) {
-    if (options?.signal?.aborted) return "已取消等待，队列将继续处理。";
+    if (options?.signal?.aborted) return { text: "已取消等待，队列将继续处理。", status: "interrupted" };
     const turn = await read();
     if (turn) {
       const update = tracker.observe(turn, Date.now());
@@ -239,9 +240,11 @@ export async function watchDesktopTurn(
         try { await options.onProgress(update.progress); }
         catch (error) { logger.warn({ error }, "IM preview failed; continuing desktop capture"); }
       }
-      if (update.result) return update.result;
+      if (update.result) return { text: update.result, status: update.stopped ? "stopped" : "delivered",
+        turnId: TextSecurityGuard.sanitizeOutbound(turn.key || "").slice(0, 256) };
     }
     await wait(options?.onProgress ? 450 : 800);
   }
-  return tracker.timeout();
+  const text = tracker.timeout();
+  return text ? { text, status: "interrupted" } : null;
 }

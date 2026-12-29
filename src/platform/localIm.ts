@@ -1,3 +1,4 @@
+import { viewState } from "../tasks/TaskFlow";
 import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { config, enabledAdapterNames, ideDisplayName, IdeTarget } from "../config";
@@ -210,8 +211,10 @@ export class LocalChat {
     const question = this.show(view);
     if (command === "/last") return [view.text, question].filter(Boolean).join("\n\n") || unavailableOrEmpty(view);
     if (command === "/question") return question || (view.readOnly ? unavailable(view) : "当前没有待回答的提问。");
-    const status = view.readOnly ? unavailable(view) : question ? "等待回答" :
-      view.busy || this.running ? "执行中" : "空闲";
+    const state = viewState(view);
+    const status = state === "readonly" ? unavailable(view) : state === "question" ? "等待回答" :
+      state === "running" || this.running ? "执行中" : state === "failed" ? "执行失败" :
+      state === "stopped" ? "已停止" : "空闲";
     const hint = !view.session && this.info.ide === "codex"
       ? (view.projectKey ? "下一条消息将在上方项目中新建对话。" : "下一条消息将在 Courier 工作目录新建会话。发送 /sessions 可选已有项目。") : "";
     return [this.label + " · " + view.title, status, question, hint].filter(Boolean).join("\n");
@@ -299,8 +302,9 @@ export class LocalChat {
       release = claimLocalTask(view);
       this.agent.onView = next => {
         if (options.signal?.aborted || (task.queue && (!task.queue.turn || task.queue.turn !== next.turnId))) return;
-        if (!next.question) this.questionRevision = "";
-        if (next.question && this.questionRevision !== next.revision) {
+        const state = viewState(next);
+        if (state !== "question") this.questionRevision = "";
+        if (state === "question" && this.questionRevision !== next.revision) {
           const text = this.show(next);
           void options.onProgress?.({ phase: "waiting", text, display: [next.text, text].filter(Boolean).join("\n\n") });
         }
@@ -322,7 +326,7 @@ export class LocalChat {
           if (!next) continue;
           if (!next.queue) return { text: next.text, metadata: { status: next.status } };
           Object.assign(task, next);
-          await options.onProgress?.({ phase: "working", text: "桌面执行中", display: task.text });
+          if (next.status !== "question") await options.onProgress?.({ phase: "working", text: "桌面执行中", display: task.text });
         }
       }
       if (result.metadata?.stopped) this.lastTask = { ...task, status: "stopped", at: Date.now() };

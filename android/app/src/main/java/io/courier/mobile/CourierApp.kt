@@ -30,8 +30,20 @@ class CourierApp : Application() {
     private val worker = Executors.newSingleThreadExecutor()
     private val saved by lazy { getSharedPreferences("computers", MODE_PRIVATE) }
     private val notifications by lazy { getSystemService(NotificationManager::class.java) }
+    private val cache by lazy { OfflineCache(this) }
     val drafts by lazy { DraftBook(this) }
     var destination by mutableStateOf<Destination?>(null)
+    val unread = mutableStateMapOf<String, InboxItem>()
+    var banner by mutableStateOf<InboxItem?>(null)
+    var reading: Destination? = null
+    fun markRead(tag: String) {
+        unread.remove(tag)
+        if (banner?.dest?.tag == tag) banner = null
+        notifications.cancel(tag, 2)
+    }
+    private fun clearAlerts(pin: String) {
+        unread.values.filter { it.dest.pin == pin }.forEach { markRead(it.dest.tag) }
+    }
     private val requests = mutableMapOf<Pair<String, String>, CompletableDeferred<JSONObject>>()
     private val pendingAnswers = mutableMapOf<String, Pair<String, String>>()
 
@@ -47,6 +59,10 @@ class CourierApp : Application() {
     }
 
     private fun disconnected(pin: String) {
+        pcs[pin]?.takeIf { it.online }?.let {
+            rememberOnline(it)
+            pcs[pin] = it.copy(lastOnline = System.currentTimeMillis())
+        }
         requests.filterKeys { it.first == pin }.values.forEach {
             it.completeExceptionally(IllegalStateException("电脑已断开，请重新尝试。"))
         }
@@ -75,6 +91,7 @@ class CourierApp : Application() {
     override fun onCreate() {
         super.onCreate()
         settings = AppSettings.load(preferences)
+        cache.configure(settings)
         notifications.createNotificationChannel(NotificationChannel("connection", "连接状态", NotificationManager.IMPORTANCE_LOW))
         notifications.createNotificationChannel(NotificationChannel("tasks", "任务与提问", NotificationManager.IMPORTANCE_DEFAULT))
         getSystemService(ConnectivityManager::class.java).registerDefaultNetworkCallback(
@@ -89,8 +106,40 @@ class CourierApp : Application() {
     }
 
     fun updateSettings(value: AppSettings) {
+        val prior = settings
         settings = value
         value.save(preferences)
+        if (prior.cacheEnabled != value.cacheEnabled || prior.cacheMb != value.cacheMb || prior.cacheDays != value.cacheDays) {
+            if (!value.cacheEnabled) clearCache(false)
+            else {
+                cache.configure(value)
+                if (!prior.cacheEnabled) pcs.values.filter { it.online }.forEach { cache.schedule(it.endpoint.pin) }
+            }
+        }
+        unread.values.toList().forEach {
+            if (value.alert("", "", it.status) == null) markRead(it.dest.tag)
+        }
+    }
+
+    fun clearCache(notify: Boolean = true) {
+        cache.configure(settings, clear = notify)
+        pcs.toMap().forEach { (pin, pc) ->
+            if (!pc.online) pcs[pin] = pc.copy(turns = emptyMap(), windows = emptyList(), tasks = emptyList(), sequence = 0)
+        }
+    }
+
+    private fun alias(pc: Pc) = pc.copy(endpoint = pc.endpoint.copy(
+        name = preferences.getString("name." + pc.endpoint.pin, null) ?: pc.serverName))
+
+    fun rename(pin: String, value: String) {
+        val pc = pcs[pin] ?: return
+        preferences.edit().putString("name.$pin", value.trim().take(50).ifBlank { null }).apply()
+        pcs[pin] = alias(pc)
+    }
+
+    private fun rememberOnline(pc: Pc) {
+        preferences.edit().putString("version." + pc.endpoint.pin, pc.version)
+            .putLong("online." + pc.endpoint.pin, System.currentTimeMillis()).apply()
     }
 
     fun canNotify() = notifications.areNotificationsEnabled() && (Build.VERSION.SDK_INT < 33 ||
@@ -118,11 +167,27 @@ class CourierApp : Application() {
         links.remove(pc.pin)?.stop()
         val mode = RouteMode.entries.find { it.name == preferences.getString("route." + pc.pin,null) }
             ?.takeIf { pc.paths(it).isNotEmpty() } ?: RouteMode.AUTO
-        pcs[pc.pin] = Pc(pc,mode = mode)
-        links[pc.pin] = Link(pc.pin, token)
-        if (visible || backgroundActive) links[pc.pin]?.start()
+        val base = alias(Pc(pc, mode = mode, version = preferences.getString("version." + pc.pin, "").orEmpty(),
+            lastOnline = preferences.getLong("online." + pc.pin, 0)))
+        pcs[pc.pin] = base
+        val link = Link(pc.pin, token)
+        links[pc.pin] = link
+        if (settings.cacheEnabled && token == null) {
+            link.restoring = true
+            cache.restore(base) { cached ->
+                if (links[pc.pin] === link) {
+                    link.restoring = false
+                    if (cached != null) pcs[pc.pin] = alias(cached.copy(mode = pcs.getValue(pc.pin).mode))
+                    link.start()
+                }
+            }
+        } else link.start()
     }
 
+    internal val updates by lazy { ReleaseChecks(preferences) }
+    internal val desktopUpdates get() = updates.release?.let { release ->
+        pcs.values.any { release.desktopUpdate(it.version) }
+    } == true
     internal var invitation by mutableStateOf<PendingInvite?>(null)
 
     internal fun acceptInvite(pc: Endpoint) {
@@ -134,9 +199,12 @@ class CourierApp : Application() {
     fun remove(id: String) {
         links.remove(id)?.stop(true)
         pcs.remove(id)
+        clearAlerts(id)
         drafts.forget(id)
         forgetSessions(id)
-        preferences.edit().remove("route.$id").apply()
+        cache.forget(id)
+        preferences.edit().remove("route.$id").remove("name.$id").remove("version.$id").remove("online.$id").apply()
+        updateSettings(settings.copy(pcOrder = settings.pcOrder - id, defaultPc = settings.defaultPc.takeUnless { it == id }.orEmpty()))
         saved.edit().remove(id).apply()
         if (!hasPairedComputer) setBackground(false)
     }
@@ -154,7 +222,14 @@ class CourierApp : Application() {
     fun active(show: Boolean) {
         if (show == visible) return
         visible = show
-        if (!show) drafts.save()
+        if (!show) {
+            drafts.save()
+            cache.flush()
+            banner = null
+        } else {
+            reading?.let { markRead(it.tag) }
+            updates.check()
+        }
         if (show && settings.background && (!backgroundActive || !canNotify())) setBackground(true)
         updateConnections()
     }
@@ -195,8 +270,13 @@ class CourierApp : Application() {
     }
 
     private fun alert(dest: Destination, computer: String, title: String, status: String, turn: Turn? = null) {
-        if (visible || !canNotify()) return
+        if (visible && reading?.tag == dest.tag) return
         val alert = settings.alert(computer, title, status) ?: return
+        val item = InboxItem(dest, title, status, turn?.revision.orEmpty())
+        if (unread[dest.tag] == item) return
+        unread[dest.tag] = item
+        if (visible) { banner = item; return }
+        if (!canNotify()) return
         val text = if (!settings.hideDetails && turn != null) title + " · " + turn.question.take(180) else alert.text
         notifications.notify(dest.tag, 2, notification("tasks", alert.title, text, dest, turn))
     }
@@ -214,6 +294,7 @@ class CourierApp : Application() {
         var generation = 0
         var retry = 0
         var starting = false
+        var restoring = false
         var blocked = false
         private val candidates = mutableMapOf<WebSocket, Boolean>()
         private var pendingRelay: Runnable? = null
@@ -246,7 +327,7 @@ class CourierApp : Application() {
         }
 
         fun start() {
-            if (starting || socket != null || blocked || links[id] !== this || !visible && !backgroundActive) return
+            if (restoring || starting || socket != null || blocked || links[id] !== this || !visible && !backgroundActive) return
             val pc = pcs.getValue(id)
             val paths = pc.endpoint.paths(pc.mode)
             if (paths.isEmpty()) {
@@ -343,6 +424,10 @@ class CourierApp : Application() {
             socket = null
             disconnected(id)
             blocked = fatal
+            if (fatal) {
+                clearAlerts(id)
+                cache.forget(id)
+            }
             pcs[id] = pcs.getValue(id).disconnected(reason, discard = fatal)
             if (!fatal) {
                 main.removeCallbacks(reconnect)
@@ -372,7 +457,7 @@ class CourierApp : Application() {
                     }
                     val ticket = msg.optString("id")
                     val kind = msg.optString("type")
-                    if (kind == "file" || kind == "history" || kind == "error" || kind == "launchResult") {
+                    if (kind == "maintenanceResult" || kind == "file" || kind == "history" || kind == "error" || kind == "launchResult") {
                         val waiter = requests[id to ticket]
                         if (waiter != null) {
                             if (kind == "error") waiter.completeExceptionally(IllegalStateException(msg.optString("text")))
@@ -393,7 +478,7 @@ class CourierApp : Application() {
                                 val revision = pendingAnswers.remove(slot)?.second
                                 val current = previous.turns.values.find { Destination(id, it.target, it.session).tag == tag }
                                 if (msg.optBoolean("ok") && (current == null || !current.canAnswer || current.revision == revision))
-                                    notifications.cancel(tag, 2)
+                                    markRead(tag)
                             }
                         }
                         "unpaired" -> {
@@ -410,20 +495,23 @@ class CourierApp : Application() {
                             return@post
                         }
                     }
-                    val next = runCatching { previous.update(msg) }.getOrElse {
+                    val updated = runCatching { previous.update(msg) }.getOrElse {
                         ws.cancel()
                         lost(serial, "协议异常，请检查版本", true)
                         return@post
                     }
+                    val next = if (kind == "ready") alias(updated) else updated
                     pcs[id] = next
+                    if (settings.cacheEnabled && (kind == "view" || kind == "task" || kind == "synced" || kind == "windows" && previous.windows != next.windows)) cache.schedule(id)
                     when (msg.optString("type")) {
-                        "routes" -> saved.edit().putString(id, next.endpoint.saved().toString()).apply()
+                        "routes" -> saved.edit().putString(id, next.endpoint.copy(name = next.serverName).saved().toString()).apply()
                         "ready" -> {
                             retry = 0
+                            rememberOnline(next)
                             token = null
                             canProbe = msg.has("routes")
                             probe()
-                            saved.edit().putString(id, next.endpoint.saved().toString()).apply()
+                            saved.edit().putString(id, next.endpoint.copy(name = next.serverName).saved().toString()).apply()
                             if ("receipts" in next.features) drafts.outstanding(id).take(20).forEach {
                                 ws.send(obj("type" to "receipt", "id" to it).toString())
                             }
@@ -432,21 +520,28 @@ class CourierApp : Application() {
                             val task = Task.read(msg.getJSONObject("task"))
                             drafts.receipt(id, task.id, true)
                             val turn = next.turns[task.target]?.takeIf { it.session == task.session }
-                            val newlyFinished = previous.tasks.any { it.id == task.id && it.inFlight }
+                            val newlyFinished = previous.tasks.any { it.id == task.id && it.unfinished && it.status != task.status }
+                            val dest = Destination(id, task.target, task.session, task.id)
+                            if (task.status != "question" && unread[dest.tag]?.dest?.task == task.id &&
+                                unread[dest.tag]?.status == "question" && turn?.canAnswer != true) markRead(dest.tag)
                             if ((!msg.optBoolean("replay") || newlyFinished) && !task.inFlight &&
                                 next.tasks.firstOrNull { it.id == task.id }?.status == task.status && turn?.canAnswer != true)
-                                alert(Destination(id, task.target, task.session, task.id), next.endpoint.name, task.title, task.status)
+                                alert(dest, next.endpoint.name, task.title, task.status)
                         }
                         "view" -> {
                             val target = msg.getJSONObject("view").getString("target")
                             val turn = next.turns.getValue(target)
                             val old = previous.turns[target]
-                            val dest = Destination(id, target, turn.session)
-                            if (turn.question.isNotBlank() && (old?.question != turn.question || old.session != turn.session ||
+                            val task = next.activity(turn).task
+                            val ticket = task?.id ?: turn.turnId.takeIf { it.isNotBlank() }?.let { "turn:$it" }.orEmpty()
+                            val dest = Destination(id, target, turn.draftScope, ticket)
+                            if (turn.question.isBlank() && unread[dest.tag]?.status == "question") markRead(dest.tag)
+                            if (!turn.readOnly && turn.question.isNotBlank() && (old?.readOnly == true || old?.question != turn.question || old.session != turn.session ||
                                     old.revision != turn.revision))
                                 alert(dest, next.endpoint.name, turn.title, "question", turn)
                             else if (turn.question.isBlank() && old?.busy == true && old.session == turn.session && !turn.busy &&
-                                next.tasks.none { it.target == target && it.session == turn.session && (it.inFlight || System.currentTimeMillis() - it.at < 5000) })
+                                (turn.turnId.isBlank() || old.turnId == turn.turnId) &&
+                                task == null)
                                 alert(dest, next.endpoint.name, turn.title, "ended")
                         }
                     }

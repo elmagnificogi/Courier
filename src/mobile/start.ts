@@ -1,5 +1,6 @@
 import { existsSync } from "node:fs";
 import { config } from "../config";
+import { version } from "../../package.json";
 import { logger } from "../logger";
 
 export function startMobile() {
@@ -31,6 +32,10 @@ export function startMobile() {
     await current.paths.configure(valid ? host : "",port,relay);
     if (!valid) throw new Error("手机直连端口无效。");
     if (problem) throw problem;
+    if (process.env.COURIER_CHECK_START === "1" && process.connected && process.send) {
+      delete process.env.COURIER_CHECK_START;
+      process.send({ ready: version });
+    }
     lastError = "";
   };
   const check = () => {

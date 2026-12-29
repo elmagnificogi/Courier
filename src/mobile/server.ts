@@ -8,20 +8,23 @@ import { TextSecurityGuard } from "../security/TextSecurityGuard";
 import { Desktop, listWindows, mergeMobileWindows, View, WindowInfo } from "./desktop";
 import { launchDesktop } from "../platform/IdeLauncher";
 import { LocalCodex } from "./localCodex";
-import { claimLocalTask, queueBoundary } from "../tasks/localOwnership";
+import { claimLocalTask, queueBoundary, localTasksActive } from "../tasks/localOwnership";
 import { MobileStore, name, sha, Task } from "./store";
 import { openLocalAccess } from "./localAccess";
 import { NativeCursor } from "./nativeCursor";
 import { CursorHistory } from "./cursorHistory";
 import { MobilePaths } from "./relay";
-import { TaskFlow } from "../tasks/TaskFlow";
+import { TaskFlow, viewState } from "../tasks/TaskFlow";
 import { taskHistory } from "./conversationHistory";
+import { computerMaintenance, Maintenance, version } from "./maintenance";
 import { fileCommand, MobileFiles } from "./files";
 
 const hex = z.string().regex(/^[a-f0-9]{64}$/);
 const target = z.string().regex(/^(cursor|codex):[a-zA-Z0-9_-]{1,120}$/);
 const command = z.discriminatedUnion("type", [
   fileCommand,
+  z.object({ type: z.literal("maintenance"), action: z.enum(["restart", "upgrade"]), confirm: z.literal(true),
+    version: z.string().regex(/^\d{1,6}\.\d{1,6}\.\d{1,6}$/).optional(), id: z.string().uuid() }).strict(),
   z.object({ type: z.literal("pair"), token: hex, label: z.string().min(1).max(80) }),
   z.object({ type: z.literal("refresh") }),
   z.object({ type: z.literal("launch"), ide: z.enum(["cursor", "codex", "cursorAgents"]), id: z.string().uuid() }).strict(),
@@ -45,7 +48,8 @@ function emit(socket: WebSocket, event: object) {
 
 export async function serveMobile(store: MobileStore, host: string, port: number,
   discover = listWindows, desktop: (target: string) => Pick<Desktop, "sessions" | "view" | "switch" | "send" | "control"> = t => new Desktop(t),
-  launch = process.platform === "win32" && discover === listWindows ? launchDesktop : undefined) {
+  launch = process.platform === "win32" && discover === listWindows ? launchDesktop : undefined,
+  maintenance: Maintenance | undefined = discover === listWindows ? computerMaintenance() : undefined) {
   const identity = await store.identity();
   const access = discover === listWindows ? openLocalAccess() : undefined;
   const local = access?.codex();
@@ -67,9 +71,12 @@ export async function serveMobile(store: MobileStore, host: string, port: number
   const reservations = new Map<string, () => void>();
   let closed = false;
   let windows: WindowInfo[] = [];
-  let polling = false;
+  let polling = false, forcePending = false;
   let scanned = 0;
   let scanUntil = 0;
+  let maintaining = false;
+  let maintenanceText = maintenance?.result?.() ?? "";
+  let restarting = false;
   const launches = new Map<string, number>();
   const allowed = (socket: WebSocket) => {
     const pin = clients.get(socket);
@@ -84,19 +91,25 @@ export async function serveMobile(store: MobileStore, host: string, port: number
     server.emit("connection", socket);
     socket.resume();
   }, () => broadcast({type:"routes",routes:paths.routes}));
+  const viewMessage = (view: View) => ({ type: "view", view: { ...view, state: viewState(view) } });
   const publishView = (view: View, force = false) => {
     if (closed || (!force && JSON.stringify(views.get(view.target)) === JSON.stringify(view))) return;
+    const previous = views.get(view.target);
     views.set(view.target, view);
-    broadcast({ type: "view", view });
+    broadcast(viewMessage(view));
+    if (view.target === "codex:local" && !view.question && !view.questionHidden && !view.readOnly &&
+        !view.busy && view.turnId && (!previous || previous.revision !== view.revision)) {
+      resolveQuestions(view.target, view.session, view.turnId);
+    }
   };
   if (local) local.onView = publishView;
   const snapshot = (socket: WebSocket) => {
     emit(socket, { type: "windows", windows });
-    for (const view of views.values()) emit(socket, { type: "view", view });
+    // Only a new successful probe can grant write access after reconnecting.
   };
   // Give slow links time to drain instead of repeatedly tripping the live stream's buffer limit.
   const replay = async (socket: WebSocket, after: number) => {
-    const { high, rows } = store.changes(after);
+    const { high, ids, rows } = store.changes(after);
     let paused = false;
     for (const { task, seq } of rows) {
       while (socket.bufferedAmount > 1024 * 1024) {
@@ -109,10 +122,11 @@ export async function serveMobile(store: MobileStore, host: string, port: number
       if (paused && store.task(task.id)?.at !== task.at) continue;
       emit(socket, { type: "task", task: { ...task, queue: undefined }, seq, replay: true });
     }
-    if (allowed(socket)) emit(socket, { type: "synced", seq: high });
+    if (allowed(socket)) emit(socket, { type: "synced", seq: high, ids });
   };
   const refresh = async (force = false) => {
-    if (polling || !clients.size) return;
+    if (!clients.size) return;
+    if (polling) { forcePending ||= force; return; }
     polling = true;
     try {
       if (force || Date.now() < scanUntil || Date.now() - scanned > 10000) {
@@ -128,7 +142,11 @@ export async function serveMobile(store: MobileStore, host: string, port: number
             }
           }
           for (const w of visible) {
-            if (!native.has(w.target)) native.set(w.target, access.window(w, () => store.lastCompleted(w.target)));
+            if (!native.has(w.target)) {
+              const cursor = access.window(w, () => store.lastCompleted(w.target));
+              cursor.onView = next => { if (native.get(w.target) === cursor) publishView(next); };
+              native.set(w.target, cursor);
+            }
           }
         } else windows = debug;
         if (local) windows.push(local.info);
@@ -150,12 +168,24 @@ export async function serveMobile(store: MobileStore, host: string, port: number
           if (views.get(target) === prior && views.delete(target)) broadcast({ type: "unavailable", target });
         }
       }));
-    } finally { polling = false; }
+    } finally {
+      polling = false;
+      if (forcePending && !closed) {
+        forcePending = false;
+        void refresh(true).catch(() => logger.warn("手机窗口刷新失败"));
+      }
+    }
   };
   const save = (task: Task) => {
     task.at = Date.now();
     const seq = store.save(task);
     broadcast({ type: "task", seq, task: { ...task, queue: undefined } });
+  };
+  const resolveQuestions = (target: string, session: string, turnId?: string) => {
+    for (const prior of store.pendingQuestions(target, session)) {
+      if (prior.queue || (turnId && prior.turnId && prior.turnId !== turnId)) continue;
+      save({ ...prior, status: "done" });
+    }
   };
   // Follow desktop-owned tasks independently of the phone's selected conversation.
   function follow(task: Task) {
@@ -181,6 +211,8 @@ export async function serveMobile(store: MobileStore, host: string, port: number
   }
   async function dispatch(socket: WebSocket, pin: string, msg: z.infer<typeof command>) {
     if (msg.type === "pair") return;
+    if (restarting && ["send", "launch", "control", "switch", "file"].includes(msg.type))
+      throw new Error("服务正在重启，请等待电脑重新上线。");
     if (msg.type === "file") {
       const channel = files.get(socket) ?? new MobileFiles(store.dir);
       files.set(socket, channel);
@@ -191,6 +223,36 @@ export async function serveMobile(store: MobileStore, host: string, port: number
     if (msg.type === "forget") { store.revoke(pin); socket.close(4003, "revoked"); return; }
     if (msg.type === "ping") return emit(socket, { type: "pong" });
     if (msg.type === "refresh") { await refresh(true); return; }
+    if (msg.type === "maintenance") {
+      if (!maintenance || maintaining) throw new Error("服务维护不可用或正在执行。");
+      const idle = () => !active.size && !queued.size && !localTasksActive() &&
+        ![...views.values()].some(v => v.busy || !!v.question);
+      if (!idle()) throw new Error("仍有任务或提问，请先处理再维护。");
+      const acknowledge = (text: string) => emit(socket, { type: "maintenanceResult", id: msg.id, text });
+      maintaining = true;
+      try {
+        if (msg.action === "restart") {
+          const text = await maintenance.restart();
+          restarting = !text.startsWith("重启失败");
+          acknowledge(text);
+          setTimeout(() => { maintaining = false; restarting = false; }, 10000).unref();
+        } else {
+          if (!maintenance.upgrade || !msg.version) throw new Error("该安装未启用远程升级。");
+          maintenanceText = "正在下载并校验 Courier " + msg.version;
+          maintenance.upgrade(msg.version, () => !closed && store.authorized(pin) && idle(), (text, committed) => {
+            restarting = maintaining = !!committed;
+            maintenanceText = text;
+            broadcast({ type: "maintenanceState", text });
+          });
+          broadcast({ type: "maintenanceState", text: maintenanceText });
+          acknowledge(maintenanceText);
+        }
+      } catch (error) {
+        maintaining = false;
+        throw error;
+      }
+      return;
+    }
     if (msg.type === "launch") {
       if (!launch) throw new Error("此电脑不支持从手机启动客户端。");
       const agents = msg.ide === "cursorAgents";
@@ -272,7 +334,8 @@ export async function serveMobile(store: MobileStore, host: string, port: number
       const flow = new TaskFlow();
       // Before thread/start succeeds there is no thread ID. Scope receipts
       // (including a failed start) to this project draft, never every blank chat.
-      const task: Task = { id: msg.id, startedAt: flow.startedAt, target: msg.target, session: view.session || view.projectKey || "", title: view.title,
+      resolveQuestions(msg.target, view.session);
+      const task: Task = { id: msg.id, revision: msg.revision, startedAt: flow.startedAt, target: msg.target, session: view.session || view.projectKey || "", title: view.title,
         prompt: TextSecurityGuard.sanitizeOutbound(msg.text), text: "", status: "running", at: Date.now() };
       save(task);
       try {
@@ -290,6 +353,8 @@ export async function serveMobile(store: MobileStore, host: string, port: number
           save(task);
         });
         const final = flow.finish(response, agent === local || agent instanceof NativeCursor);
+        const turnId = response.metadata?.turnId;
+        if (typeof turnId === "string" && turnId) task.turnId = turnId;
         task.text = final.text;
         task.status = final.status;
         if (agent === local && final.status === "queued") {
@@ -321,9 +386,10 @@ export async function serveMobile(store: MobileStore, host: string, port: number
     const authorize = () => {
       clearInterval(timer);
       clients.set(socket, pin);
-      emit(socket, { type: "ready", v: 1, name, pin: identity.pin, ...(host ? {} : { routes: paths.routes }),
+      emit(socket, { type: "ready", v: 1, version, maintenance: maintenanceText, name, pin: identity.pin, ...(host ? {} : { routes: paths.routes }),
         features: ["history", "receipts", "delta", "files", "codexProjects", ...(launch ? ["launchDesktop"] : []),
-          ...(launch && access?.cursor ? ["launchAgents"] : [])] });
+          ...(launch && access?.cursor ? ["launchAgents"] : []), ...(maintenance ? ["restart"] : []),
+          ...(maintenance?.upgrade ? ["upgrade"] : [])] });
       snapshot(socket);
       void refresh(true);
       void replay(socket, Number.isSafeInteger(offset) && offset > 0 ? offset : 0).catch(() => socket.terminate());
@@ -371,6 +437,13 @@ export async function serveMobile(store: MobileStore, host: string, port: number
     follow(task);
   }
   const tick = setInterval(() => {
+    if (maintenanceText === "正在验证新版 Courier") {
+      const result = maintenance?.result?.();
+      if (result && result !== maintenanceText) {
+        maintenanceText = result;
+        broadcast({ type: "maintenanceState", text: result });
+      }
+    }
     for (const socket of clients.keys()) if (!allowed(socket)) socket.close(4003, "revoked");
     void refresh().catch(() => logger.warn("手机窗口刷新失败"));
   }, 2000);

@@ -26,6 +26,15 @@ data class Draft(val text: String = "", val revision: String = "", val ticket: S
     }
 }
 
+internal fun storageKey(alias: String): SecretKey {
+    val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+    return (store.getKey(alias, null) as? SecretKey) ?: KeyGenerator.getInstance("AES", "AndroidKeyStore").run {
+        init(KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
+        .setBlockModes(KeyProperties.BLOCK_MODE_GCM).setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE).build())
+        generateKey()
+    }
+}
+
 // Only user drafts and outstanding request IDs are stored, never received conversation bodies.
 class DraftBook(private val app: CourierApp) {
     private val prefs = app.getSharedPreferences("drafts", Context.MODE_PRIVATE)
@@ -33,15 +42,7 @@ class DraftBook(private val app: CourierApp) {
     private val dirty = mutableSetOf<String>()
     private val flush = Runnable { save() }
     private val values = mutableStateMapOf<String, Draft>()
-    private val key: SecretKey by lazy {
-        val alias = "courier-draft-v1"
-        val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-        (store.getKey(alias, null) as? SecretKey) ?: KeyGenerator.getInstance("AES", "AndroidKeyStore").run {
-            init(KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
-                .setBlockModes(KeyProperties.BLOCK_MODE_GCM).setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE).build())
-            generateKey()
-        }
-    }
+    private val key by lazy { storageKey("courier-draft-v1") }
 
     init {
         prefs.all.forEach { (id, encoded) ->

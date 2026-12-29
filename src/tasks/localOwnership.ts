@@ -13,6 +13,8 @@ export function queueBoundary(response: BridgeResponse, prompt: string) {
 // An identical prompt on a desktop-owned thread has no unique receipt. Never
 // let two transports concurrently submit and then claim the same turn.
 const owners = new Set<string>();
+export const localTasksActive = () => owners.size > 0;
+
 export function claimLocalTask(view: Pick<View, "target" | "session">) {
   const key = view.target === "codex:local" ? view.session : view.target;
   if (key && owners.has(key)) throw new Error("另一个客户端正在操作此会话，请等当前任务结束。");
