@@ -76,7 +76,9 @@ export class CursorUIA {
       const exe = await this.executable;
       if (this.closed) throw new Error("Cursor 连接已关闭。");
       const worker = this.worker ??= this.start(exe);
-      const timer = setTimeout(() => worker.child.kill(), 9000);
+      // Sending may need UIA SetValue, up to 5 s of literal input and two read-backs.
+      const sending = "op" in command && command.op === "send";
+      const timer = setTimeout(() => worker.child.kill(), sending ? 15000 : 9000);
       try {
         worker.child.stdin.write(JSON.stringify(command) + "\n");
         const response = await worker.responses.next();

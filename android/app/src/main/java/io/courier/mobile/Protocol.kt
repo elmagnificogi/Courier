@@ -103,6 +103,10 @@ data class Turn(val target: String, val title: String, val session: String, val 
         }
     }
 }
+// The PC repeats the waiting notice in the view for phones without a dedicated pending message.
+internal fun Turn.showHint(task: Task?) = questionHint.isNotBlank() &&
+    !(task?.waitingForDesktop == true && task.text == questionHint)
+
 data class PendingJob(val id: String, val text: String)
 data class JobLane(val target: String, val session: String, val version: String, val items: List<PendingJob>, val title: String = "", val reason: String = "")
 data class Artifact(val key: String, val name: String, val size: Long, val at: Long)
@@ -121,7 +125,9 @@ internal fun taskStatus(o: JSONObject): String {
 data class Task(val id: String, val target: String, val session: String, val title: String, val prompt: String,
     val text: String, val status: String, val at: Long, val startedAt: Long = at, val seq: Long = 0,
     val turnId: String = "", val revision: String = "", val artifacts: List<Artifact> = emptyList(),
-    val images: List<String> = emptyList(), val steers: List<String> = emptyList()) {
+    val images: List<String> = emptyList(), val steers: List<String> = emptyList(), private val desktopWait: Boolean = false) {
+    val waitingForDesktop get() = desktopWait && status == "queued" && target.startsWith("cursor:uia-") && turnId.isEmpty()
+    val statusLabel get() = if (waitingForDesktop) "未发送 · 等待解锁" else statusText(status)
     val desktopPending get() = status == "queued" || status == "tracking"
     val inFlight get() = desktopPending || status == "running" || status == "sending"
     val unfinished get() = inFlight || status == "question"
@@ -164,7 +170,9 @@ data class Task(val id: String, val target: String, val session: String, val tit
             o.optLong("seq"), o.optString("turnId"), o.optString("revision"),
             o.optJSONArray("artifacts")?.mapRows { Artifact(it.getString("key"), it.getString("name"),
                 it.getLong("size"), it.getLong("at")) }.orEmpty(), o.imageKeys(),
-            o.optJSONArray("steers")?.let { a -> List(a.length()) { a.getString(it) } }.orEmpty())
+            o.optJSONArray("steers")?.let { a -> List(a.length()) { a.getString(it) } }.orEmpty(),
+            // Older PCs set only awaitingReceipt while a native Cursor send is waiting for the desktop.
+            o.optBoolean("waitingForDesktop", o.optBoolean("awaitingReceipt")))
     }
 }
 data class Pc(val endpoint: Endpoint, val status: String = "正在连接", val online: Boolean = false, val code: String = "",
@@ -312,6 +320,7 @@ internal data class ActivityState(val task: Task?, val state: String, val issueK
     val problem get() = state in issueStates
     val label get() = when (state) {
         "question" -> "待回答"
+        "queued" -> task?.statusLabel ?: statusText(state)
         "cached" -> "只读缓存"
         "readonly" -> "只读"
         "idle" -> "空闲"

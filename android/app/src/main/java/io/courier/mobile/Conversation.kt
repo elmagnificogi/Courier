@@ -184,6 +184,8 @@ internal fun OutgoingMessage(prompt: String, at: Long) {
     }
 }
 
+private const val desktopWaitHint = "消息还没发给 Cursor。解锁电脑或重连远程桌面后，Courier 会自动重试。"
+
 @Composable
 fun TaskCard(task: Task, computer: String, showOpen: Boolean = true, pc: Pc? = null, open: () -> Unit) {
     var expanded by rememberSaveable(task.id) { mutableStateOf(false) }
@@ -193,14 +195,18 @@ fun TaskCard(task: Task, computer: String, showOpen: Boolean = true, pc: Pc? = n
         Row(verticalAlignment = Alignment.CenterVertically) {
             Label(computer + "  /  " + task.title, modifier = Modifier.weight(1f))
             val handled = pc != null && task.issueKey() in pc.clearedIssues
-            Badge((if (receipt != null) "已接收" else statusText(task.status)) + if (handled) " · 已处理" else "",
+            Badge((if (receipt != null) "已接收" else task.statusLabel) + if (handled) " · 已处理" else "",
                 !handled && task.status in issueStates || task.status == "question")
         }
         SelectionContainer {
             Text(task.prompt, fontWeight = FontWeight.Medium, maxLines = if (expanded) Int.MAX_VALUE else 2, overflow = TextOverflow.Ellipsis)
         }
         // Replace only the two legacy placeholders, and only with an independent desktop receipt.
-        val body = if (receipt != null && !task.hasCodexAnswer()) receipt else task.text.ifBlank { "等待回复…" }
+        val body = when {
+            task.waitingForDesktop -> desktopWaitHint
+            receipt != null && !task.hasCodexAnswer() -> receipt
+            else -> task.text.ifBlank { "等待回复…" }
+        }
         if (expanded) Body(body)
         else SelectionContainer { Text(body, maxLines = 3, overflow = TextOverflow.Ellipsis, color = muted) }
         if (pc != null) key(task.id) {
@@ -236,6 +242,7 @@ fun Conversation(app: CourierApp, pc: Pc, target: String, back: () -> Unit, tick
     val activity = turn?.let { pc.activity(it) }
     val task = activity?.task
     val running = task?.inFlight == true
+    val replying = turn?.busy == true || (running && !task.waitingForDesktop)
     val idle = live && !running && turn?.busy == false && turn.question.isBlank() && !turn.readOnly
     val local = target == "codex:local"
     val nativeCursor = turn?.cursorWindow == true
@@ -442,18 +449,18 @@ fun Conversation(app: CourierApp, pc: Pc, target: String, back: () -> Unit, tick
                     } }
                     if (split.first.isNotBlank()) {
                         key(draftId, turn?.turnId, prompt) {
-                            ExecutionSteps(split.first, turn?.busy == true || running, turn?.turnId.orEmpty())
+                            ExecutionSteps(split.first, replying, turn?.turnId.orEmpty())
                         }
                     }
                     if (split.second.isNotBlank()) {
                         val at = recovered?.finishedAt?.takeIf { it > 0 }
                             ?: turn?.finishedAt?.takeIf { it > 0 && !useTask } ?: task?.takeIf { it.prompt.trim() == prompt.trim() }?.at ?: 0
-                        Label((if (turn?.busy == true || running) "AI 回复中" else if (turn?.question.isNullOrBlank()) "最终结果" else "AI 回答")
+                        Label((if (replying) "AI 回复中" else if (turn?.question.isNullOrBlank()) "最终结果" else "AI 回答")
                             + "  " + messageTime(at), pine)
                         key(draftId, turn?.turnId, prompt) { Body(split.second) }
                     }
                     ReplyImages(app, pc, pictures)
-                } else if (live && (turn.busy || running) && turn.question.isBlank() && turn.questionHint.isBlank()) {
+                } else if (live && replying && turn.question.isBlank() && turn.questionHint.isBlank()) {
                     Label("等待回复…")
                 } else if (live && history != null && !useTask && (local || nativeCursor) &&
                     !turn.readOnly && !turn.questionHidden && turn.question.isBlank() && turn.questionHint.isBlank() &&
@@ -466,11 +473,15 @@ fun Conversation(app: CourierApp, pc: Pc, target: String, back: () -> Unit, tick
                     }
                 }
                 if (task != null) key(task.id) {
+                    if (task.waitingForDesktop) {
+                        OutgoingMessage(task.prompt, task.startedAt)
+                        Label(desktopWaitHint, pine)
+                    }
                     ArtifactCards(app, pc, task)
                     TrackingAction(app, pc, task)
                 }
                 if (live && !turn.minimized && !turn.questionHidden && (!turn.readOnly || turn.session.isBlank()) &&
-                    turn.question.isEmpty() && turn.questionHint.isNotBlank()) Label(turn.questionHint, pine)
+                    turn.question.isEmpty() && turn.showHint(task)) Label(turn.questionHint, pine)
                 if (live && turn.minimized) OutlinedButton({ action(-5) }) { Text("还原 Cursor 窗口") }
                 if (live && turn.questionHidden) OutlinedButton({ action(-5) }) { Text("展开问题") }
                 if (!live && turn != null && turn.question.isNotBlank() && !answer.endsWith(turn.question)) {

@@ -157,6 +157,12 @@ export async function serveMobile(store: MobileStore, host: string, port: number
     if (closed || browsers.get(pin) !== b) return;
     const project = native.get(view.target)?.project;
     if (project) view = { ...view, workspace: "cursor:" + sha(project) };
+    // Older phones render the active Cursor view instead of the waiting task.
+    const pending = running.get(scopeOf(view.target, view.session));
+    if (pending?.waitingForDesktop && pending.revision === view.revision && !view.readOnly &&
+        !view.question && !view.questionHidden && !view.questionHint) {
+      view = { ...view, questionHint: pending.text };
+    }
     // The phone normally renders the desktop view, not the task log. Surface
     // the receipt in its hint area without inserting a fake assistant message.
     if ((view.target === "codex:local" || native.has(view.target)) &&
@@ -651,13 +657,15 @@ export async function serveMobile(store: MobileStore, host: string, port: number
             if (task.status !== "queued") {
               submitted = false;
               task.status = "queued";
-              task.text = "Cursor 尚未发送，等待 Windows 解锁或重新连接桌面。点「结束跟踪」可取消。";
+              task.waitingForDesktop = true;
+              task.text = "消息还没发给 Cursor。解锁电脑或重连远程桌面后，Courier 会核对会话再发送。";
               save(task);
             }
             return true;
           } } : {}),
           onSubmitting: () => {
             if (agent instanceof NativeCursor && task.status === "queued") {
+              delete task.waitingForDesktop;
               task.status = "running";
               task.text = "";
               task.startedAt = Date.now();
@@ -721,6 +729,7 @@ export async function serveMobile(store: MobileStore, host: string, port: number
         }
       }
       delete task.liveForm;
+      delete task.waitingForDesktop;
       task.awaitingReceipt = false;
       if (task.queue) {
         save(task);

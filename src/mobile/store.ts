@@ -32,6 +32,7 @@ export interface Task {
   status: TaskStatus;
   startedAt?: number;
   awaitingReceipt?: boolean;
+  waitingForDesktop?: boolean;
   failure?: "delivery" | "unconfirmed" | "execution";
   liveForm?: boolean;
   cursorProject?: string;
@@ -208,7 +209,9 @@ export class MobileStore {
       // A deferred UIA action has no IDE receipt. Never replay a keyboard
       // operation after a restart, even if a replacement window has the same title.
       if (task.target.startsWith("cursor:uia-") && task.status === "queued" && task.awaitingReceipt && !task.queue) {
-        this.save({ ...task, status: "interrupted", awaitingReceipt: false, text: "服务已重启，已取消等待解锁，Cursor 未发送。" });
+        delete task.waitingForDesktop;
+        this.save({ ...task, status: "interrupted", awaitingReceipt: false,
+          text: "服务已重启，已取消等待解锁，Cursor 未发送。" });
         continue;
       }
       if (task.status === "running" || (task.status === "question" && task.awaitingReceipt === false && task.liveForm)) {

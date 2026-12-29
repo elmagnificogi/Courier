@@ -208,12 +208,19 @@ internal fun TrackingAction(app: CourierApp, pc: Pc, task: Task) {
     if (!detach && !(task.status == "interrupted" && task.turnId.isNotEmpty() &&
             (task.target == "codex:local" || task.target.startsWith("cursor:uia-")))) return
     val scope = rememberCoroutineScope()
-    var confirm by remember(task.id, detach) { mutableStateOf(false) }
-    val label = if (detach) "结束跟踪" else "重新跟踪"
+    var confirm by remember(task.id, detach, task.waitingForDesktop) { mutableStateOf(false) }
+    val label = when {
+        task.waitingForDesktop -> "取消等待"
+        detach -> "结束跟踪"
+        else -> "重新跟踪"
+    }
     TextButton({ confirm = true }) { Text(label) }
     if (confirm) AlertDialog(onDismissRequest = { confirm = false }, title = { Text(label + "？") },
-        text = { Text(if (detach) "只结束 Courier 的跟踪，电脑上的任务可能仍在执行。"
-            else "只查找原会话的这一轮记录，不会重新发送任务。") },
+        text = { Text(when {
+            task.waitingForDesktop -> "取消后，电脑解锁时不会再重试。已发出的消息无法撤回。"
+            detach -> "只结束 Courier 的跟踪，电脑上的任务可能仍在执行。"
+            else -> "只查找原会话的这一轮记录，不会重新发送任务。"
+        }) },
         confirmButton = { TextButton({
             confirm = false
             scope.launch {
@@ -225,5 +232,6 @@ internal fun TrackingAction(app: CourierApp, pc: Pc, task: Task) {
                     app.note(e.message ?: "请核对任务状态。")
                 }
             }
-        }) { Text("确认") } }, dismissButton = { TextButton({ confirm = false }) { Text("取消") } })
+        }) { Text(if (task.waitingForDesktop) label else "确认") } },
+        dismissButton = { TextButton({ confirm = false }) { Text(if (task.waitingForDesktop) "继续等待" else "取消") } })
 }

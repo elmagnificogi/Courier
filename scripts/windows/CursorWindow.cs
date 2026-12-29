@@ -445,6 +445,68 @@ partial class CursorWindow {
             if(i>=2 && Draft(Value(editor)).Length>0)break;
         }
     }
+    // Some Cursor builds focus Lexical on SetValue but discard the value.
+    // In a locked session only address Cursor's own focused window. Never
+    // activate a window, send a shortcut, or switch the Windows desktop.
+    [StructLayout(LayoutKind.Sequential)]
+    struct GuiThreadInfo {
+        public int size,flags;
+        public IntPtr active,focus,capture,menuOwner,moveSize,caret;
+        public int left,top,right,bottom;
+    }
+    [DllImport("user32.dll")] static extern bool GetGUIThreadInfo(uint thread,ref GuiThreadInfo info);
+    [DllImport("user32.dll")] static extern IntPtr SendMessageTimeoutW(IntPtr hwnd,uint msg,IntPtr value,
+        IntPtr repeat,uint flags,uint timeout,out IntPtr result);
+
+    static bool SessionLocked() {
+        // WTSINFOEXW on x64: Level, aligned Data, then SessionId, SessionState and SessionFlags.
+        const int WTS_CURRENT_SESSION=-1, WTSSessionInfoEx=25, WTSActive=0, WTS_SESSIONSTATE_LOCK=0;
+        IntPtr buffer; int size;
+        if(!WTSQuerySessionInformationW(IntPtr.Zero,WTS_CURRENT_SESSION,WTSSessionInfoEx,out buffer,out size))return false;
+        try {
+            return buffer!=IntPtr.Zero && size>=20 && Marshal.ReadInt32(buffer)==1 &&
+                Marshal.ReadInt32(buffer,12)==WTSActive && Marshal.ReadInt32(buffer,16)==WTS_SESSIONSTATE_LOCK;
+        } finally {if(buffer!=IntPtr.Zero)WTSFreeMemory(buffer);}
+    }
+    static bool OwnsComposer(Host h,E editor) {
+        int pid;
+        var thread=GetWindowThreadProcessId(h.handle,out pid);
+        var info=new GuiThreadInfo{size=Marshal.SizeOf(typeof(GuiThreadInfo))};
+        return thread!=0 && pid==h.pid && GetGUIThreadInfo(thread,ref info) && info.active==h.handle &&
+            info.focus==h.handle && info.capture==IntPtr.Zero && info.menuOwner==IntPtr.Zero &&
+            !IsIconic(h.handle) && editor.Current.HasKeyboardFocus && editor.Current.IsEnabled &&
+            !editor.Current.IsOffscreen && !editor.Current.IsPassword && Valid(h.handle,h.pid);
+    }
+    static bool CanWriteLiteral(string text) {
+        // A control character could submit or navigate. Defer multiline text
+        // and long drafts to the existing verified interactive input path.
+        return !string.IsNullOrWhiteSpace(text) && text.Length<=2048 && !text.Any(char.IsControl);
+    }
+    static bool TryLockedDraft(Host h,E field,string text,Func<E> checkEditor) {
+        if(!CanWriteLiteral(text) || !SessionLocked() || !OwnsComposer(h,field))return false;
+        var editor=checkEditor();
+        var pattern=Pattern<TextPattern>(editor,TextPattern.Pattern);
+        if(pattern==null || Draft(Value(editor))!="" || Draft(pattern.DocumentRange.GetText(-1))!="")return false;
+        const uint WM_CHAR=0x0102, flags=0x01|0x02|0x20; // BLOCK, ABORTIFHUNG, ERRORONEXIT
+        // Leave time for read-back and a definite failure before the worker timeout.
+        var writing=Stopwatch.StartNew();
+        foreach(char c in text) {
+            // Once a write is attempted, any uncertainty must end this request.
+            // Never enter the keyboard fallback or unlock queue with a partial draft.
+            IntPtr result;
+            Require(writing.ElapsedMilliseconds<5000 && !KeyboardAvailable() && OwnsComposer(h,editor) &&
+                SendMessageTimeoutW(h.handle,WM_CHAR,new IntPtr(c),new IntPtr(1),flags,500,out result)!=IntPtr.Zero,
+                "Cursor 输入中断，未提交。请检查草稿。");
+        }
+        for(int i=0;i<12;i++) {
+            Thread.Sleep(75);
+            if(Draft(Value(editor))==text && Draft(pattern.DocumentRange.GetText(-1))==text) {
+                checkEditor();
+                return true;
+            }
+        }
+        throw new Fault("Cursor 未确认完整输入，未提交。请检查草稿。");
+    }
     static void Fill(Host h,Frame before,string text,bool reply,string stoppedPrompt=null) {
         var field=reply?before.other:before.editor;
         Require(field!=null && field.Current.IsEnabled && !field.Current.IsOffscreen &&
@@ -463,6 +525,7 @@ partial class CursorWindow {
         };
         if(existing.Length==0)SetEmptyEditor(field,text,checkEditor,KeyboardAvailable());
         if(Draft(Value(field))==existing) {
+            if(!reply && existing.Length==0 && !KeyboardAvailable() && TryLockedDraft(h,field,text,checkEditor))return;
             RequireKeyboard();
             TypeDraft(h,field,text,existing,checkEditor);
         }

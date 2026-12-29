@@ -92,7 +92,11 @@ fun dashboard(pc: Pc): List<DeskRow> {
         rows.add(DeskRow(Destination(pin, w.target, v.draftScope, t?.id.orEmpty()), v.title.ifBlank { w.title },
             v.question.ifBlank { if (activity.state == "handled") v.prompt else t?.prompt ?: v.prompt.ifBlank { w.title } }, status,
             when { pending -> 0; busy -> 1; live -> 3; else -> 5 }, t?.at ?: maxOf(v.startedAt, v.finishedAt),
-            if (busy && !pending) v.startedAt.takeIf { it > 0 } ?: t?.takeIf { it.inFlight }?.startedAt ?: pc.busySince[w.target] ?: 0 else 0,
+            when {
+                !busy || pending -> 0
+                t?.waitingForDesktop == true -> t.startedAt
+                else -> v.startedAt.takeIf { it > 0 } ?: t?.takeIf { it.inFlight }?.startedAt ?: pc.busySince[w.target] ?: 0
+            },
             problem = activity.problem, issueKey = activity.issueKey))
     }
     for (t in latest) {
@@ -102,7 +106,7 @@ fun dashboard(pc: Pc): List<DeskRow> {
         if (issueKey != null && issueKey in pc.clearedIssues) continue
         val active = pc.online && (t.inFlight || t.status == "question")
         rows.add(DeskRow(Destination(pin, t.target, t.session, t.id), t.title, t.prompt,
-            if (pc.online) statusText(t.status) else "离线记录",
+            if (pc.online) t.statusLabel else "离线记录",
             when { !active -> 4; t.inFlight -> 1; else -> 0 }, t.at, if (active && t.inFlight) t.startedAt else 0,
             problem = pc.online && issueKey != null, issueKey = if (pc.online) issueKey else null))
     }

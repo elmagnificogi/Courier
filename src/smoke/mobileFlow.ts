@@ -99,11 +99,13 @@ export async function testMobileFlow(root: string, pin: string, tls: { ca: strin
     text: "", at: Date.now(), turnId: "known", target };
   store.save(sample);
   const deferred: Task = { id: randomUUID(), target: "cursor:uia-test", session:"demo", title:"A", prompt:"pending",
-    status:"queued", awaitingReceipt:true, at:Date.now(), text:"待解锁" };
+    status:"queued", awaitingReceipt:true, waitingForDesktop:true, at:Date.now(), text:"待解锁" };
   store.save(deferred);
   store.interrupt();
   assert.equal(store.task(sample.id)?.queue?.turn, "known");
   assert.equal(store.task(deferred.id)?.status,"interrupted");
+  assert.equal(store.task(deferred.id)?.waitingForDesktop,undefined);
+  assert.equal(store.task(deferred.id)?.awaitingReceipt,false);
   assert.match(store.task(deferred.id)!.text,/未发送/);
   store.save({ ...sample, status: "done", text: "原轮次" });
   store.save({ ...sample, id:randomUUID(), status:"done", session:"other", text:"其他会话" });

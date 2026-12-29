@@ -7,6 +7,11 @@ partial class CursorWindow {
     static bool simulateLock;
     static void Check(bool ok,string message) { if(!ok)throw new Exception(message); }
     public static void TestFocus() {
+        Check(CanWriteLiteral("hello \u4f60\u597d \ud83d\ude80") && CanWriteLiteral(new string('a',2048)),"Valid literal rejected");
+        Check(!CanWriteLiteral("") && !CanWriteLiteral("  ") && !CanWriteLiteral(new string('a',2049)),"Invalid size");
+        foreach(char c in new[]{'\r','\n','\t','\b','\0',(char)27,(char)127})
+            Check(!CanWriteLiteral("text"+c+"more"),"Unsafe control character");
+        Console.WriteLine("PASS: locked draft accepts only bounded single-line text");
         var opened=new ManualResetEvent(false);
         var window=new IntPtr();
         var edit=new IntPtr();

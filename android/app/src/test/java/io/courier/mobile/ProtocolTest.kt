@@ -63,6 +63,32 @@ class ProtocolTest {
             assertTrue(runCatching { Endpoint.pairing(qr.put("host", value).toString()) }.isFailure)
         }
     }
+    @Test fun desktopWaitIsNotAnAcceptedCursorTask() {
+        val target = "cursor:uia-test"
+        val row = obj("id" to "t", "target" to target, "session" to "s", "title" to "demo",
+            "prompt" to "new", "text" to "等待", "status" to "queued", "at" to 500, "awaitingReceipt" to true)
+        val turn = Turn(target, "demo", "s", pin, "old", "previous", false, false, "", emptyList(), false, startedAt = 100)
+        val legacy = Task.read(row)
+        assertTrue(legacy.waitingForDesktop)
+        row.remove("awaitingReceipt")
+        val wait = Task.read(row.put("waitingForDesktop", true))
+        val pc = Pc(endpoint, online = true, windows = listOf(Window(target, "cursor", "Cursor")),
+            turns = mapOf(target to turn), synced = setOf(target), tasks = listOf(wait))
+        assertEquals("queued", wait.status)
+        assertTrue(wait.inFlight)
+        assertFalse(wait.showsCurrentTurn(turn))
+        assertFalse(turn.copy(questionHint = wait.text).showHint(wait))
+        assertTrue(turn.copy(questionHint = "请重新打开聊天面板").showHint(wait))
+        assertEquals("未发送 · 等待解锁", pc.activity(turn).label)
+        assertEquals(wait.statusLabel, dashboard(pc).single().status)
+        assertEquals(wait.startedAt, dashboard(pc).single().since)
+        val snapshot = SnapshotCodec.encode(pc, 4096, 1000)!!
+        assertTrue(SnapshotCodec.decode(Pc(endpoint), snapshot, 1010, 1).tasks.single().waitingForDesktop)
+        assertFalse(wait.copy(status = "running").waitingForDesktop)
+        assertFalse(wait.copy(turnId = "accepted").waitingForDesktop)
+        assertEquals("桌面排队中", wait.copy(target = "codex:local").statusLabel)
+        assertFalse(Task.read(row.put("awaitingReceipt", true).put("waitingForDesktop", false)).waitingForDesktop)
+    }
     @Test fun queuedTaskOverridesOldReplyOnlyInItsSession() {
         val old = Turn("codex:local", "test", "s", pin, "old", "previous", false, false, "", emptyList(), false)
         val queued = Task("t", "codex:local", "s", "test", "new", "waiting", "queued", 42)
