@@ -5,6 +5,7 @@ import { localTasksActive } from "../tasks/localOwnership";
 import { imStatus } from "../platform/localIm";
 import { autoIde } from "../cdp/AutoIde";
 import { logger } from "../logger";
+import { version } from "../../package.json";
 import { CommandRouter } from "../platform/CommandRouter";
 import { FeishuService } from "../platform/FeishuService";
 import { WeComService } from "../platform/WeComService";
@@ -78,6 +79,9 @@ export function startHealthServer(mobileIdle?: () => boolean): void {
         JSON.stringify({
           ok: true,
           service: "courier",
+          // The local tray needs the worker's loaded version, even when
+          // package.json has already been replaced or rolled back.
+          ...(["127.0.0.1","::1","::ffff:127.0.0.1"].includes(req.socket.remoteAddress ?? "") ? { version } : {}),
           busy: localTasksActive() || mobileIdle?.() === false,
           backend: config.bridgeBackendMode,
           ide: autoIde.current,
@@ -190,6 +194,6 @@ export function startHealthServer(mobileIdle?: () => boolean): void {
       if (process.connected && process.send && address && typeof address !== "string")
         process.send({ type: "listening", port: address.port });
     }
-    logger.info({ port: config.port }, "Health/API endpoint started");
+    logger.info({ port: config.port, version }, "Health/API endpoint started");
   });
 }

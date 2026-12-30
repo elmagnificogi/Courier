@@ -81,7 +81,19 @@ function Set-IdleAction([string]$action, [string]$token = "") {
   $tray.pending = if ($action) { @{action=$action;token=$token} } else { $null }
   Update-CourierMenu
 }
+function Update-CourierVersion($health) {
+  # Prefer the loaded worker. A file can already be staged while the old
+  # service is still running, or can temporarily disappear during rollback.
+  $current = [string]$health.version
+  if ($current -notmatch '^\d{1,6}\.\d{1,6}\.\d{1,6}$') {
+    try {
+      $current = (Get-Content -LiteralPath (Join-Path $root "package.json") -Encoding UTF8 -Raw -ErrorAction Stop | ConvertFrom-Json).version
+    } catch { return }
+  }
+  if ($current -match '^\d{1,6}\.\d{1,6}\.\d{1,6}$') { $script:version = $current }
+}
 function Receive-TrayHealth($health) {
+  Update-CourierVersion $health
   $tray.loading = $false
   $tray.health = $health
   try { $tray.watching = [bool](Get-CourierWatch) } catch { $tray.watching = $false }

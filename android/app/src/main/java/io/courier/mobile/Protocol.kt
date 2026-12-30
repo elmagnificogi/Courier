@@ -283,7 +283,7 @@ fun statusText(status: String) = when (status) {
     "question" -> "待回答"
     "stopped" -> "已停止"
     "sending" -> "等待接收确认"
-    "unconfirmed" -> "接收情况待核对"
+    "unconfirmed" -> "电脑已收 · 待同步"
     "executionFailed" -> "执行失败"
     "failed" -> "发送失败"
     "interrupted" -> "跟踪中断"
@@ -303,6 +303,11 @@ internal fun serviceNotice(text: String) = when (text) {
 }
 
 internal fun Task.recordText() = when {
+    // A PC task receipt is proof of arrival at Courier only. Never infer an
+    // IDE reply, release a queue or offer a duplicate send on that basis.
+    status == "unconfirmed" && target.startsWith("cursor:uia-") && (text.isBlank() ||
+        text.startsWith("尚未确认 Cursor 已接收")) ->
+        "电脑已收到消息，暂未同步到 Cursor 回执，请勿重复发送。"
     target == "codex:local" && status == "queued" && text == "已加入桌面 Codex 队列，等待原会话接收。请勿重复发送。" ->
         "任务已加入 Codex 队列，请勿重复发送。"
     target == "codex:local" && text == "本轮没有返回正文，请查看桌面 Codex。" -> "本轮没有返回正文，请查看 Codex。"
@@ -413,6 +418,9 @@ data class Pc(val endpoint: Endpoint, val status: String = "正在连接", val o
     // Cached views are for reading only. A new connection must confirm each target.
     fun live(target: String) = online && target in synced && target in turns && windows.any { it.target == target }
 
+    // During replay, a live task can be ahead of the durable checkpoint.
+    fun caughtUp(seq: Long) = !replaying && (sequence >= seq || tasks.any { it.seq == seq })
+
     fun disconnected(reason: String, discard: Boolean = false): Pc =
         if (discard) Pc(endpoint, status = reason, mode = mode)
         else copy(online = false, status = reason, via = "", rtt = 0, code = "", synced = emptySet(), firstSnapshot = false,
@@ -493,7 +501,7 @@ data class Pc(val endpoint: Endpoint, val status: String = "正在连接", val o
 
 internal fun retainTasks(tasks: List<Task>): List<Task> {
     var finished = 0
-    return tasks.sortedByDescending { it.at }.filter { it.unfinished || ++finished <= 200 }
+    return tasks.sortedByDescending { it.at }.filter { it.unfinished || it.status == "unconfirmed" || ++finished <= 200 }
 }
 
 // Acknowledgements belong to one PC on this phone. Never change the receipt,

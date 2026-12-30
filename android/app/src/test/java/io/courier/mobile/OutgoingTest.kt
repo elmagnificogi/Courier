@@ -82,6 +82,16 @@ class OutgoingTest {
         assertEquals(Echo.Show, send.echo(old, task.copy(id = "other"), emptyList()))
     }
 
+    @Test fun pcReceiptDoesNotImplyAnIdeReplyOrPermitResending() {
+        val pending = task.copy(target = "cursor:uia-monitor", status = "unconfirmed",
+            text = "尚未确认 Cursor 已接收，请先在电脑检查，避免重复发送。")
+        assertEquals("电脑已收 · 待同步", pending.statusLabel)
+        assertTrue(pending.recordText().contains("暂未同步到 Cursor 回执"))
+        assertEquals("未找到 Agents 会话索引", pending.copy(text = "未找到 Agents 会话索引").recordText())
+        assertEquals("发送失败", pending.copy(status = "failed").statusLabel)
+        assertEquals("未确认接收", draft.deliveryLabel(false))
+    }
+
     @Test fun onlyExplicitDeliveryFailureCanStartAnotherTask() {
         val row = obj("target" to old.target, "session" to "s", "id" to "send", "title" to "test",
             "prompt" to "新任务", "text" to "error", "at" to 100, "status" to "failed", "revision" to "r1")

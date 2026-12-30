@@ -153,7 +153,9 @@ async function switchRelease(root, candidate, backup, verify) {
 async function startChecked(root, version, source = false) {
   const args = source ? ["--import", "tsx", path.join(root, "src", "index.ts")] : [path.join(root, "dist", "index.js")];
   const child = spawn(process.execPath, args, {
-    cwd: root, env: { ...process.env, COURIER_CHECK_START: "1", COURIER_QUIET_START: "1" },
+    cwd: root, env: { ...process.env, COURIER_CHECK_START: "1", COURIER_QUIET_START: "1",
+      // A detached offline update has no stdout consumer or launcher env.
+      COURIER_LOG_FILE: process.env.COURIER_LOG_FILE?.trim() || path.join(root, "tmp", "courier-autostart.log") },
     windowsHide: true, detached: true, stdio: ["ignore", "ignore", "ignore", "ipc"]
   });
   try {

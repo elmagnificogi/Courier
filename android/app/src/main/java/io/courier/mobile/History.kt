@@ -12,11 +12,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.first
 import java.util.UUID
 
 data class PastTurn(val id: String, val at: Long, val prompt: String, val steps: String, val text: String, val finishedAt: Long,
     val images: List<String> = emptyList(), val steers: List<String> = emptyList(), val steerOffsets: List<Int> = emptyList(),
-    val provisionalTurnId: String = "", val structured: Boolean = false)
+    val provisionalTurnId: String = "", val structured: Boolean = false, val taskId: String = "", val bodyStamp: String = "")
 
 // Cursor can publish the UIA tab hash while its transcript still describes
 // the previous prompt. Keep only the display history under the original ID.
@@ -143,6 +144,7 @@ internal fun mergeRecent(rows: List<PastTurn>, recent: List<PastTurn>, fromLiveV
         val keepSplit = fromLiveView && old.text.isNotBlank() && old.steps != row.steps &&
             joinAnswer(old.steps, old.text) == joinAnswer(row.steps, row.text)
         result[index] = row.copy(
+            taskId = row.taskId.ifBlank { old.taskId },
             prompt = row.prompt.ifBlank { old.prompt },
             steps = if (keepSplit) old.steps else row.steps.ifBlank { old.steps },
             text = if (keepSplit || old.finishedAt > 0 && row.finishedAt == 0L && old.text.isNotBlank()) old.text
@@ -188,6 +190,15 @@ internal fun visibleHistory(rows: List<PastTurn>, source: String, current: PastT
     return rows.takeWhile { it.id != current.id }.let { if (archived) it + current else it }
 }
 
+internal data class HistoryHead(val id: String, val prompt: String?, val busy: Boolean,
+    val finishedAt: Long, val text: String?, val images: List<String>, val taskSeq: Long, val steers: List<String> = emptyList())
+
+internal fun historyHead(turn: Turn, prompt: String, task: Task?): HistoryHead {
+    val busy = turn.busy || task?.inFlight == true
+    return HistoryHead(turn.turnId, if (busy) turn.historyScope(prompt)?.second else turn.prompt, busy, turn.finishedAt,
+        turn.text.takeUnless { busy }, turn.images, task?.seq?.takeUnless { busy } ?: 0, turn.steers)
+}
+
 internal data class HistoryCheck(val reply: PastTurn?, val archived: Boolean, val loading: Boolean, val reload: () -> Unit)
 
 // A receipt has no boundary between commentary after the last tool call
@@ -226,9 +237,12 @@ private fun Steps(steps: String) {
 
 internal fun findHistoryRow(rows: List<PastTurn>, source: String, task: Task): PastTurn? {
     if (source == "tasks") return rows.find { it.id == task.id }
-    if (task.turnId.isNotBlank()) return rows.find { it.id == task.turnId }
+    if (task.turnId.isNotBlank()) return rows.find {
+        it.id == task.turnId && (it.taskId.isBlank() || it.taskId == task.id)
+    }
+    rows.singleOrNull { it.taskId == task.id }?.let { return it }
     // Older services have no stable ID. Require both times and exact prompt.
-    return rows.singleOrNull { it.at > 0 && it.at in (task.startedAt - 1000)..task.at &&
+    return rows.singleOrNull { it.taskId.isEmpty() && it.at > 0 && it.at in (task.startedAt - 1000)..task.at &&
         it.prompt.trim() == task.prompt.trim() && it.finishedAt > 0 &&
         kotlin.math.abs(it.finishedAt - task.at) <= 2000 && it.text.isNotBlank() && task.text.endsWith(it.text) }
 }
@@ -249,30 +263,46 @@ internal fun TaskFallback(pc: Pc, ticket: String, target: String, session: Strin
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 internal fun conversationHistory(app: CourierApp, pc: Pc, turn: Turn, task: Task?, arriving: Task?, prompt: String, sent: SentHistory?,
+                     report: (String) -> Unit,
                      scroll: ScrollState, anchor: ConversationAnchor, ticket: String, consumed: () -> Unit, pause: () -> Unit): HistoryCheck {
     val pin = pc.endpoint.pin
     val live = pc.live(turn.target) && "history" in pc.features && turn.historyOrigin.isEmpty()
     val scope = rememberCoroutineScope()
     val seed = remember { turn.initialHistory(app.recentHistory.peek(turn.historyKey(pin)), pc.tasks) }
-    var rows by remember { mutableStateOf(seed?.rows.orEmpty().asReversed().filter { it.hasContent() }) }
+    var rows by remember { mutableStateOf((seed?.rows.orEmpty() + seed?.older.orEmpty()).asReversed().filter { it.hasContent() }) }
     var cursor by remember { mutableStateOf(seed?.next.orEmpty()) }
     var more by remember { mutableStateOf(seed == null || cursor.isNotBlank()) }
     var seeded by remember { mutableStateOf(seed != null) }
     var loading by remember { mutableStateOf(false) }
-    val head = turn.turnId to turn.historyScope(prompt)?.second
-    var requestedHead by remember { mutableStateOf<Pair<String, String?>?>(null) }
+    val head = historyHead(turn, prompt, task)
+    val activeHead by rememberUpdatedState(head)
+    var requestedHead by remember { mutableStateOf<HistoryHead?>(null) }
+    var verifiedHead by remember { mutableStateOf<HistoryHead?>(null) }
+    var verifiedSeq by remember { mutableLongStateOf(0L) }
+    var invalidated by remember { mutableIntStateOf(0) }
+    var checked by remember { mutableIntStateOf(0) }
+    var degraded by remember { mutableStateOf(false) }
+    var checkedVersion by remember { mutableStateOf("") }
+    var auditError by remember { mutableStateOf(false) }
+    val key = turn.historyKey(pin)
+    val audit = remember(key, pc.lastOnline) { HistoryAudit(key) }
     var updatingHead by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf("") }
     var source by remember { mutableStateOf(seed?.source.orEmpty()) }
     var query by remember { mutableStateOf<String?>(null) }
     val onPause by rememberUpdatedState(pause)
     val previous by rememberUpdatedState(sent?.takeIf { it.replaced(turn, task) })
-    fun loadPage(initial: Boolean = false, refresh: Boolean = false) {
+    var exhausted by remember(key, turn.turnId) { mutableStateOf(false) }
+    fun loadPage(initial: Boolean = false, refresh: Boolean = false, repair: Boolean = false, stage: Int = 0) {
         if (loading || (!more && !refresh && !initial) || !live) return
-        if (initial) requestedHead = head
+        val verify = checked != invalidated || requestedHead != null && requestedHead != head
+        if (initial) {
+            requestedHead = head
+            checked = invalidated
+        }
         updatingHead = initial && source.isNotBlank()
         loading = true
-        error = ""
+        if (!initial) error = ""
         if (!initial && !refresh) onPause()
         scope.launch {
             try {
@@ -285,10 +315,46 @@ internal fun conversationHistory(app: CourierApp, pc: Pc, turn: Turn, task: Task
                         return@launch
                     }
                 }
-                val result = if (initial) app.recentHistory.latest(pin, turn, "historyDelta" in pc.features)
-                else readHistoryPage(turn.historyKey(pin), app.request(pin, obj("type" to "history",
-                    "id" to UUID.randomUUID().toString(), "target" to turn.target, "session" to turn.session,
-                    "cursor" to if (refresh) "" else cursor)))
+                suspend fun read(cursor: String): HistoryPage {
+                    val request = obj("type" to "history", "id" to UUID.randomUUID().toString(),
+                        "target" to turn.target, "session" to turn.session, "cursor" to cursor)
+                    if ("historyVersion" in pc.features) request.put("versioned", true)
+                    return readHistoryPage(turn.historyKey(pin), app.request(pin, request))
+                }
+                if (repair && app.pcs[pin]?.turns?.get(turn.target)?.turnId == turn.turnId &&
+                    !head.busy && !turn.readOnly && !turn.questionHidden && turn.question.isEmpty()) {
+                    // Read-only reconciliation, once per retry burst. Never replay a send.
+                    app.resync(pin, turn)
+                    if (activeHead != head) return@launch
+                }
+                var result = if (stage == 1) app.recentHistory.reread(pin, turn)
+                    else if (stage == 2) app.recentHistory.resync(pin, turn)
+                    else if (initial) app.recentHistory.latest(pin, turn, "historyDelta" in pc.features, verify && !repair)
+                    else read(if (refresh) "" else cursor)
+                // Disk pages intentionally have no continuation credentials. Move
+                // past overlapping pages on an explicit request for older turns.
+                if (!initial && !refresh && source == result.source) {
+                    val seen = mutableSetOf(cursor)
+                    while (result.next.isNotEmpty() && result.source == source && seen.size <= 20 &&
+                        result.rows.all { row -> rows.any { it.id == row.id } } && seen.add(result.next)) {
+                        result = read(result.next)
+                    }
+                }
+                val current = app.pcs[pin]
+                if ((initial || refresh) && activeHead != head || current?.lastOnline != pc.lastOnline ||
+                    current.turns[turn.target]?.historyKey(pin) != turn.historyKey(pin)) return@launch
+                if (initial) {
+                    error = ""
+                    degraded = result.degraded || result.lags(turn) ||
+                        (result.source == "tasks" && source.isNotBlank() && source != "tasks") ||
+                        ("historyVersion" in pc.features && result.version.isEmpty() && !head.busy && result.source != "tasks")
+                    verifiedHead = head
+                    verifiedSeq = result.taskSeq
+                    checkedVersion = result.version
+                    if (!degraded && !head.busy && !auditError && result.source != "tasks") app.syncHealth.update(key) {
+                        it.copy(checkedAt = System.currentTimeMillis(), issue = null)
+                    }
+                }
                 val page = result.rows
                 val origin = result.source
                 if (refresh) {
@@ -300,13 +366,25 @@ internal fun conversationHistory(app: CourierApp, pc: Pc, turn: Turn, task: Task
                     }
                     return@launch
                 }
-                val recent = page.asReversed().filter { it.hasContent() }
-                if (initial && recent.isEmpty() && rows.isNotEmpty()) return@launch
+                val recent = (page + if (initial && seeded) result.older else emptyList()).asReversed().filter { it.hasContent() }
+                if (initial && recent.isEmpty() && rows.isNotEmpty() && !result.confirmedEmpty(turn.turnId)) return@launch
+                if (initial && result.version.isNotBlank() && !degraded && origin != "tasks" && !head.busy) {
+                    val updated = result.replaceHead(if (source == origin) rows else emptyList()).filter { it.hasContent() }
+                    if (updated.size > rows.size && query.isNullOrBlank()) anchor.onPrepend()
+                    if (seeded || source != origin || updated.size <= page.size || result.next.isEmpty()) {
+                        cursor = result.next
+                        more = cursor.isNotBlank()
+                    }
+                    rows = updated
+                    source = origin
+                    seeded = false
+                    return@launch
+                }
                 // A transient task-only fallback has different IDs and cursors.
                 // It must never replace an already loaded native transcript.
                 if (origin == "tasks" && source.isNotBlank() && source != origin) return@launch
                 if (initial && source.isNotBlank() && source == origin) {
-                    if (seeded) {
+                    if (seeded || recent.isNotEmpty() && rows.none { old -> recent.any { it.id == old.id } }) {
                         // A gap wider than a page must not splice two unrelated
                         // ranges together or skip the turns between them.
                         seeded = false
@@ -336,21 +414,68 @@ internal fun conversationHistory(app: CourierApp, pc: Pc, turn: Turn, task: Task
                 seeded = false
                 source = origin
                 rows = merged
+                if (!initial) app.recentHistory.rememberOlder(turn.historyKey(pin), source, merged)
                 val next = result.next
                 more = next.isNotBlank() && next != cursor
                 cursor = next
             } catch (e: Exception) {
                 currentCoroutineContext().ensureActive()
+                app.syncHealth.update(key) { it.copy(issue = SyncProblem.READ) }
                 error = if (e is IllegalStateException) e.message.orEmpty() else "读取历史超时，请重试。"
             } finally { loading = false; updatingHead = false }
         }
     }
-    LaunchedEffect(live, head, loading, turn.busy) {
+    val visibleCount = rows.size
+    LaunchedEffect(audit, checkedVersion, visibleCount, app.visible, live, head, degraded) {
+        if (!live || !app.visible || head.busy || degraded || checkedVersion.isBlank() ||
+            "pageAudit" !in pc.features || source == "tasks") return@LaunchedEffect
+        while (isActive) {
+            delay(1200)
+            val first = app.recentHistory.peek(key)?.takeIf { it.version == checkedVersion } ?: break
+            try {
+                audit.scan(first, visibleCount, { message ->
+                    delay(if (message.optBoolean("audit")) 1200 else 450)
+                    check(app.pcs[pin]?.turns?.get(turn.target)?.historyKey(pin) == key)
+                    app.request(pin, message)
+                }) { range ->
+                    if (loading || activeHead != head || rows.size != visibleCount ||
+                        !app.recentHistory.audited(key, first.version, range.older)) false
+                    else {
+                        rows = (first.rows + range.older).asReversed().filter { it.hasContent() }
+                        cursor = range.next
+                        more = cursor.isNotBlank()
+                        auditError = false
+                        app.syncHealth.update(key) { it.copy(indexed = 1 + (range.older.size + 5) / 6) }
+                        true
+                    }
+                }
+                app.syncHealth.update(key) { it.copy(indexed = audit.indexed) }
+            } catch (e: Exception) {
+                currentCoroutineContext().ensureActive()
+                auditError = true
+                app.syncHealth.update(key) { it.copy(issue = SyncProblem.PAGE) }
+                invalidated++
+            }
+            delay(60_000)
+        }
+    }
+    // Version checks are scoped to the visible conversation. Never poll every
+    // paired computer or re-run mutations on reconnect.
+    LaunchedEffect(live, app.visible, head) {
+        if (!live || !app.visible || head.busy) return@LaunchedEffect
+        while (isActive) {
+            delay(30_000)
+            invalidated++
+        }
+    }
+    LaunchedEffect(live, head, loading, invalidated) {
         // A turn can change during pagination. Coalesce changes until the
         // outstanding request finishes, skipping the provisional empty ID.
-        if (!live) requestedHead = null
-        else if (!loading && (requestedHead == null || requestedHead != head &&
-                (turn.turnId.isNotBlank() || !turn.busy && head.second != null)))
+        if (!live) {
+            requestedHead = null
+            verifiedHead = null
+        } else if (!loading && (requestedHead == null || checked != invalidated || requestedHead != head &&
+                (turn.turnId.isNotBlank() || !head.busy)))
             loadPage(initial = true)
     }
     // Include the preceding answer in this very composition. Waiting for an
@@ -388,18 +513,43 @@ internal fun conversationHistory(app: CourierApp, pc: Pc, turn: Turn, task: Task
     val archived = arriving != null && current != null && source != "tasks" && !turn.busy &&
         turn.question.isBlank() && !turn.questionHidden && (finished != null || recovered != null)
     // The first page is often fetched before the desktop has written the final answer.
-    // On completion, recheck an empty turn once. Never poll repeatedly or resend.
+    // A final answer may lag the completion notification by several seconds.
     val needsRead = live && turn.turnId.isNotBlank() && turn.prompt.isNotBlank() &&
         (turn.target == "codex:local" || turn.cursorWindow) && !turn.busy &&
         !turn.readOnly && !turn.questionHidden && turn.question.isBlank() &&
         turn.text.isBlank() && turn.images.isEmpty() && task?.turnId == turn.turnId &&
         (task.status == "done" || task.status == "interrupted") && recovered == null
-    LaunchedEffect(needsRead, turn.turnId) {
-        if (needsRead) {
-            delay(1500)
-            if (!loading && error.isBlank()) loadPage(refresh = true)
+    val behind = live && !pc.replaying && verifiedHead == head && !pc.caughtUp(verifiedSeq)
+    val recheck = needsRead || degraded || auditError || behind || error.isNotEmpty() && verifiedHead != head
+    LaunchedEffect(recheck, head, app.visible, live) {
+        if (!recheck) { exhausted = false; return@LaunchedEffect }
+        if (!app.visible || !live || head.busy || turn.questionHidden || turn.question.isNotBlank()) return@LaunchedEffect
+        app.syncHealth.update(key) { it.copy(issue = when {
+            auditError -> SyncProblem.PAGE
+            source == "tasks" -> SyncProblem.FALLBACK
+            error.isNotEmpty() -> SyncProblem.READ
+            else -> SyncProblem.BODY
+        }) }
+        for ((stage, wait) in listOf(1500L, 3000L, 6000L, 12000L).withIndex()) {
+            delay(wait)
+            snapshotFlow { loading }.first { !it }
+            if (activeHead != head) return@LaunchedEffect
+            if (stage < 3) loadPage(initial = true, repair = stage == 2, stage = stage + 1)
+            else if (auditError || turn.readOnly || !app.repairLink(key, turn.turnId)) {
+                exhausted = true
+                app.syncHealth.update(key) { it.copy(issue = SyncProblem.RETRY) }
+            }
         }
     }
+    val state = when {
+        exhausted && live -> "请核对原会话"
+        !live || verifiedHead != head || !pc.caughtUp(verifiedSeq) ->
+            if (error.isNotEmpty()) "历史待更新" else "同步中"
+        auditError || degraded || needsRead || error.isNotEmpty() -> "等待核对"
+        source == "tasks" -> "仅任务记录"
+        else -> ""
+    }
+    SideEffect { report(state) }
     val requested = pc.tasks.find { it.id == ticket && it.target == turn.target && it.session == turn.draftScope }
     val nativeId = ticket.takeIf { it.startsWith("turn:") }?.removePrefix("turn:")
     val canSeek = requested != null || nativeId != null
@@ -438,10 +588,20 @@ internal fun conversationHistory(app: CourierApp, pc: Pc, turn: Turn, task: Task
         }
     }
     if (error.isNotBlank()) Label(error, rust)
+    if (exhausted) {
+        Label("暂时无法核对完整记录，请检查电脑上的原会话。消息没有重发。", rust)
+        TextButton({ exhausted = false; loadPage(initial = true, repair = true) }, enabled = live && !loading) {
+            Text("重新核对")
+        }
+    }
     query?.let { OutlinedTextField(it, { value -> query = value }, Modifier.fillMaxWidth(), singleLine = true,
         placeholder = { Text("搜索已加载的提问、步骤和回答") }) }
     val includePrior = previous?.receiptAhead(turn, task) == true
     val earlier = visibleHistory(displayed, source, current, archived || includePrior, arriving)
+    val issues = remember(pc.tasks, turn.target, turn.session, source) {
+        if (source == "tasks") pc.tasks.filter { it.target == turn.target && it.session == turn.session &&
+            it.status in issueStates }.associateBy { it.id } else emptyMap()
+    }
     val filtered = earlier.filter { needle.isBlank() ||
         it.prompt.contains(needle, true) || it.text.contains(needle, true) || it.steps.contains(needle, true) }
     if (needle.isNotBlank()) Label("匹配 " + filtered.size + " 条历史记录")
@@ -461,6 +621,12 @@ internal fun conversationHistory(app: CourierApp, pc: Pc, turn: Turn, task: Task
         val focus = row.id == match?.id
         Column(Modifier.fillMaxWidth().readingMark(row.provisionalTurnId.ifEmpty { row.id }).then(if (focus) Modifier.bringIntoViewRequester(jump) else Modifier),
             verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            val issue = issues[row.id]
+            if (issue?.status == "unconfirmed") {
+                OutgoingMessage(row.prompt, row.at, issue.statusLabel)
+                HorizontalDivider(color = mint)
+                return@Column
+            }
             if (row.prompt.isNotBlank()) OutgoingMessage(row.prompt, row.at)
             val attachment = attachments[row.id]
             val additions = attachment?.steers?.takeIf { it.size > row.steers.size } ?: row.steers
@@ -489,7 +655,7 @@ internal fun conversationHistory(app: CourierApp, pc: Pc, turn: Turn, task: Task
                 Steps(steps)
                 if (pictures.isNotEmpty() || tail.isNotBlank() && !row.awaitingSplit(turn.target, readingFirstPage)) Column(
                     Modifier.fillMaxWidth().background(Color.White, rounded).padding(16.dp)) {
-                    Label("最终结果  " + messageTime(row.finishedAt), pine)
+                    Label((issue?.statusLabel ?: "最终结果") + "  " + messageTime(row.finishedAt), if (issue == null) pine else rust)
                     if (tail.isNotBlank() && tail.length <= 4000) Body(tail)
                     else if (tail.length > 4000) {
                         var expanded by remember { mutableStateOf(false) }

@@ -1,5 +1,6 @@
 package io.courier.mobile
 
+import android.database.sqlite.SQLiteDatabase
 import android.os.Handler
 import android.os.Looper
 import android.util.AtomicFile
@@ -57,13 +58,17 @@ internal object SnapshotCodec {
             if (key.pin != pc.endpoint.pin || key.session.isBlank() || page.source !in setOf("codex", "cursor")) continue
             val active = pc.turns[key.target]?.takeIf { it.historyKey(key.pin) == key }
             val rows = JSONArray()
-            for (row in page.rows.take(6)) {
+            var available = remaining - 512
+            for (row in (page.rows + page.older).take(120)) {
                 if (!row.hasContent() || row.id.isBlank()) continue
                 if (active != null && (active.approval != null || active.questionHidden) &&
                     (active.turnId.isBlank() || row.id == active.turnId)) continue
-                rows.put(obj("id" to row.id, "at" to row.at, "finishedAt" to row.finishedAt,
+                val message = obj("id" to row.id, "taskId" to row.taskId, "at" to row.at, "finishedAt" to row.finishedAt,
                     "prompt" to row.prompt, "text" to row.text, "steps" to row.steps, "images" to JSONArray(row.images),
-                    "steers" to JSONArray(row.steers), "steerOffsets" to JSONArray(row.steerOffsets)))
+                    "steers" to JSONArray(row.steers), "steerOffsets" to JSONArray(row.steerOffsets))
+                available -= message.toString().toByteArray().size + 1
+                if (available < 0) break
+                rows.put(message)
             }
             if (rows.length() == 0) continue
             val item = obj("target" to key.target, "session" to key.session, "workspace" to key.workspace,
@@ -98,10 +103,11 @@ internal object SnapshotCodec {
                 val time = item.getLong("savedAt")
                 require(now - time in 0L..days * 86_400_000L)
                 val key = HistoryKey(pc.endpoint.pin, item.getString("target"), item.getString("session"), item.getString("workspace"))
-                require(key.session.isNotBlank() && item.getJSONArray("rows").length() in 1..6)
+                require(key.session.isNotBlank() && item.getJSONArray("rows").length() in 1..120)
                 val page = readHistoryPage(key, item)
                 require(page.source == "codex" || page.source == "cursor")
-                SavedHistory(key, page.copy(next = "", stamps = emptyMap()), time)
+                SavedHistory(key, page.copy(rows = page.rows.take(6), older = page.rows.drop(6),
+                    next = "", stamps = emptyMap()), time)
             }.getOrNull()
         })
         return restored
@@ -122,24 +128,80 @@ internal object SnapshotCodec {
     }
 }
 
+internal class InvalidSnapshot(cause: Exception) : Exception(cause)
+internal enum class CacheIssue(val label: String) {
+    INVALID("缓存校验失败，已隔离"), KEY("手机密钥暂不可用"), STORAGE("存储暂不可用"), FORMAT("缓存格式或有效期异常")
+}
+
+internal fun cacheIssue(error: Throwable): CacheIssue = when (error) {
+    is InvalidSnapshot, is android.database.sqlite.SQLiteDatabaseCorruptException -> CacheIssue.INVALID
+    is java.security.GeneralSecurityException, is java.security.ProviderException -> CacheIssue.KEY
+    is org.json.JSONException, is IllegalArgumentException -> CacheIssue.FORMAT
+    else -> CacheIssue.STORAGE
+}
+
 internal class OfflineCache(private val app: CourierApp) {
     private val io = Executors.newSingleThreadExecutor()
     private val main = Handler(Looper.getMainLooper())
     private val directory get() = File(app.noBackupFilesDir, "offline-v1")
     private val key by lazy { storageKey("courier-offline-v1") }
     private val pending = mutableMapOf<String, Runnable>()
+    private val issues = java.util.concurrent.ConcurrentHashMap<String, CacheIssue>()
+    private val readBlocked = mutableSetOf<String>()
+    fun issue(pin: String) = issues[pin]
+    fun size(pin: String, done: (Long) -> Unit) = io.execute {
+        val bytes = directory.listFiles()?.filter { it.name.startsWith(pin) }?.sumOf { it.length() } ?: 0L
+        main.post { done(bytes) }
+    }
+
+    private fun failedRead(pin: String, error: Throwable, legacy: Boolean = false) {
+        val issue = cacheIssue(error)
+        issues[pin] = issue
+        readBlocked.add(pin)
+        if (legacy || issue != CacheIssue.INVALID) return
+        databases.remove(pin)
+        val db = path(pin)
+        val isolated = File(directory, "$pin.sqlite.bad")
+        if (db.renameTo(isolated)) {
+            // No journal from the damaged file may be replayed into the new database.
+            SQLiteDatabase.deleteDatabase(db)
+            readBlocked.remove(pin)
+        } else issues[pin] = CacheIssue.STORAGE
+    }
     private var epoch = 0
     private var warned = false
     private fun file(pin: String) = AtomicFile(File(directory, pin.also { require(it.isFingerprint()) }))
+    private val databases = mutableMapOf<String, ConversationDatabase>()
+    private fun path(pin: String) = File(directory, pin.also { require(it.isFingerprint()) } + ".sqlite")
+    private fun database(pin: String) = databases.getOrPut(pin) { ConversationDatabase(path(pin), pin, key) }
+
+    private fun drop(pin: String) {
+        databases.remove(pin)
+        SQLiteDatabase.deleteDatabase(path(pin))
+    }
+
     private val AppSettings.limit get() = cacheMb * 1024 * 1024
 
     private fun trim(settings: AppSettings) {
         val now = System.currentTimeMillis()
         var used = 0L
         directory.listFiles()?.sortedByDescending { it.lastModified() }?.forEach {
+            if (it.name.endsWith(".sqlite.bad")) {
+                if (!settings.cacheEnabled || now - it.lastModified() > settings.cacheDays * 86400000L ||
+                    used + it.length() > settings.limit) it.delete() else used += it.length()
+                return@forEach
+            }
+            val pin = it.name.removeSuffix(".sqlite")
+            if (!pin.isFingerprint()) {
+                // SQLite owns rollback journals. Never remove one before recovery.
+                if (!settings.cacheEnabled || !it.name.contains(".sqlite-") &&
+                    !it.name.endsWith(".bak") && !it.name.endsWith(".new")) it.delete()
+                return@forEach
+            }
             if (!settings.cacheEnabled || now - it.lastModified() !in 0L..settings.cacheDays * 86400000L ||
-                used + it.length() > settings.limit || !it.name.isFingerprint()) it.delete()
-            else used += it.length()
+                used + it.length() > settings.limit) {
+                if (it.name.endsWith(".sqlite")) drop(pin) else file(pin).delete()
+            } else used += it.length()
         }
     }
 
@@ -148,14 +210,30 @@ internal class OfflineCache(private val app: CourierApp) {
         val version = epoch
         io.execute {
             var history = emptyList<SavedHistory>()
-            val stored = runCatching {
-                val data = file(pc.endpoint.pin)
-                if (!data.baseFile.exists() || data.baseFile.length() > settings.limit) null
-                else SnapshotCodec.decode(pc, SnapshotCodec.open(data.readFully(), key, pc.endpoint.pin),
-                    System.currentTimeMillis(), settings.cacheDays) { history = it }
-            }.onFailure { file(pc.endpoint.pin).delete() }.getOrNull()
+            val pin = pc.endpoint.pin
+            val legacy = file(pin)
+            fun decode(bytes: ByteArray) = SnapshotCodec.decode(pc, bytes, System.currentTimeMillis(),
+                settings.cacheDays) { history = it }
+            val existing = path(pin)
+            val stored = if (existing.isFile) runCatching {
+                require(existing.length() <= settings.limit)
+                decode(database(pin).read())
+            }.onSuccess { readBlocked.remove(pin); issues.remove(pin) }
+                .onFailure { failedRead(pin, it) }.getOrNull() else null
+            val restored = stored ?: runCatching {
+                if (!legacy.baseFile.exists() || legacy.baseFile.length() > settings.limit) return@runCatching null
+                val bytes = SnapshotCodec.open(legacy.readFully(), key, pin)
+                val prior = decode(bytes)
+                // Keep v1 until the transaction has committed and been read back.
+                if (pin !in readBlocked) runCatching {
+                    database(pin).write(bytes)
+                    decode(database(pin).read())
+                    legacy.delete()
+                }.onFailure { failedRead(pin, it) }
+                prior
+            }.onFailure { failedRead(pin, it, true) }.getOrNull()
             main.post {
-                if (stored != null && version == epoch && app.settings.cacheEnabled) done(stored, history)
+                if (restored != null && version == epoch && app.settings.cacheEnabled) done(restored, history)
                 else done(null, emptyList())
             }
         }
@@ -171,15 +249,22 @@ internal class OfflineCache(private val app: CourierApp) {
             val history = app.recentHistory.snapshot(pin)
             io.execute {
                 runCatching {
-                    val bytes = SnapshotCodec.encode(pc, settings.limit - 28, System.currentTimeMillis(), history) ?: return@execute
-                    val sealed = SnapshotCodec.seal(bytes, key, pin)
+                    // A failed unlock must not let a partial live snapshot overwrite
+                    // the last good database. Retry the read before allowing writes.
+                    if (pin in readBlocked) {
+                        if (path(pin).exists()) database(pin).read()
+                        else if (file(pin).baseFile.exists()) SnapshotCodec.open(file(pin).readFully(), key, pin)
+                        readBlocked.remove(pin)
+                    }
+                    // Reserve space for per-row metadata, encryption and SQLite pages.
+                    val bytes = SnapshotCodec.encode(pc, settings.limit * 3 / 4, System.currentTimeMillis(), history) ?: return@execute
                     directory.mkdirs()
-                    val data = file(pin)
-                    val out = data.startWrite()
-                    try { out.write(sealed); data.finishWrite(out) }
-                    catch (e: Exception) { data.failWrite(out); throw e }
+                    database(pin).write(bytes)
+                    file(pin).delete()
                     trim(settings)
+                    if (issues[pin] != CacheIssue.INVALID) issues.remove(pin)
                 }.onFailure {
+                    issues[pin] = cacheIssue(it)
                     main.post { if (!warned) { warned = true; app.note("离线缓存写入失败，请检查存储空间。") } }
                 }
             }
@@ -194,7 +279,13 @@ internal class OfflineCache(private val app: CourierApp) {
 
     fun forget(pin: String) {
         pending.remove(pin)?.let { main.removeCallbacks(it) }
-        io.execute { file(pin).delete() }
+        io.execute {
+            file(pin).delete()
+            drop(pin)
+            File(directory, "$pin.sqlite.bad").delete()
+            readBlocked.remove(pin)
+            issues.remove(pin)
+        }
     }
 
     fun configure(settings: AppSettings, clear: Boolean = false) {
@@ -204,6 +295,7 @@ internal class OfflineCache(private val app: CourierApp) {
             pending.clear()
         }
         io.execute {
+            if (clear || !settings.cacheEnabled) { readBlocked.clear(); issues.clear() }
             trim(if (clear) settings.copy(cacheEnabled = false) else settings)
             if (clear) main.post { app.note("已清除离线缓存") }
         }

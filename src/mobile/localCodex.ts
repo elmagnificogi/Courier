@@ -438,6 +438,43 @@ export class LocalCodex {
     });
   }
 
+  // A crash between turn/start and its RPC response leaves no turn ID.
+  // Only accept a unique completed turn in the original account and time window.
+  async reconcileReceipt(task: Task): Promise<Task | undefined> {
+    if (task.target !== this.info.target || !task.startedAt || !task.session || task.failure !== "unconfirmed") return;
+    if (!this.threads.has(task.session)) await this.sessions();
+    const thread = this.threads.get(task.session);
+    if (!thread) return;
+    const since = Math.floor((task.submittedAt || task.startedAt)/1000)*1000;
+    const matches: Turn[] = [];
+    let cursor = "";
+    for (let i=0;i<10;i++) {
+      const page: {data:Turn[]; nextCursor?:string} = await this.rpc.call("thread/turns/list",{
+        threadId:task.session,limit:6,sortDirection:"desc",itemsView:"full",...(cursor ? {cursor} : {})
+      });
+      for (const turn of page.data) {
+        if (turn.id === task.previousTurn || sanitize(turnPrompt(turn)) !== task.prompt) continue;
+        const start = timestamp(turn.startedAt);
+        if (!start) return;
+        if (start >= since && start <= (task.receiptUntil ?? task.at)) matches.push(turn);
+      }
+      const oldest = timestamp(page.data.at(-1)?.startedAt);
+      if (!page.nextCursor || (oldest && oldest < since)) break;
+      if (page.nextCursor === cursor || i === 9) return;
+      cursor = page.nextCursor;
+    }
+    const match = matches[0];
+    if (matches.length !== 1 || !match?.id || match.status !== "completed" || match.error) return;
+    const [turn] = await this.recoverAnswers(thread,[match]);
+    if (!turn) return;
+    const text = turn.items.filter(i=>!i.questions?.some(q=>q.isSecret) && itemText(i)).map(itemText).join("\n\n");
+    if (!text.trim() || !turn.items.some(i=>i.type==="agentMessage" && i.phase !== "commentary" && itemText(i))) return;
+    const result: Task = {...task,turnId:turn.id,status:"done",recoveredReceipt:true,
+      text:sanitize(text).slice(-160000), ...this.store?.images.collect(task.session,turn.items)};
+    delete result.failure;
+    return result;
+  }
+
   private async readHistory(session: string, cursor: string): Promise<ConversationPage> {
     const page = await this.rpc.call<{ data: Turn[]; nextCursor?: string }>("thread/turns/list", {
       threadId: session, limit: 6, sortDirection: "desc", itemsView: "full", ...(cursor ? { cursor } : {})

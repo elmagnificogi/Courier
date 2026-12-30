@@ -1,6 +1,7 @@
 package io.courier.mobile
 
 import android.Manifest
+import kotlinx.coroutines.launch
 import android.content.Intent
 import android.content.SharedPreferences
 import android.net.Uri
@@ -121,7 +122,61 @@ private fun Option(title: String, description: String, checked: Boolean, enabled
 }
 
 @Composable
+private fun SyncDiagnostics(app: CourierApp, back: () -> Unit) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            IconButton(back) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "返回") }
+            Text("同步诊断", fontSize = 22.sp, fontWeight = FontWeight.Bold)
+        }
+        Label("只核对各窗口当前选中的会话。重建不会重新发送任务。导出不含电脑名、正文或地址。")
+        if (app.pcs.isEmpty()) Label("还没有配对电脑")
+        for ((pin, pc) in app.pcs.toMap()) key(pin) {
+            var bytes by remember { mutableLongStateOf(0L) }
+            var generation by remember { mutableIntStateOf(0) }
+            LaunchedEffect(generation) { app.cache.size(pin) { bytes = it } }
+            SettingsGroup(pc.endpoint.name) {
+                if (pc.turns.isEmpty()) Label("暂无会话 · ${bytes / 1024} KB · ${app.cache.issue(pin)?.label ?: "无缓存错误"}")
+                for (turn in pc.turns.values) key(turn.historyKey(pin)) {
+                    val chat = turn.historyKey(pin)
+                    val report = syncReport(pc, turn, app.recentHistory.peek(chat), app.syncHealth[chat], bytes, app.cache.issue(pin))
+                    var busy by remember { mutableStateOf(false) }
+                    Column(Modifier.padding(14.dp)) {
+                        Text(turn.title, fontWeight = FontWeight.Bold, maxLines = 2)
+                        Text(report, fontSize = 13.sp)
+                        Row {
+                            TextButton({
+                                busy = true
+                                scope.launch {
+                                    try { app.note(app.resync(pin, turn)) }
+                                    catch (_: Exception) { app.note("未能重建，请检查电脑连接和会话。") }
+                                    finally { generation++; busy = false }
+                                }
+                            }, enabled = !busy && pc.live(turn.target) && !turn.busy && turn.session.isNotBlank()) {
+                                Text(if (busy) "正在核对" else "重建会话")
+                            }
+                            TextButton({
+                                val intent = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, report)
+                                runCatching { context.startActivity(Intent.createChooser(intent, "导出脱敏诊断")) }
+                                    .onFailure { app.note("没有可用的导出应用") }
+                            }) { Text("导出脱敏诊断") }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
 fun SettingsScreen(app: CourierApp, back: () -> Unit) {
+    var diagnostics by remember { mutableStateOf(false) }
+    if (diagnostics) {
+        BackHandler { diagnostics = false }
+        SyncDiagnostics(app) { diagnostics = false }
+        return
+    }
     var managing by remember { mutableStateOf(false) }
     if (managing) {
         BackHandler { managing = false }
@@ -217,6 +272,7 @@ fun SettingsScreen(app: CourierApp, back: () -> Unit) {
                     TextButton({ app.clearCache() }) { Text("清除离线缓存") }
                 }
             }
+            TextButton({ diagnostics = true }, Modifier.padding(start = 12.dp)) { Text("同步诊断") }
             SettingsGroup("任务提醒") {
                 Option("提问和审批提醒", "有问题待回答，或 Cursor、Codex 等待审批时通知", settings.questionAlerts) {
                     app.updateSettings(settings.copy(questionAlerts = it))

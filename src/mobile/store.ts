@@ -1,3 +1,4 @@
+import { SessionJournal } from "./sessionJournal";
 import { ReplyImages } from "./replyImages";
 import { DatabaseSync } from "node:sqlite";
 import { createHash, randomBytes, randomInt, X509Certificate } from "node:crypto";
@@ -36,6 +37,11 @@ export interface Task {
   awaitingReceipt?: boolean;
   waitingForDesktop?: boolean;
   failure?: "delivery" | "unconfirmed" | "execution";
+  recoveredReceipt?: true;
+  submittedAt?: number;
+  previousTurn?: string;
+  receiptUntil?: number;
+  provisional?: boolean;
   liveForm?: boolean;
   cursorApproval?: boolean;
   cursorProgress?: boolean;
@@ -62,6 +68,7 @@ export function recoveryTask(task: Task): Task | undefined {
 export class MobileStore {
   readonly db: DatabaseSync;
   readonly images: ReplyImages;
+  readonly sync: SessionJournal;
 
   constructor(readonly dir = mobileDir) {
     mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -82,6 +89,7 @@ export class MobileStore {
       "CREATE TABLE IF NOT EXISTS codex_review_devices(pin TEXT PRIMARY KEY, paired INTEGER NOT NULL);" +
       "CREATE TABLE IF NOT EXISTS task_receipts(id TEXT PRIMARY KEY);" +
       "INSERT OR IGNORE INTO task_receipts SELECT id FROM tasks;");
+    this.sync = new SessionJournal(this.db);
   }
 
   async identity() {
@@ -206,7 +214,7 @@ export class MobileStore {
     return this.db.prepare("DELETE FROM devices WHERE pin=?").run(pin).changes === 1;
   }
 
-  save(task: Task) {
+  save(task: Task, record?: string) {
     // Keep a small id-only tombstone when message bodies age out. An old
     // client retry must not cause a second execution after history pruning.
     const payload = JSON.stringify(task);
@@ -214,10 +222,17 @@ export class MobileStore {
     try {
       this.db.prepare("INSERT OR IGNORE INTO task_receipts VALUES(?)").run(task.id);
       const row = this.db.prepare("INSERT OR REPLACE INTO tasks(id,data) VALUES(?,?)").run(task.id, payload);
-      this.db.exec(`DELETE FROM tasks WHERE seq IN (SELECT seq FROM tasks
+      this.sync.record(task, Number(row.lastInsertRowid), record);
+      const pruned = this.db.prepare(`DELETE FROM tasks WHERE seq IN (SELECT seq FROM tasks
           WHERE json_extract(data,'$.status') NOT IN ('running','queued','tracking','question')
+          AND coalesce(json_extract(data,'$.failure'),'') <> 'unconfirmed'
           ORDER BY seq DESC LIMIT -1 OFFSET 200)
-          AND id NOT IN (SELECT json_extract(data,'$.after') FROM outbox WHERE json_extract(data,'$.after') IS NOT NULL)`);
+          AND id NOT IN (SELECT json_extract(data,'$.after') FROM outbox WHERE json_extract(data,'$.after') IS NOT NULL) RETURNING id`).all();
+      for (const old of pruned) {
+        this.db.prepare("DELETE FROM cursor_bindings WHERE task=?").run(String(old.id));
+        this.db.prepare("DELETE FROM message_events WHERE task=?").run(String(old.id));
+        this.db.prepare("DELETE FROM task_messages WHERE task=?").run(String(old.id));
+      }
       this.db.exec("COMMIT");
       return Number(row.lastInsertRowid);
     } catch (error) {
@@ -237,9 +252,58 @@ export class MobileStore {
     return { high, ids, rows: rows.map(row => ({ seq: Number(row.seq), task: JSON.parse(String(row.data)) as Task })) };
   }
 
+  isCurrent(id: string, seq: number) {
+    return !!this.db.prepare("SELECT 1 FROM tasks WHERE id=? AND seq=?").get(id,seq);
+  }
+
   task(id: string): Task | undefined {
     const row = this.db.prepare("SELECT data FROM tasks WHERE id=?").get(id);
     return row && JSON.parse(String(row.data));
+  }
+
+  latestForSession(target: string, session: string): Task | undefined {
+    const row = this.db.prepare(`SELECT data FROM tasks WHERE json_extract(data,'$.target')=?
+      AND json_extract(data,'$.session')=? ORDER BY seq DESC LIMIT 1`).get(target, session);
+    return row && JSON.parse(String(row.data));
+  }
+
+  // A newly queued send or a pre-click rejection has no transcript identity.
+  // Keep the last usable evidence even if the service or phone reconnects.
+  cursorReceipt(target: string, session: string): Task | undefined {
+    const row = this.db.prepare(`SELECT data FROM tasks WHERE json_extract(data,'$.target')=?
+      AND json_extract(data,'$.session')=? AND (
+        (json_extract(data,'$.status')='done' AND length(json_extract(data,'$.turnId'))>0)
+        OR (json_extract(data,'$.status')='failed' AND json_extract(data,'$.failure')='unconfirmed'))
+      ORDER BY (json_extract(data,'$.status')='done') DESC, seq DESC LIMIT 1`).get(target,session);
+    return row && JSON.parse(String(row.data));
+  }
+
+  unconfirmed(target: string, session: string): Task | undefined {
+    return this.pendingReceipts(target,session).find(t => t.failure === "unconfirmed");
+  }
+
+  pendingReceipts(target: string, session: string): Task[] {
+    return this.db.prepare(`SELECT data FROM tasks WHERE json_extract(data,'$.target')=?
+      AND json_extract(data,'$.session')=? AND
+      ((json_extract(data,'$.status')='failed' AND json_extract(data,'$.failure')='unconfirmed') OR
+       (json_extract(data,'$.status')='done' AND json_extract(data,'$.provisional')=1))
+      ORDER BY seq DESC`).all(target,session).map(r=>JSON.parse(String(r.data)) as Task);
+  }
+
+  // Re-read after I/O. Neither a later completion nor another phone can claim the same turn twice.
+  canRecover(task: Task, result: Task) {
+    const current = this.task(task.id);
+    if (!current || result.id !== task.id || result.target !== task.target || result.session !== task.session ||
+        current.target !== task.target || current.session !== task.session || !result.turnId || current.at !== task.at || current.status !== task.status ||
+        current.text !== task.text || current.turnId !== task.turnId ||
+        current.failure !== task.failure || current.provisional !== task.provisional ||
+        result.turnId === task.previousTurn || (task.turnId && result.turnId !== task.turnId)) return false;
+    const owner = this.completedTurn(task.target,task.session,result.turnId);
+    if (owner && owner.id !== task.id) return false;
+    return !!task.turnId || !this.pendingReceipts(task.target,task.session).some(other =>
+      other.id !== task.id && (other.turnId ? other.turnId === result.turnId : other.prompt === task.prompt &&
+        Math.floor((other.startedAt ?? 0)/60000) <= Math.floor((task.receiptUntil ?? task.at)/60000) &&
+        Math.floor((task.startedAt ?? 0)/60000) <= Math.floor((other.receiptUntil ?? other.at)/60000)));
   }
 
   lastCompleted(target: string): Task | undefined {
@@ -278,6 +342,15 @@ export class MobileStore {
       }
       if (task.status === "running" || (task.status === "question" && task.awaitingReceipt === false && task.liveForm)) {
         const resume = recoveryTask(task);
+        if (!resume && task.session && task.startedAt && (task.target.startsWith("cursor:uia-") ||
+            task.target === "codex:local") && task.submittedAt !== 0) {
+          this.save({ ...task, status:"failed", failure:"unconfirmed", awaitingReceipt:false,
+            // Don't match identical prompts typed hours later while the service was down.
+            receiptUntil: Math.min(Date.now(),task.at + 60000),
+            liveForm:false, cursorApproval:false, codexApproval:false,
+            text:"服务重启，正在核对原会话，请勿重复发送。" });
+          continue;
+        }
         this.save(resume ?? { ...task, status: "interrupted", awaitingReceipt: false });
       }
       // Legacy releases inferred questions from punctuation. Real forms are

@@ -204,7 +204,7 @@ function Show-ServiceUpdate([string]$approvedToken = "") {
         }
         "updated" {
           $state.stopped = $false
-          $script:version = (Get-Content -LiteralPath "package.json" -Encoding UTF8 -Raw | ConvertFrom-Json).version
+          Update-CourierVersion (Get-CourierStatus)
           $icon.Text = "Courier $version"
           & $finish $eventData.text
           return
@@ -347,7 +347,8 @@ function Update-CourierMenu {
   if ($tray.loading) { $status.Text = "正在连接服务…" }
   $kind = if ($tray.loading) { "starting" } elseif (!$health) { "offline" } elseif ($health.busy) { "busy" } else { "running" }
   if ($tray.kind -ne $kind) { $icon.Icon = $tray.icons[$kind]; $tray.kind = $kind }
-  $icon.Text = "Courier $version · $($status.Text)"
+  $status.Text = "Courier v$version · $($status.Text)"
+  $icon.Text = $status.Text
   $startItem.Enabled = !$tray.loading -and !$health -and !$watching
   $restart.Enabled = $stopItem.Enabled = !$tray.pending -and (($health -and $health.busy -eq $false) -or (!$health -and $watching))
   $updateItem.Enabled = !$tray.pending
@@ -394,11 +395,19 @@ try {
   [void]$devices.DropDownItems.Add("正在读取…")
   $devices.Add_DropDownOpening({ Start-DeviceRead })
   $logs = $menu.Items.Add("查看日志")
-  $logs.Add_Click({
-    $path = Join-Path $root "tmp\courier-autostart.log"
-    if (Test-Path -LiteralPath $path) { Start-Process -FilePath notepad.exe -ArgumentList ('"' + $path + '"') -WindowStyle Normal }
-    else { Show-Notice "尚未生成启动日志。" }
-  })
+  foreach ($log in @(
+    @{title="服务与同步日志"; file="courier-autostart.log"},
+    @{title="看护与重启日志"; file="courier-watch.log"}
+  )) {
+    $item = $logs.DropDownItems.Add($log.title)
+    $item.Tag = Join-Path $root ("tmp\" + $log.file)
+    $item.Add_Click({
+      $path = $this.Tag
+      if (Test-Path -LiteralPath $path -PathType Leaf) {
+        Start-Process -FilePath notepad.exe -ArgumentList ('"' + $path + '"') -WindowStyle Normal
+      } else { Show-Notice "尚未生成这份日志。" }
+    })
+  }
   [void]$menu.Items.Add("-")
   $quit = $menu.Items.Add("仅退出托盘")
   $quit.Add_Click({ [Windows.Forms.Application]::ExitThread() })
@@ -416,7 +425,13 @@ try {
       function Start-CourierService {}
       function Show-ServiceUpdate($token) { if ($token -ne "example") { throw "wrong target" }; $test.update++ }
       $idle = @{ busy=$false }
+      if ($logs.DropDownItems.Count -ne 2 -or $logs.DropDownItems[1].Tag -ne (Join-Path $root "tmp\courier-watch.log")) { throw "log menu" }
+      Receive-TrayHealth @{busy=$false;version="12.34.56"}
+      if ($icon.Text -notlike "Courier v12.34.56 *" -or $status.Text -ne $icon.Text) { throw "live version" }
+      Receive-TrayHealth @{busy=$false;version="1.0.0"}
+      if ($icon.Text -notlike "Courier v1.0.0 *") { throw "rollback version" }
       Receive-TrayHealth @{busy=$true}
+      if ($version -ne (Get-Content -LiteralPath "package.json" -Encoding UTF8 -Raw | ConvertFrom-Json).version) { throw "legacy version" }
       if ($tray.kind -ne "busy" -or !$deferred.Available -or $restart.Enabled) { throw "busy menu" }
       Set-IdleAction "restart"
       Receive-TrayHealth $idle

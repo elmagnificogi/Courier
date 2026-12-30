@@ -40,7 +40,8 @@ class CourierApp : Application() {
     private val worker = Executors.newSingleThreadExecutor()
     private val saved by lazy { getSharedPreferences("computers", MODE_PRIVATE) }
     private val notifications by lazy { getSystemService(NotificationManager::class.java) }
-    private val cache by lazy { OfflineCache(this) }
+    internal val cache by lazy { OfflineCache(this) }
+    internal val syncHealth = SyncHealth()
     internal val usageCache = UsageCache(transferScope, request = ::request)
     internal val recentHistory = RecentHistory(transferScope, SystemClock::elapsedRealtime,
         retentionDays = { settings.cacheDays.takeIf { settings.cacheEnabled } },
@@ -50,7 +51,15 @@ class CourierApp : Application() {
             pc.live(key.target) && turn?.session == key.session && turn.historyKey(key.pin) == key
         } == true
         if (!current()) throw LinkLost()
-        request(key.pin, message).also { if (!current()) throw LinkLost() }
+        if ("historyVersion" in pcs.getValue(key.pin).features) message.put("versioned", true)
+        else message.remove("version")
+        request(key.pin, message).also { response ->
+            if (!current()) throw LinkLost()
+            if (message.optString("cursor").isEmpty() && response.optString("session") == key.session &&
+                response.optString("target") == key.target) syncHealth.update(key) {
+                it.copy(remote = response.optString("version").takeIf { v -> v.isFingerprint() }.orEmpty())
+            }
+        }
     }
 
     private val warmups = mutableMapOf<String, Job>()
@@ -93,6 +102,72 @@ class CourierApp : Application() {
     private val reviews = linkedSetOf<Pair<String, String>>()
     private val pendingAnswers = mutableMapOf<String, Pair<String, String>>()
 
+    private val refreshingViews = mutableMapOf<Pair<String, String>, CompletableDeferred<Unit>>()
+
+    internal suspend fun resync(pin: String, original: Turn): String {
+        val target = original.target
+        val socket = links[pin]?.socket ?: throw LinkLost()
+        fun current(): Pc {
+            val pc = pcs[pin] ?: throw LinkLost()
+            check(links[pin]?.socket === socket && pc.live(target) &&
+                pc.turns[target]?.session == original.session && pc.turns[target]?.draftScope == original.draftScope) {
+                "会话或连接已变化，请重新打开。"
+            }
+            return pc
+        }
+        val initial = current()
+        val issue = initial.activity(original)
+        val key = pin to target
+        check(key !in refreshingViews) { "正在同步，请稍候。" }
+        val fresh = CompletableDeferred<Unit>()
+        refreshingViews[key] = fresh
+        try {
+            val full = "sessionResync" in initial.features
+            val notice = if (full) {
+                val reply = request(pin, obj("type" to "resync", "id" to UUID.randomUUID().toString(),
+                    "target" to target, "session" to original.session))
+                check(reply.optString("type") == "resyncResult" && reply.optString("target") == target &&
+                    reply.optString("session") == original.session) { "会话已变化。" }
+                reply.optString("notice")
+            } else {
+                // Older PCs reject unknown commands. Their forced refresh also
+                // emits unchanged views, so wait for that frame before refetching.
+                if (!send(pin, obj("type" to "refresh"))) throw LinkLost()
+                ""
+            }
+            withTimeout(12000) { fresh.await() }
+            val pc = current()
+            val turn = pc.turns.getValue(target).copy(historyOrigin = "")
+            pcs[pin] = pc.copy(turns = pc.turns + (target to turn), sessions = pc.sessions - target)
+            val page = if (turn.session.isNotBlank() && "history" in pc.features)
+                recentHistory.resync(pin, turn) else null
+            val latest = current()
+            if (page != null) syncHealth.update(turn.historyKey(pin)) {
+                when {
+                    page.source == "tasks" -> it.copy(issue = SyncProblem.FALLBACK)
+                    page.lags(turn) || page.degraded -> it.copy(issue = SyncProblem.BODY)
+                    else -> it.copy(checkedAt = System.currentTimeMillis(), issue = null, indexed = 1)
+                }
+            }
+            // A read cannot acknowledge a send. A recovered task, or an explicit
+            // dismissal by the user, is required to clear the warning.
+            val unresolved = issue.state == "unconfirmed" && issue.issueKey != null &&
+                latest.activity(latest.turns.getValue(target)).issueKey == issue.issueKey
+            if (settings.cacheEnabled) cache.schedule(pin)
+            return when {
+                notice.isNotBlank() -> notice
+                page?.source == "tasks" && turn.text.isBlank() -> if (full)
+                    "只读到任务记录，未取得当前回复。没有重发消息。"
+                    else "电脑只返回了任务记录。更新电脑端后可重建会话索引。"
+                unresolved -> "已读取会话，上一条消息仍待核实。没有重发。"
+                full -> "已重新同步当前会话"
+                else -> "已重新读取窗口和历史，电脑端升级后可重建索引。"
+            }
+        } finally {
+            if (refreshingViews[key] === fresh) refreshingViews.remove(key)
+        }
+    }
+
     suspend fun request(pin: String, message: JSONObject): JSONObject {
         val socket = links[pin]?.socket
         val result = requestOnce(pin, message)
@@ -125,6 +200,8 @@ class CourierApp : Application() {
 
     private fun disconnected(pin: String) {
         usageCache.disconnect(pin)
+        recentHistory.disconnect(pin)
+        refreshingViews.filterKeys { it.first == pin }.values.forEach { it.completeExceptionally(LinkLost()) }
         pcs[pin]?.takeIf { it.online }?.let {
             rememberOnline(it)
             pcs[pin] = it.copy(lastOnline = System.currentTimeMillis())
@@ -193,6 +270,7 @@ class CourierApp : Application() {
     fun clearCache(notify: Boolean = true) {
         thumbnails.evictAll()
         recentHistory.clear()
+        syncHealth.clear()
         usageCache.clear()
         cache.configure(settings, clear = notify)
         pcs.toMap().forEach { (pin, pc) ->
@@ -238,6 +316,7 @@ class CourierApp : Application() {
     fun add(pc: Endpoint, token: String? = null) {
         links.remove(pc.pin)?.stop()
         recentHistory.clear(pc.pin)
+        syncHealth.clear(pc.pin)
         usageCache.clear(pc.pin)
         val mode = RouteMode.entries.find { it.name == preferences.getString("route." + pc.pin,null) }
             ?.takeIf { pc.paths(it).isNotEmpty() } ?: RouteMode.AUTO
@@ -285,8 +364,9 @@ class CourierApp : Application() {
         transfers.values.filter { it.pin == id }.forEach { it.job.cancel() }
         downloadedFiles.forget(id)
         warmups.remove(id)?.cancel()
-        if (incoming?.source == id || incoming?.destination == id) incoming = null
+        if (incoming?.destination == id) incoming = null
         recentHistory.clear(id)
+        syncHealth.clear(id)
         usageCache.clear(id)
         drafts.forget(id)
         replies.forget(id)
@@ -331,6 +411,19 @@ class CourierApp : Application() {
         if (visible) links.values.forEach { it.resume() }
         else if (!backgroundActive) main.postDelayed(stopWhenIdle, 15000)
         else links.values.forEach { it.start() }
+    }
+
+    internal fun repairLink(key: HistoryKey, turnId: String): Boolean {
+        val pin = key.pin
+        val pc = pcs[pin] ?: return false
+        val turn = pc.turns[key.target] ?: return false
+        if (!pc.live(key.target) || turn.historyKey(pin) != key || turn.turnId != turnId ||
+            pc.replaying || pc.tasks.any { it.unfinished } || pc.turns.values.any {
+                it.busy || it.question.isNotBlank() || it.approval != null
+            } || transfers.isNotEmpty() || requests.keys.any { it.first == pin } ||
+            pendingAnswers.keys.any { it.startsWith(pin) } || !syncHealth.claimReconnect(key, turnId)) return false
+        links[pin]?.restart(full = true)
+        return true
     }
 
     fun reconnect(id: String) {
@@ -407,6 +500,7 @@ class CourierApp : Application() {
     }
 
     private inner class Link(val id: String, var token: String?) {
+        private var fullFrame = false
         var socket: WebSocket? = null
         var generation = 0
         private val pauseKey = "retryPaused.$id"
@@ -431,7 +525,8 @@ class CourierApp : Application() {
             if (socket != null) probe() else start()
         }
 
-        fun restart() {
+        fun restart(full: Boolean = false) {
+            if (full) fullFrame = true
             stop()
             blocked = false
             backoff.manualRetry()
@@ -472,8 +567,11 @@ class CourierApp : Application() {
             }
             starting = true
             val serial = ++generation
+            val canResume = token == null && !fullFrame
+            val checkpoint = if (fullFrame) 0L else pc.sequence
             pcs[id] = pc.copy(status = if (paths.size > 1) "正在选择线路" else "正在连接")
             worker.execute {
+                val bases = if (canResume) StreamBases.from(pc) else StreamBases()
                 val result = runCatching {
                     if (cachedFor != pc.endpoint) {
                         clients.clear()
@@ -494,8 +592,10 @@ class CourierApp : Application() {
                         val relay = pc.endpoint.relay.takeIf { viaRelay }
                         val host = relay?.host ?: pc.endpoint.host
                         val port = relay?.port ?: pc.endpoint.port
-                        val url = "https://$host:$port/mobile/v1?stream=1&since=" + pc.sequence
-                        val ws = available.getValue(viaRelay).newWebSocket(Request.Builder().url(url).build(), listener(serial))
+                        val url = "https://$host:$port/mobile/v1?stream=1&since=" + checkpoint
+                        val request = Request.Builder().url(url)
+                        if (bases.header.isNotEmpty()) request.header("X-Courier-Resume", bases.header)
+                        val ws = available.getValue(viaRelay).newWebSocket(request.build(), listener(serial, bases))
                         candidates[ws] = viaRelay
                         main.postDelayed({
                             if (serial == generation && candidates.containsKey(ws)) {
@@ -565,6 +665,7 @@ class CourierApp : Application() {
             if (fatal) {
                 clearAlerts(id)
                 recentHistory.clear(id)
+                syncHealth.clear(id)
                 usageCache.clear(id)
                 thumbnails.evictAll()
                 cache.forget(id)
@@ -587,12 +688,15 @@ class CourierApp : Application() {
             if (delay != null) start()
         }
 
-        fun listener(serial: Int) = object : WebSocketListener() {
-            private val frames = StreamFrames()
+        fun listener(serial: Int, bases: StreamBases) = object : WebSocketListener() {
+            private val frames = StreamFrames(bases)
             override fun onMessage(ws: WebSocket, text: String) {
                 val msg = runCatching { frames.decode(JSONObject(text)) }.getOrElse {
                     ws.cancel()
-                    main.post { failed(serial, ws, "正在重新同步正文", false) }
+                    main.post {
+                        if (generation == serial && socket === ws) fullFrame = true
+                        failed(serial, ws, "正在重新同步正文", false)
+                    }
                     return
                 }
                 main.post {
@@ -612,6 +716,7 @@ class CourierApp : Application() {
                     }
                     val ticket = msg.optString("id")
                     val kind = msg.optString("type")
+                    if (kind == "synced") fullFrame = false
                     if (kind == "reading") {
                         if ("reading" in previous.features) msg.optJSONArray("rows")?.let { syncReading(id, it) }
                         return@post
@@ -625,7 +730,7 @@ class CourierApp : Application() {
                         return@post
                     }
                     if (kind == "outboxResult") drafts.receipt(id, ticket, true)
-                    if (kind == "switchResult" || kind == "outboxResult" || kind == "trackingResult" || kind == "maintenanceResult" || kind == "file" || kind == "history" || kind == "error" || kind == "launchResult") {
+                    if (kind == "resyncResult" || kind == "switchResult" || kind == "outboxResult" || kind == "trackingResult" || kind == "maintenanceResult" || kind == "file" || kind == "history" || kind == "error" || kind == "launchResult") {
                         val waiter = requests[id to ticket]
                         if (waiter != null) {
                             if (kind == "error" && msg.optLong("retryAfterMs") > 0 && (id to ticket) in reads) waiter.complete(msg)
@@ -689,6 +794,7 @@ class CourierApp : Application() {
                     }
                     val next = if (kind == "ready") alias(updated) else updated
                     pcs[id] = next
+                    if (kind == "view") refreshingViews[id to msg.getJSONObject("view").getString("target")]?.complete(Unit)
                     if (kind == "sessions" && ticket.isNotEmpty()) requests[id to ticket]?.complete(msg)
                     if (settings.cacheEnabled && (kind == "view" || kind == "task" || kind == "synced" || kind == "windows" && previous.windows != next.windows)) cache.schedule(id)
                     when (msg.optString("type")) {
@@ -771,6 +877,12 @@ class CourierApp : Application() {
             }
             override fun onFailure(ws: WebSocket, t: Throwable, response: Response?) {
                 main.post {
+                    // A new certificate can be a few seconds ahead of the phone.
+                    // Reject this connection and retry normally, retaining local history.
+                    if (generateSequence(t) { it.cause }.any { it is java.security.cert.CertificateNotYetValidException }) {
+                        failed(serial, ws, "证书尚未生效，请核对设备时间", false)
+                        return@post
+                    }
                     val invalid = t is javax.net.ssl.SSLPeerUnverifiedException ||
                         generateSequence(t) { it.cause }.any { it is java.security.cert.CertificateException }
                     failed(serial, ws, if (invalid) "证书校验失败，请核对电脑身份" else "离线", invalid)

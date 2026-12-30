@@ -7,6 +7,8 @@ import { setTimeout as delay } from "node:timers/promises";
 import { join } from "node:path";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { testTray } from "./tray";
+import { testSessionSync } from "./sessionSync";
+import { testAgentsPhone } from "./agentsHistory";
 import { WebSocket } from "ws";
 import { MobileStore, sha, Task } from "../mobile/store";
 import { serveMobile } from "../mobile/server";
@@ -20,6 +22,8 @@ import { CursorHistory, readTranscript } from "../mobile/cursorHistory";
 import { MobileFiles, FileTransfers, sharedImage, taskFiles } from "../mobile/files";
 
 export async function testMobileFlow(root: string, pin: string, tls: { ca: string; key: string; cert: string; servername: string }) {
+  testSessionSync(root);
+  await testAgentsPhone(root,pin,tls);
   const reset = Math.floor(Date.now() / 1000) + 3600;
   const limits = { primary: { usedPercent: 33, windowDurationMins: 10080, resetsAt: reset }, secondary: null };
   const quota = { accountId: "private", rateLimits: { limitId: "other" },
@@ -223,6 +227,7 @@ export async function testMobileFlow(root: string, pin: string, tls: { ca: strin
   const turns = new Map<string, { id: string; status: string; items: { id: string; type: string; text: string }[] }>();
   const runs: Array<{ writer: CodexRpc; session: string; prompt: string; turnId: string }> = [];
   const interrupted: string[] = [];
+  let releaseStop: (()=>void) | undefined;
   const steers: Array<{threadId: string; expectedTurnId: string; clientUserMessageId: string; input: {text: string}[]}> = [];
   const receipts: string[] = [];
   let awaitingApproval = false;
@@ -251,7 +256,11 @@ export async function testMobileFlow(root: string, pin: string, tls: { ca: strin
         steers.push(command);
         return { turnId: command.input[0]!.text === "mismatch" ? "wrong" : command.expectedTurnId } as T;
       }
-      if (method === "turn/interrupt") { interrupted.push(threadId); return {} as T; }
+      if (method === "turn/interrupt") {
+        interrupted.push(threadId);
+        if (interrupted.length === 1) await new Promise<void>(resolve=>{ releaseStop = resolve; });
+        return {} as T;
+      }
       assert.equal(method, "turn/start");
       const id = randomUUID();
       runs.push({ writer, session: threadId, prompt: input[0]!.text, turnId: id });
@@ -357,6 +366,8 @@ export async function testMobileFlow(root: string, pin: string, tls: { ca: strin
     let other: View | undefined;
     let ack: {id:string;offset:number;path?:string;checksum?:string;data?:string} | undefined;
     let features: string[] = [];
+    let resynced = "";
+    const versions: {version:string;unchanged:boolean;rows:unknown[]}[] = [];
     const upload = { ...initial, transfer:randomUUID() };
     const finishUpload = { ...final, transfer:upload.transfer };
     function connectSecond() {
@@ -366,6 +377,8 @@ export async function testMobileFlow(root: string, pin: string, tls: { ca: strin
         if (event.type === "view") other = event.view;
         if (event.type === "file") ack = event;
         if (event.type === "ready") features = event.features;
+        if (event.type === "history") versions.push(event);
+        if (event.type === "resyncResult") resynced = event.id;
         if (event.type === "error") errors.push(event.text);
       });
       return client;
@@ -376,6 +389,21 @@ export async function testMobileFlow(root: string, pin: string, tls: { ca: strin
     await wait(()=>other?.session==="b");
     assert.equal(store.selection(secondPin,target),"b");
     assert.ok(features.includes("fileResume") && features.includes("queueActions") && features.includes("queueSteer"));
+    assert.ok(features.includes("sessionResync") && features.includes("historyVersion"));
+    const history = {type:"history",target,session:"b",versioned:true};
+    otherSocket.send(JSON.stringify({...history,id:randomUUID()}));
+    await wait(()=>versions.length===1);
+    assert.match(versions[0]!.version,/^[a-f0-9]{64}$/);
+    otherSocket.send(JSON.stringify({...history,id:randomUUID(),version:versions[0]!.version}));
+    await wait(()=>versions.length===2);
+    assert.equal(versions[1]?.unchanged,true);
+    assert.deepEqual(versions[1]?.rows,[]);
+    const syncId = randomUUID();
+    otherSocket.send(JSON.stringify({type:"resync",id:syncId,target,session:"b"}));
+    await wait(()=>resynced===syncId);
+    assert.equal(other!.session,"b");
+    assert.equal(current!.session,"a");
+    assert.equal(store.selection(secondPin,target),"b");
     otherSocket.send(JSON.stringify(upload));
     await wait(()=>ack?.offset === 3);
     assert.ok(!service.idle());
@@ -623,8 +651,19 @@ export async function testMobileFlow(root: string, pin: string, tls: { ca: strin
     await wait(() => errors.length === 1);
     assert.match(errors.pop()!,/无法追加/);
     assert.equal(steers.length,5);
+    // Bring the second device back into the same turn and race the stop operation.
+    const again = store.issue();
+    assert.ok(store.approve(again,store.claim(again,secondPin,"test2")!));
+    store.select(secondPin,target,"b");
+    other = undefined;
+    otherSocket = connectSecond();
+    await wait(()=>other?.session === "b" && !!other.stop);
     send("control", {index: -1});
     await wait(() => interrupted.length === 1);
+    otherSocket.send(JSON.stringify({type:"control",id:randomUUID(),revision:other!.revision,index:-1,target}));
+    await wait(()=>errors.length > 0);
+    assert.match(errors.pop()!,/操作正在确认/);
+    releaseStop!();
     assert.deepEqual(interrupted, ["b"]);
     finish(0);
     await wait(() => runs.length > 2);
@@ -642,6 +681,10 @@ export async function testMobileFlow(root: string, pin: string, tls: { ca: strin
     finish(2, "failed");
     await wait(() => store.task(second)?.status === "stopped" && store.task(saved.items[0]!.id)?.status === "failed");
     assert.equal(store.task(saved.items[0]!.id)?.failure, "execution");
+    await wait(()=>other?.turnId === runs[1]!.turnId && !other.busy);
+    assert.equal(interrupted.length,1);
+    assert.ok(store.revoke(secondPin));
+    otherSocket.close();
     await wait(() => current?.turnId === runs[1]!.turnId && !current.busy);
     const late = randomUUID();
     // Switch B -> A before B's writer has even acquired the thread.

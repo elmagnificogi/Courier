@@ -130,7 +130,8 @@ async function watch(compiled, limits = defaults) {
       if (result) {
         if (!healthySince) {
           state("running");
-          log("healthy pid=" + child.pid + " port=" + port);
+          const version = /^\d{1,6}\.\d{1,6}\.\d{1,6}$/.test(result.version) ? " version=" + result.version : "";
+          log("healthy pid=" + child.pid + " port=" + port + version);
         }
         if (!healthySince || misses) healthySince = Date.now();
         if (Date.now() - healthySince >= limits.stable) failures = 0;

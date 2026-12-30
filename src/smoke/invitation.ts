@@ -74,6 +74,12 @@ async function main() {
     assert.equal((await rpc("collect",token,pc)).status,"invalid");
     await assert.rejects(joinInvitation(outsider,{...location,token},async()=>"bad",()=>{}),/失效|无效/);
     await assert.rejects(joinInvitation(desktop,{...location,token},async()=>"bad",()=>{}),/已有中转/);
+    // Optional transport checks borrow this temporary loopback route before
+    // the invited desktop connects. Never depend on a production configuration.
+    if (process.argv.includes("--with-relay")) {
+      execFileSync(process.execPath, ["--import","tsx",resolve("src/smoke/relay.ts"),join(desktop.dir,"relay.json")],
+        { windowsHide:true,stdio:"inherit",timeout:45000 });
+    }
     server=await serveMobile(desktop,"",0,async()=>[]);
     await server.paths.configure("",0,cfg);
     for(let i=0;i<120 && !server.paths.relayReady;i++)await delay(40);

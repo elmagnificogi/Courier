@@ -177,7 +177,7 @@ export function readyForNext(lane: Lane, view: View, previous?: Task) {
   if (!lane.after && lane.revision) return lane.revision === view.revision;
   if (view.failed || view.stopped) return false;
   if (!lane.after) return !!lane.turn && lane.turn === view.turnId;
-  if (!previous || previous.id !== lane.after || previous.status !== "done" || previous.session !== lane.session ||
+  if (!previous || previous.recoveredReceipt || previous.id !== lane.after || previous.status !== "done" || previous.session !== lane.session ||
       previous.target !== lane.target || previous.at < (view.startedAt ?? 0)) return false;
   if (previous.turnId || view.turnId) return !!previous.turnId && previous.turnId === view.turnId;
   return previous.prompt === view.prompt && !!view.text && previous.text.endsWith(view.text);
@@ -187,9 +187,10 @@ export function queueReason(lane: Lane, previous?: Task, view?: View): string {
   if (lane.heldSteer) return steerHoldReason(lane);
   if (lane.after) {
     if (!previous) return "上一项记录已过期";
+    if (previous.recoveredReceipt) return "已找回上一项回复，请核对队列后点「继续执行」";
     switch (previous.status) {
       case "stopped": return "上一项已停止";
-      case "failed": return previous.failure === "unconfirmed" ? "上一项接收情况未确认" : "上一项失败";
+      case "failed": return previous.failure === "unconfirmed" ? "电脑已收上一项，等待同步回执" : "上一项失败";
       case "question": return previous.codexApproval ? "等待电脑上的 Codex 审批" : "等待回答上一项提问";
       case "interrupted": return "上一项跟踪中断";
       case "done": break;

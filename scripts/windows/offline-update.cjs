@@ -1,0 +1,124 @@
+// Run from the extracted release, never from the directory being changed.
+"use strict";
+const fs = require("node:fs");
+const path = require("node:path");
+const { execFileSync } = require("node:child_process");
+const { isDeepStrictEqual } = require("node:util");
+const { setTimeout: delay } = require("node:timers/promises");
+const { manifest, switchRelease, startChecked, semver } = require("./desktop-update.cjs");
+
+function dependencies(root) {
+  const lock = JSON.parse(fs.readFileSync(path.join(root,"package-lock.json"),"utf8"));
+  // 0.6.9 shipped undici transitively. Compare the actual locked module tree,
+  // allowing a direct dependency to name an already installed module.
+  delete lock.packages[""];
+  return lock.packages;
+}
+
+// A previous offline upgrade can leave a cleanly installed release as
+// uncommitted files in a checkout. Only chain upgrades for an exact match.
+function programDigest(root, managed) {
+  const { createHash } = require("node:crypto");
+  const files = [];
+  function collect(name) {
+    const file = path.join(root,name);
+    const info = fs.lstatSync(file);
+    if (info.isDirectory()) {
+      for (const child of fs.readdirSync(file)) collect(name+"/"+child);
+    } else if (info.isFile()) files.push(name);
+    else throw Error("程序目录包含链接或特殊文件。");
+  }
+  for (const name of managed) collect(name);
+  const result = createHash("sha256");
+  for (const file of files.sort()) result.update(file+":"+createHash("sha256")
+    .update(fs.readFileSync(path.join(root,file))).digest("hex")+"\n");
+  return result.digest("hex");
+}
+
+function prepare(root, release) {
+  const old = manifest(root), next = manifest(release);
+  if (old.name !== "courier" || next.name !== "courier" || !semver.test(next.version) ||
+      !semver.test(old.version) || old.version.localeCompare(next.version,"en",{numeric:true}) >= 0)
+    throw Error("版本不匹配或已是新版。");
+  if (!isDeepStrictEqual(dependencies(root), dependencies(release)) ||
+      !Object.keys(next.dependencies).every(name => fs.existsSync(path.join(root,"node_modules",name,"package.json"))))
+    throw Error("旧版依赖与更新包不一致，未更改服务。");
+  if (!path.relative(root,release).startsWith(".."+path.sep) && !path.isAbsolute(path.relative(root,release)))
+    throw Error("请将更新包解压到原安装目录以外。");
+  const source = fs.existsSync(path.join(root,".git"));
+  const managed = ["src","scripts","dist","package.json","package-lock.json","tsconfig.json"];
+  if (source && execFileSync("git",["status","--porcelain","--",...managed],{cwd:root,windowsHide:true,encoding:"utf8"}).trim()) {
+    const previous = old.version === "0.7.5" ? "f6b4257c529236c35b74ba9a6a18a8e6999bad616bd06a490b9cd09c1c161f07" :
+      old.version === "0.7.4" ? "78d358115bab60f63e00374f9ee801b3ac86c451e1d684af7a6abed7d3d3e6d2" :
+      old.version === "0.7.3" ? "5e5f87c57046be0f81c0b13f4eb17fdb0e7df5f9d3505ecde26b52adf1aaf4c4" :
+      old.version === "0.7.2" ? "04c79630762204b0b818fedf8656d423c18c914cdb9cef4ff9a3024ec99aec9c" :
+      old.version === "0.7.1" ? "404d387b2971593a1314b0f8d14c27486b193c1df98db5eaac04e8a74477871a" : "";
+    if (programDigest(root,managed) !== previous) throw Error("现有源码有未提交修改，未覆盖。");
+  }
+  const temp = path.join(root,"tmp");
+  if (!fs.lstatSync(temp).isDirectory()) throw Error("临时目录不安全。");
+  const work = fs.mkdtempSync(path.join(temp,"offline-update-"));
+  const candidate = path.join(work,"incoming"), backup = path.join(work,"previous");
+  fs.mkdirSync(candidate);
+  for (const name of managed) {
+    const current = path.join(root,name);
+    if (fs.existsSync(current) && fs.lstatSync(current).isSymbolicLink()) throw Error("程序目录存在链接。");
+    fs.cpSync(path.join(release,name),path.join(candidate,name),{recursive:true,filter:file=>{
+      if (fs.lstatSync(file).isSymbolicLink()) throw Error("更新包存在链接。");
+      return true;
+    }});
+  }
+  for (const name of ["dist/index.js","dist/mobile/agentsHistory.js","src/index.ts","scripts/windows/courier-watch.cjs"])
+    if (!fs.statSync(path.join(candidate,name)).isFile()) throw Error("更新包不完整。");
+  return {root,source,candidate,backup,version:next.version,previous:old.version};
+}
+
+async function install(job, start = startChecked) {
+  const {root,source,candidate,backup,version,previous} = job;
+  try {
+    await switchRelease(root,candidate,backup,()=>start(root,version,source));
+  } catch (error) {
+    if (error instanceof AggregateError || manifest(root).version !== previous)
+      throw Error("自动回滚未完成，请使用备份恢复 "+backup);
+    await start(root,previous,source);
+    throw Error("更新失败，已还原并启动旧版。"+error.message);
+  }
+}
+
+async function update(root, id) {
+  const read = name => JSON.parse(fs.readFileSync(path.join(root,"tmp",name+".json"),"utf8"));
+  if (!/^[a-f0-9-]{36}$/.test(id) || read("courier-watch").id !== id) throw Error("服务发生变化。");
+  const job = prepare(root,path.resolve(__dirname,"../.."));
+  const service = read("courier-service");
+  if (!Number.isInteger(service.port) || service.port <= 0 || service.port > 65535) throw Error("服务端口无效。");
+  const check = async () => {
+    const response = await fetch("http://127.0.0.1:"+service.port+"/health",{redirect:"error",signal:AbortSignal.timeout(3000)});
+    const health = await response.json();
+    const watch = read("courier-watch");
+    if (!response.ok || !health.ok || health.service !== "courier" || health.busy !== false || watch.id !== id ||
+        watch.state !== "running" || read("courier-service").pid !== service.pid)
+      throw Error("服务忙或状态有变化，请在空闲时再更新。");
+  };
+  await check();
+  const args = job.source ? ["--import","tsx","src/mobile/cli.ts"] : ["dist/mobile/cli.js"];
+  const state = execFileSync(process.execPath,[...args,"tray-list"],{
+    cwd:root,windowsHide:true,timeout:10000,encoding:"utf8",stdio:["ignore","pipe","pipe"]
+  });
+  if (JSON.parse(state).active !== 0) throw Error("仍有任务在执行，请在空闲时再更新。");
+  await delay(500);
+  await check();
+  fs.writeFileSync(path.join(root,"tmp","stop-"+id),"",{flag:"wx"});
+  for (let n=0;n<80 && fs.existsSync(path.join(root,"tmp","courier-watch.json"));n++) await delay(150);
+  if (fs.existsSync(path.join(root,"tmp","courier-watch.json"))) throw Error("旧服务未确认停止，未覆盖文件。");
+  console.log("正在更新并验证服务，备份位置 "+job.backup);
+  await install(job);
+  console.log("Courier "+job.version+" 已启动并通过健康检查。");
+}
+
+module.exports = {prepare,install};
+if (require.main === module) {
+  update(process.argv[2],process.argv[3]).catch(error=>{
+    console.error(error.message);
+    process.exitCode = 1;
+  });
+}

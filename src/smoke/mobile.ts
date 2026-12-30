@@ -668,6 +668,17 @@ async function testQueuedHistory() {
     id, status, items: [{ type: "userMessage", content: [{ type: "text", text: prompt }] },
       { type: "agentMessage", text: "reply-" + id }]
   });
+  const boundary = 1750000000000;
+  const ambiguous:Task = {id:"crash",target:"codex:local",session:thread.id,title:"demo",prompt:"again",
+    status:"failed",failure:"unconfirmed",text:"",startedAt:boundary,submittedAt:boundary,at:boundary+100,
+    receiptUntil:boundary+60000,previousTurn:"prior"};
+  const candidates = [{...make("late","again"),startedAt:boundary+65000},
+    {...make("unique","again"),startedAt:boundary+5000},{...make("prior","again"),startedAt:boundary}];
+  Object.assign(rpc,{call:async (method:string)=>({data:method==="thread/list" ? [thread] : candidates})});
+  assert.equal((await local.reconcileReceipt(ambiguous))?.turnId,"unique");
+  candidates.push({...make("uncertain","again"),startedAt:boundary+5010});
+  assert.equal(await local.reconcileReceipt(ambiguous),undefined);
+  assert.equal(await local.reconcileReceipt({...ambiguous,session:"outside-account"}),undefined);
   const old = make("boundary", "again");
   const pending = make("mine", "again", "inProgress");
   const other = Array.from({ length: 15 }, (_, i) => make("other-" + i));

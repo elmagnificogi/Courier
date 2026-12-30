@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { approvalNotice, cursorApprovalView, cursorLiveTurn, pendingCursorInput, phoneReview, updateCursorApproval } from "../mobile/cursorPending";
 import { NativeCursor } from "../mobile/nativeCursor";
+import { testAgentsHistory } from "./agentsHistory";
 import { CursorHistory, readTranscript } from "../mobile/cursorHistory";
 import { CursorDesktopRequired, CursorNotSubmitted, type CursorCall, type CursorFrame } from "../mobile/cursorUIA";
 import { MobileStore, recoveryTask, sha, type Task } from "../mobile/store";
@@ -114,7 +115,7 @@ async function testAgentDelivery() {
         return first;
       }
       return frame;
-    });
+    }, undefined, undefined, {find: async () => undefined});
     const result=await agent.send((await agent.view()).revision,"你好",{},key=>selected.push(key));
     assert.equal(sends,1);
     assert.equal(result.metadata?.status,scenario==="unrelated"?"interrupted":"delivered");
@@ -572,7 +573,7 @@ async function testPendingQuestion() {
 export async function testNativeCursor() {
   await testStalledCursorTurn();
   await testPendingQuestion();
-  await Promise.all([testAgentDelivery(), testCursorBinding(), testCursorReceipt(), testLockedCursor()]);
+  await Promise.all([testAgentDelivery(), testCursorBinding(), testCursorReceipt(), testLockedCursor(), testAgentsHistory()]);
   const content = (role:string,text:string) => JSON.stringify({role,message:{content:[{type:"text",text}]}});
   const log = [
     content("user","<user_query>earlier</user_query>"),content("assistant","unrelated"),

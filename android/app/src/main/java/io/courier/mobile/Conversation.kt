@@ -297,7 +297,6 @@ fun TaskCard(task: Task, computer: String, showOpen: Boolean = true, pc: Pc? = n
             TrackingAction(app, pc, task)
             if (expanded) ReplyImages(app, pc, task.images + task.imageArtifacts())
             ArtifactCards(app, pc, task)
-            CopyTask(app, pc, task)
         }
         Row(verticalAlignment = Alignment.CenterVertically) {
             Label(DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date(task.at)), modifier = Modifier.weight(1f))
@@ -505,6 +504,32 @@ fun Conversation(app: CourierApp, pc: Pc, target: String, back: () -> Unit, tick
     var projectPicker by remember(live, turn?.draftScope) { mutableStateOf(false) }
     val answerScope = key(draftId) { rememberCoroutineScope() }
     var submitting by remember(draftId) { mutableStateOf<QuestionAnswers?>(null) }
+    var syncing by remember(draftId) { mutableStateOf(false) }
+    var historyEpoch by remember(draftId) { mutableIntStateOf(0) }
+    val canLoad = turn != null && turn.session.isNotBlank() && ("history" in pc.features || !live)
+    var historyStatus by remember(turn?.historyKey(id), historyEpoch, pc.lastOnline) { mutableStateOf("同步中") }
+    val canSync = live && !syncing && pending == null && submitting == null
+    fun syncConversation() {
+        if (!canSync || syncing) return
+        syncing = true
+        answerScope.launch {
+            try {
+                val note = app.resync(id, turn)
+                if (app.drafts[draftId].ticket.isBlank() && !running) {
+                    sent = null
+                    sentHistory = null
+                    phonePositions.clear()
+                }
+                historyEpoch++
+                app.note(note)
+            } catch (_: TimeoutCancellationException) {
+                app.note("同步超时，未重发消息。")
+            } catch (e: Exception) {
+                ensureActive()
+                app.note(if (e is IllegalStateException) e.message ?: "同步失败" else "同步失败，请检查连接后重试。")
+            } finally { syncing = false }
+        }
+    }
     val editingAnswers = remember(draftId, live, pc.lastOnline, turn?.turnId, turn?.revision,
         turn?.question, turn?.choices, answering) {
         if (turn != null && answering) QuestionAnswers(turn) else null
@@ -642,13 +667,18 @@ fun Conversation(app: CourierApp, pc: Pc, target: String, back: () -> Unit, tick
                 Label(pc.endpoint.name + " · " + pc.via.ifBlank { window?.ide.orEmpty() } + " · " + when {
                     !pc.online -> pc.status
                     !live -> "等待窗口"
+                    syncing -> "正在重新同步"
                     turn?.minimized == true -> "窗口已最小化"
                     turn?.readOnly == true -> "只读"
                     pending != null -> saved.deliveryLabel(pc.online)
                     activity?.pending == true || activity?.busy == true || activity?.state == "received" -> activity.label
                     failure != null -> statusText(failure.status)
                     activity?.problem == true || activity?.state == "stopped" -> activity.label
+                    nativeCursor && turn.prompt.isBlank() && turn.text.isBlank() &&
+                        app.recentHistory.peek(turn.historyKey(id))?.source == "tasks" -> "仅任务记录"
                     local && turn?.session.isNullOrEmpty() -> "新对话"
+                    pc.replaying -> "同步中"
+                    canLoad && historyStatus.isNotBlank() -> historyStatus
                     else -> "已同步"
                 }, pine)
             }
@@ -733,11 +763,11 @@ fun Conversation(app: CourierApp, pc: Pc, target: String, back: () -> Unit, tick
                 verticalArrangement = Arrangement.spacedBy(14.dp, Alignment.Bottom)) {
                 if (!live && turn != null) Label("只读缓存")
                 val seeking = ticket.isNotBlank() && task?.id != ticket && ticket != "turn:" + turn?.turnId
-                val canLoad = turn != null && turn.session.isNotBlank() && ("history" in pc.features || !live)
                 // Native history belongs to the session. A queue receipt or a new turn
                 // must not discard pages, selection, search or the reading position.
-                val history = if (turn != null && canLoad) key(turn.historyKey(id)) {
-                    conversationHistory(app, pc, turn, currentTask, arriving, prompt, sentHistory, scroll, anchor, if (seeking) ticket else "", consumed) { follow = false }
+                val history = if (turn != null && canLoad) key(turn.historyKey(id), historyEpoch, pc.lastOnline) {
+                    conversationHistory(app, pc, turn, currentTask, arriving, prompt, sentHistory,
+                        { historyStatus = it }, scroll, anchor, if (seeking) ticket else "", consumed) { follow = false }
                 } else null
                 val archived = history?.archived == true
                 val recovered = history?.reply?.takeUnless { useTask || replying }
@@ -839,8 +869,12 @@ fun Conversation(app: CourierApp, pc: Pc, target: String, back: () -> Unit, tick
                     if (failedSend != null && issueKey != null && pending == null) {
                         OutgoingMessage(failedSend.prompt, failedSend.startedAt, failedSend.statusLabel) {
                             val retry = failedSend.canResubmit(pc, turn, saved)
-                            if (failedSend.text.isNotBlank()) Label(failedSend.recordText(), rust)
+                            if (failedSend.status == "unconfirmed") Label(failedSend.recordText())
+                            else if (failedSend.text.isNotBlank()) Label(failedSend.recordText(), rust)
                             Row(verticalAlignment = Alignment.CenterVertically) {
+                                if (failedSend.status == "unconfirmed") TextButton(::syncConversation, enabled = canSync) {
+                                    Text(if (syncing) "同步中…" else "重新同步")
+                                }
                                 if (retry) TextButton({
                                     val latest = app.pcs[id] ?: return@TextButton
                                     if (failedSend.canResubmit(latest, turn, app.drafts[draftId]))
@@ -866,7 +900,6 @@ fun Conversation(app: CourierApp, pc: Pc, target: String, back: () -> Unit, tick
                     }
                     ArtifactCards(app, pc, task)
                     TrackingAction(app, pc, task)
-                    CopyTask(app, pc, task)
                 }
                 if (echo != null && pendingSteer == null) localBubble(echo)
                 if (live && !turn.minimized && !turn.questionHidden && (!turn.readOnly || turn.session.isBlank()) &&
@@ -992,6 +1025,10 @@ fun Conversation(app: CourierApp, pc: Pc, target: String, back: () -> Unit, tick
             Box {
                 IconButton({ options = true }) { Icon(Icons.Default.MoreVert, "快捷指令与阅读工具", tint = pine) }
                 DropdownMenu(options, { options = false }) {
+                    DropdownMenuItem({ Text(if (syncing) "同步中…" else "重新同步") }, {
+                        options = false
+                        syncConversation()
+                    }, enabled = canSync)
                     if (canEdit) DropdownMenuItem({ Text(if (commands) "隐藏快捷指令" else "快捷指令") }, {
                         commands = !commands; options = false
                     })

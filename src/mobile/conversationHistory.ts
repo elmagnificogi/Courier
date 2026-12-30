@@ -1,7 +1,9 @@
+import { createHash } from "node:crypto";
 import type { Task } from "./store";
 import { TextSecurityGuard } from "../security/TextSecurityGuard";
 
 export interface ConversationRow {
+  bodyStamp?: string;
   images?: string[];
   steers?: string[];
   steerOffsets?: number[];
@@ -34,7 +36,12 @@ export function historyRow(id: string, at: number, prompt: string, text: string,
     const safe = TextSecurityGuard.sanitizeOutbound(s);
     return safe.length > limit ? "…（内容过长，仅显示末段）\n" + safe.slice(-limit) : safe;
   };
-  return { id, at, finishedAt, prompt: clean(prompt, 16000), text: clean(text, 96000), steps: clean(steps, 24000) };
+  const row = { id, at, finishedAt, prompt: clean(prompt, 16000), text: clean(text, 96000), steps: clean(steps, 24000) };
+  if (steps.length <= 24000 && text.length <= 96000) return row;
+  // Long rows and the live view have different display limits. Verify the
+  // same sanitized live span, including portions omitted from the history UI.
+  const body = TextSecurityGuard.sanitizeOutbound([steps,text].filter(Boolean).join("\n\n")).slice(-120000);
+  return { ...row, bodyStamp:createHash("sha256").update(body.replace(/\r\n/g,"\n").trim()).digest("hex") };
 }
 
 export function taskHistory(tasks: Task[], target: string, session: string, cursor: string): ConversationPage {

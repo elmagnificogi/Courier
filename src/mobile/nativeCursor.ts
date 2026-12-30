@@ -6,7 +6,9 @@ import { logger } from "../logger";
 import type { View, WindowInfo } from "./desktop";
 import { sha, type Task } from "./store";
 import { CursorDesktopRequired, CursorNotSubmitted, type CursorCall, type CursorFrame } from "./cursorUIA";
-import { CursorHistory, type Transcript } from "./cursorHistory";
+import { CursorHistory, type CursorRecord, type Transcript } from "./cursorHistory";
+import { receiptCandidates, recoverAgentsTask } from "./agentsHistory";
+import { AgentsCatalog } from "./agentsCatalog";
 import { cursorLiveTurn, cursorReviewDetails, phoneReview } from "./cursorPending";
 import { cursorUsage } from "./usage";
 
@@ -32,13 +34,23 @@ interface CursorOrigin {
   tab: string;
   transcript: Transcript | undefined;
   messageKey: string | undefined;
+  recordId: string | undefined;
   firstChat: { editor: string; receipt: string | undefined } | undefined;
 }
 
 export class NativeCursor {
   onView?: (view: View) => void;
   activeTask?: (session: string, turnId: string) => Task | undefined;
+  receiptBinding?: (task: string, turn: string) => string | undefined;
+  private confirmed?: { session: string; turn: string; record: string };
+  binding(task: Task) {
+    const proof = this.confirmed;
+    return proof && proof.session === task.session && proof.turn === task.turnId ? proof.record : undefined;
+  }
+
+  receiptTask?: (session:string, tracking:boolean) => Task | undefined;
   private readonly history: CursorHistory;
+  private agentRow: { session: string; tab: string; row: CursorRecord; verified: boolean } | undefined;
   private archive = "";
   private pending = false;
   private tracking: AbortController | undefined;
@@ -46,7 +58,8 @@ export class NativeCursor {
   private formState = "";
   private ongoing: Promise<CursorFrame> | undefined;
   constructor(readonly info:WindowInfo, private readonly call:CursorCall, history?:CursorHistory,
-    private readonly lastTask?:()=>Task | undefined) {
+    private readonly lastTask?:()=>Task | undefined,
+    private readonly agents: (Pick<AgentsCatalog,"find"> & Partial<Pick<AgentsCatalog,"invalidate">>) | undefined = info.agentWindow ? new AgentsCatalog() : undefined) {
     // An Agents window can span multiple projects. Its title cannot identify
     // a project, so never use it to infer an unrelated IDE transcript.
     this.history=history ?? new CursorHistory(info.agentWindow ? "" : info.title);
@@ -74,8 +87,81 @@ export class NativeCursor {
     return this.closed || frame.minimized ? [] : cursorUsage(frame.usageLabel ?? "");
   }
 
+  private receiptIssue = "";
+  receiptStatus(view: View | undefined, session: string) {
+    if (!view || view.minimized) return "请还原 Agents 窗口核对上一项";
+    if (view.session !== session) return "请切回原会话核对上一项";
+    if (view.busy || view.question || view.readOnly) return "等待原会话空闲后核对";
+    return this.receiptIssue || "未找到唯一对应的回复，请核对上一项";
+  }
+
+  // Never break a title tie by recency. Consult only validated same-title
+  // candidates and the task associated with the selected UIA tab.
+  private async chooseReceipt(rows:readonly CursorRecord[], session:string, title:string) {
+    const bound = this.agentRow;
+    // A task is persisted BEFORE the guarded UI click. Its prompt cannot
+    // identify the chat yet. Keep the previously verified UUID on the same
+    // tab, but always revalidate it against the current catalog.
+    if (bound?.verified && bound.session === session && bound.row.title === title)
+      return rows.find(r=>r.id === bound.row.id && r.file === bound.row.file);
+    const task = this.receiptTask?.(session,!!this.tracking);
+    if (!task?.startedAt || task.target !== this.info.target || task.session !== session ||
+        task.title !== title || !task.prompt || task.waitingForDesktop ||
+        !(task.status === "running" || (task.status === "failed" && task.failure === "unconfirmed") ||
+          (task.status === "done" && task.turnId))) return;
+    // A persisted binding can narrow a search, never authorize a click. Still
+    // require the original matching turn, tab and unambiguous time interval.
+    const proof = task.turnId && this.receiptBinding?.(task.id,task.turnId);
+    const possible = rows.filter(r=>r.time >= task.startedAt! &&
+      (!proof || sha(JSON.stringify([r.id,r.file])) === proof));
+    if (!possible.length || possible.length > 16) return;
+    const until = task.status === "running" ? Date.now() : task.at;
+    let matched: CursorRecord | undefined;
+    for (const row of possible) {
+      const page = await this.history.receiptHistory(row,task.startedAt);
+      const turns = receiptCandidates(task,page,until);
+      if (!turns) return;
+      const hits = task.turnId ? turns.filter(t=>t.turnId===task.turnId) : turns;
+      if (!hits.length) continue;
+      if (matched || hits.length !== 1) return;
+      matched = row;
+    }
+    if (matched && this.receiptTask?.(session,!!this.tracking)?.id === task.id) return matched;
+  }
+
   private async match(f:CursorFrame) {
+    this.receiptIssue = "未识别到选中的 Agents 标签";
     if (!f.tab) return;
+    if (this.agents) {
+      const selected = f.tabs.filter(t=>t.selected);
+      const tab = activeTab(f);
+      const session = selected[0]?.key;
+      if (this.agentRow?.tab !== tab || this.agentRow.session !== session ||
+          this.agentRow.row.title !== f.tab) this.agentRow = undefined;
+      if (!tab || !session || selected.length !== 1 || selected[0]?.title !== f.tab ||
+          f.reviewKey || f.formState || clean(f.tab) !== f.tab) return;
+      this.receiptIssue = "暂时无法读取 Agents 记录";
+      const bound = this.agentRow;
+      let tied = false;
+      const record = await this.agents.find(f.tab,reason=>{this.receiptIssue=reason;}, rows=>{
+        tied = true;
+        return this.chooseReceipt(rows,session,f.tab);
+      }).catch(()=>undefined);
+      if (!record) return;
+      if (bound?.verified && (bound.row.id !== record.id || bound.row.file !== record.file)) {
+        this.receiptIssue = "原会话记录已变化，请重新同步";
+        return;
+      }
+      const turn = await this.history.read(record).catch(()=>undefined);
+      if (!turn?.turnId || !turn.prompt) { this.receiptIssue = "未读到 Agents 消息正文"; return; }
+      if (f.prompt && !same(clean(f.prompt),turn.prompt)) { this.receiptIssue = "窗口与会话记录不一致"; return; }
+      if (!f.prompt && f.busy && turn.ended) return;
+      this.confirmed = { session, turn:turn.turnId, record:sha(JSON.stringify([record.id,record.file])) };
+      this.receiptIssue = "";
+      if (bound?.row.id !== record.id || bound.row.file !== record.file || (tied && !bound.verified))
+        this.agentRow = { session, tab, row:record, verified:tied };
+      return {record,turn};
+    }
     const rows=(await this.history.list().catch(()=>[])).filter(r=>r.title===clean(f.tab));
     if (rows.length!==1) return;
     const record=rows[0]!;
@@ -103,11 +189,12 @@ export class NativeCursor {
     if (f.minimized || !f.available) return {view:{ ...base,readOnly:true,minimized:f.minimized,
       questionHint:f.minimized?"Cursor 已最小化，还原窗口后即可继续同步。":f.hint }};
     const match=await this.match(f);
-    const turn=match && this.withProgress(match.record.id, match.turn);
     const tab=f.tabs.find(t=>t.selected);
-    const session=match?.record.id ?? tab?.key ?? sha(target+f.tab);
+    // Preserve the live Agents tab key used by paired phones and persisted queues.
+    const session=(!this.agents && match?.record.id) || tab?.key || sha(target+f.tab);
+    const turn=match && this.withProgress(session, match.turn);
     const prompt=clean(f.prompt||turn?.prompt||"").slice(0,16000);
-    let text=turn?.text||clean(f.text);
+    let text=turn?.text || (this.agents && turn && !f.prompt ? "" : clean(f.text));
     const live=clean(f.text);
     if (live && text && !text.endsWith(live)) {
       if (live.startsWith(text)) text=live;
@@ -129,7 +216,9 @@ export class NativeCursor {
     }
     const selected=f.selected;
     // Native selection and custom input are already part of the frame stamp.
-    const revision=sha(JSON.stringify([target,f.stamp,session,turn?.turnId]));
+    const revision=sha(JSON.stringify(this.agents && match
+      ? [target,f.stamp,session,turn?.turnId,match.record.id]
+      : [target,f.stamp,session,turn?.turnId]));
     const view:View={...base,session,revision,tabKey:activeTab(f),prompt,text:text.slice(-120000),question,choices,selected,
       turnId:turn?.turnId ?? "", startedAt:turn?.startedAt ?? 0, finishedAt:turn?.finishedAt ?? 0,
       busy:f.busy,stop:f.stop,failed:!!turn?.failed,stopped:!!turn?.stopped,submit:f.submit,freeform:f.freeform,questionHint:f.hint};
@@ -154,6 +243,18 @@ export class NativeCursor {
   get project() { return this.history.project; }
 
   async view() {return (await this.snapshot(await this.inspect())).view;}
+
+  async resync() {
+    if (this.closed || this.pending) throw new Error("Cursor 正在切换或提交操作，请稍后重试。");
+    // Preserve the tab and any in-flight send. A manual read is never a click.
+    await this.ongoing?.catch(()=>undefined);
+    if (this.closed || this.pending) throw new Error(stale);
+    this.history.invalidate();
+    this.agents?.invalidate?.();
+    this.lastCheck.clear();
+    if (!this.tracking) this.agentRow = undefined;
+    return this.view();
+  }
 
   // The browser supplies neither a command nor a UI selector. At each stage
   // match the active native tab, transcript, pending call and visible buttons.
@@ -207,9 +308,42 @@ export class NativeCursor {
     } finally { this.pending=false; }
   }
 
+  private async boundRow(session: string) {
+    if (!this.agents) return (await this.history.list()).find(r => r.id === session);
+    const bound = this.agentRow;
+    if (!bound || bound.session !== session) return;
+    const row = await this.agents.find(bound.row.title,undefined,
+      rows=>this.chooseReceipt(rows,session,bound.row.title)).catch(()=>undefined);
+    if (row?.id === bound.row.id && row.file === bound.row.file && this.agentRow === bound) return row;
+  }
+
+  private readonly lastCheck = new Map<string,number>();
+
+  async reconcileReceipt(task: Task, view: View) {
+    if (!task.startedAt || !view.turnId || this.closed || this.pending || this.tracking) return;
+    const key = JSON.stringify([task.id, view.session, view.turnId, view.revision]);
+    if (Date.now()-(this.lastCheck.get(key) ?? 0) < (task.provisional ? 8000 : 30000)) return;
+    if (this.lastCheck.size >= 256) this.lastCheck.delete(this.lastCheck.keys().next().value!);
+    this.lastCheck.set(key,Date.now());
+    const row = await this.boundRow(view.session);
+    if (!row || row.time < task.startedAt) return;
+    const proof = task.turnId && this.receiptBinding?.(task.id,task.turnId);
+    if (proof && proof !== sha(JSON.stringify([row.id,row.file]))) return;
+    const history = await this.history.receiptHistory(row,task.startedAt);
+    if (task.turnId && history.next && !history.turns.some(t=>t.turnId === task.turnId)) {
+      const match = await this.history.findTurn(row,task.turnId);
+      if (match) history.turns.push(match);
+    }
+    if (!this.closed && !this.pending && !this.tracking && (!this.agents ||
+        (this.agentRow?.row.id === row.id && this.agentRow.session === view.session)))
+      return recoverAgentsTask(task, view, history);
+  }
+
   async historyPage(session: string, cursor: string) {
-    const row = (await this.history.list()).find(r => r.id === session);
-    return row ? this.history.page(row, cursor) : undefined;
+    const row = await this.boundRow(session);
+    if (!row) return;
+    const page = await this.history.page(row,cursor);
+    if (!this.agents || (this.agentRow?.row.id === row.id && this.agentRow.session === session)) return page;
   }
 
   async archived(session: string): Promise<View | undefined> {
@@ -373,6 +507,7 @@ export class NativeCursor {
       }
       this.tracking=tracking;
       return { view:v, tab:identity, transcript:turn, messageKey:f.messageKey,
+        recordId:turn && this.agentRow?.tab === identity ? this.agentRow.row.id : undefined,
         firstChat:firstEditor ? { editor:firstEditor, receipt:same(sent.prompt,prompt) ? sent.messageKey : undefined } : undefined };
     });
     try {
@@ -393,6 +528,7 @@ export class NativeCursor {
     let turnId: string | undefined;
     let pinnedTab=origin.tab, reportedSession=before.session, reportedTitle=before.title;
     let first=origin.firstChat;
+    let recordId=origin.recordId;
     const progress = async (display: string, hasBody: boolean) => {
       if (hasBody) previous=display;
       const text = display.trim() ? display : previous || awaitingReply("Cursor");
@@ -406,7 +542,8 @@ export class NativeCursor {
       if (turn?.stopped) return {text:previous || "任务已停止。",metadata:{turnId:id,status:"delivered",stopped:true}};
       if (turn?.failed) return {text:previous || "Cursor 已接收，但执行失败。",metadata:{turnId:id,status:"failed"}};
       if (previous) {
-        if (turn?.ended || ++stable>=5) return {text:previous,metadata:{turnId:id,status:"delivered"}};
+        if (turn?.ended || ++stable>=5) return {text:previous,metadata:{turnId:id,status:"delivered",
+          provisional:!turn?.ended}};
         return;
       }
       // An empty final frame can arrive before the transcript or markdown.
@@ -439,7 +576,7 @@ export class NativeCursor {
       const displaced = tab === pinnedTab && view.session === session && turnId && turn?.turnId && turnId !== turn.turnId;
       if (view.minimized || displaced) {
         if (session && turnId) {
-          const row = (await this.history.list().catch(() => [])).find(r => r.id === session);
+          const row = await this.boundRow(session).catch(() => undefined);
           const current = row && await this.history.read(row).catch(() => undefined);
           const snapshot = current?.turnId===turnId ? current :
             row && await this.history.findTurn(row,turnId).catch(() => undefined);
@@ -473,12 +610,23 @@ export class NativeCursor {
         pinnedTab=tab;
         first=undefined;
       }
-      if (turn && session && view.session!==session) break;
+      if (turn && this.agents) {
+        const bound = this.agentRow;
+        if (!bound || bound.tab !== tab || (recordId && bound.row.id !== recordId)) break;
+        recordId = bound.row.id;
+        // A late index lookup can uncover a previous identical prompt. Neither
+        // a missing UIA prompt nor its re-render is evidence of a new turn.
+        if (!seen && !origin.transcript && (turn.at < start || (turn.startedAt && turn.startedAt < start-60000))) {
+          if (Date.now()-start>14000) throw new Error("尚未确认 Cursor 已接收，请勿重复发送。");
+          continue;
+        }
+      }
+      if (turn && session && view.session!==session && !(this.agents && recordId && tab===pinnedTab)) break;
       if (turnId && turn?.turnId && turnId!==turn.turnId) break;
       const oldTurn = !!turn?.turnId && turn.turnId===origin.transcript?.turnId;
       const matches=tab===pinnedTab && !view.readOnly && !oldTurn && same(view.prompt,prompt);
       const newMessage=!!frame.messageKey && frame.messageKey!==origin.messageKey;
-      const newTurn=!!turn?.turnId && turn.at>=start;
+      const newTurn=!!turn?.turnId && (turn.at>=start || (!!recordId && !!origin.transcript && !oldTurn));
       if(!seen && matches && (newMessage || newTurn || !same(view.prompt,before.prompt) ||
           (!frame.messageKey && !!view.text && view.text!==before.text))) seen=true;
       if(!seen) {
@@ -496,8 +644,9 @@ export class NativeCursor {
       if (first && frame.messageKey && !first.receipt) first.receipt=frame.messageKey;
       // Agents renames the tab after the first reply. Keep the task under
       // the session key shown in the phone, without releasing the tab lock.
-      if (this.info.agentWindow && !turn && view.session &&
+      if (this.info.agentWindow && view.session &&
           (reportedSession!==view.session || reportedTitle!==view.title)) {
+        if (turn) session=view.session;
         reportedSession=view.session;
         reportedTitle=view.title;
         onSelected?.(reportedSession,reportedTitle);

@@ -84,6 +84,12 @@ export class CursorHistory {
     this.project = title.split(/\s+[-–—]\s+/).at(-2)?.trim() ?? "";
   }
 
+  invalidate() {
+    this.records = [];
+    this.until = 0;
+    this.last = undefined;
+  }
+
   async list(force = false): Promise<CursorRecord[]> {
     if (!this.project) return [];
     if (!force && this.until > Date.now()) return this.records;
@@ -143,6 +149,21 @@ export class CursorHistory {
       cursor = page.next;
     } while (cursor);
     return undefined;
+  }
+
+  // Include preceding pages until identical prompts in the same minute
+  // can be ruled out. A truncated interval is never accepted as a receipt.
+  async receiptHistory(row: CursorRecord, since: number) {
+    const earliest = Math.floor(since/60000)*60000;
+    const turns: Transcript[] = [];
+    let next = "";
+    do {
+      const page = await this.scan(row,next);
+      turns.push(...page.turns);
+      if (!page.next || (next && Number(page.next) >= Number(next))) return { turns, next:page.next };
+      next = page.next;
+    } while (turns.length < 60 && (turns.at(-1)?.startedAt ?? Infinity) >= earliest);
+    return {turns,next};
   }
 
   private async scan(row: CursorRecord, cursor: string) {

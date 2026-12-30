@@ -85,11 +85,21 @@ async function test() {
     const script = dir => path.join(dir, "dist", "index.js");
     const version = () => JSON.parse(fs.readFileSync(path.join(root, "package.json"))).version;
     const healthy = v => 'process.send({ready:"' + v + '"});process.once("disconnect",()=>process.exit(0))';
+    const log = path.join(root,"tmp","courier-autostart.log");
     fs.writeFileSync(script(root), healthy("old"));
     fs.writeFileSync(script(incoming), "process.exit(1)");
     await assert.rejects(switchRelease(root, incoming, path.join(lab, "backup"), () => startChecked(root, "new")));
     assert.equal(version(), "old");
-    await startChecked(root, "old");
+    const originalLog = process.env.COURIER_LOG_FILE;
+    try {
+      delete process.env.COURIER_LOG_FILE;
+      fs.mkdirSync(path.dirname(log),{recursive:true});
+      fs.writeFileSync(script(root),'require("node:fs").appendFileSync(process.env.COURIER_LOG_FILE,"ready");'+healthy("old"));
+      await startChecked(root, "old");
+      assert.equal(fs.readFileSync(log,"utf8"),"ready");
+    } finally {
+      if (originalLog !== undefined) process.env.COURIER_LOG_FILE = originalLog;
+    }
     fs.writeFileSync(script(incoming), healthy("new"));
     await switchRelease(root, incoming, path.join(lab, "second"), () => startChecked(root, "new"));
     assert.equal(version(), "new");
