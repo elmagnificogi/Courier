@@ -32,6 +32,14 @@ class UsageTest {
         assertTrue(usageWindows(response(obj("bucket" to "primary", "remaining" to 101)), target, 1).isEmpty())
     }
 
+    @Test fun cursorSpaceXAndOtherModels() {
+        val data = response(obj("bucket" to "spacex", "remaining" to 61),
+            obj("bucket" to "other", "remaining" to 50)).put("target", "cursor:uia-demo")
+        val rows = usageWindows(data, "cursor:uia-demo", 1)
+        assertEquals(listOf("SpaceX", "其他模型"), rows.map { it.label })
+        assertEquals(listOf("61%", "50%"), rows.map { it.percent })
+    }
+
     @Test fun cursorBucketsAndRounding() {
         val data = response(obj("bucket" to "auto", "remaining" to 99.9),
             obj("bucket" to "api", "remaining" to 0.1)).put("target", "cursor:demo")

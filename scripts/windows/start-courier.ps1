@@ -1,3 +1,4 @@
+param([switch]$ServiceOnly)
 $ErrorActionPreference = "Continue"
 $root = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 Set-Location $root
@@ -164,6 +165,13 @@ function Read-Port([string]$filePath, [int]$fallback) {
     return [int]$match.Matches[0].Groups[1].Value
   }
   return $fallback
+}
+
+# A protected login task can still use this launcher's local tray preference.
+if (!$ServiceOnly -and (Test-Path -LiteralPath (Join-Path $root "artifacts\windows\start-with-tray") -PathType Leaf)) {
+  $trayScript = Join-Path $PSScriptRoot "courier-tray.ps1"
+  $trayArgs = '-NoProfile -STA -WindowStyle Hidden -ExecutionPolicy Bypass -File "' + $trayScript + '" -TrayOnly'
+  Start-Process -FilePath "powershell.exe" -WindowStyle Hidden -WorkingDirectory $root -ArgumentList $trayArgs
 }
 
 $envFile = Resolve-EnvFile $root

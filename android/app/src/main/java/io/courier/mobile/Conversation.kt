@@ -307,7 +307,8 @@ fun TaskCard(task: Task, computer: String, showOpen: Boolean = true, pc: Pc? = n
 }
 
 @Composable
-private fun CursorReviewButton(app: CourierApp, pc: Pc, target: ReviewTarget) {
+private fun CommandReviewButton(app: CourierApp, pc: Pc, target: ReviewTarget) {
+    val ide = target.ide
     val lifecycle = (LocalContext.current as? ComponentActivity)?.lifecycle
     val scope = rememberCoroutineScope()
     var pending by remember { mutableStateOf<Job?>(null) }
@@ -337,23 +338,23 @@ private fun CursorReviewButton(app: CourierApp, pc: Pc, target: ReviewTarget) {
                 val response = app.request(target.pin, message)
                 if (!isActive || !current()) return@launch
                 when {
-                    response.optString("type") == "error" -> status = CommandReview.error(response.optString("text"))
+                    response.optString("type") == "error" -> status = CommandReview.error(response.optString("text"), ide)
                     inspect -> {
                         val result = CommandReview.read(target, response, message.getString("id"), started)
-                        if (result == null) status = "无法完整显示命令，请在 Cursor 核对。"
+                        if (result == null) status = "无法完整显示命令，请在 $ide 核对。"
                         else if (SystemClock.elapsedRealtime() >= result.expiresAt) status = "审批已过期，请重新核对。"
                         else review = result
                     }
                     else -> {
                         submitted = true
                         status = response.optString("text").takeIf {
-                            it == "已向 Cursor 提交本次允许。" || it == "已向 Cursor 提交跳过本次。"
-                        } ?: "请在 Cursor 核对处理结果，勿重复提交。"
+                            it == "已向 $ide 提交本次允许。" || it == "已向 $ide 提交跳过本次。"
+                        } ?: "请在 $ide 核对处理结果，勿重复提交。"
                     }
                 }
             } catch (_: Exception) {
                 if (isActive && current()) status = if (inspect) "未读到完整命令，请在电脑上核对。"
-                    else "无法确认 Cursor 是否收到操作，请核对原会话，勿重复提交。"
+                    else "无法确认 $ide 是否收到操作，请核对原会话，勿重复提交。"
             } finally { pending = null }
         }
         pending = job
@@ -405,7 +406,7 @@ private fun ReviewDialog(item: CommandReview, computer: String, title: String,
                 }
                 Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(scroll),
                     verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("电脑  $computer")
+                    Text("电脑  $computer · ${item.target.ide}")
                     Text("会话  $title")
                     Label(item.target.session)
                     Label("工作目录")
@@ -465,7 +466,7 @@ fun Conversation(app: CourierApp, pc: Pc, target: String, back: () -> Unit, tick
     }
     val replying = arriving == null && (turn?.busy == true || running)
     val approvalKind = turn?.approval
-    val reviewTarget = if (approvalKind == Approval.Cursor) ReviewTarget.current(pc, target) else null
+    val reviewTarget = if (approvalKind != null) ReviewTarget.current(pc, target) else null
     val approval = approvalKind != null
     val idle = live && !running && turn?.busy == false && turn.question.isBlank() && !turn.readOnly && !approval
     val local = target == "codex:local"
@@ -976,10 +977,10 @@ fun Conversation(app: CourierApp, pc: Pc, target: String, back: () -> Unit, tick
             draft.isNotBlank() && draftRevision != turn?.revision) {
             TextButton({ edit(draft) }) { Text("会话已更新，点此确认发送", color = rust) }
         }
-        if (approvalKind == Approval.Cursor && live) {
+        if ((reviewTarget != null || approvalKind == Approval.Cursor) && live) {
             // Keep the action visible even while reading earlier messages or when auto-follow is off.
             Column(Modifier.fillMaxWidth().background(Color.White).padding(horizontal = 16.dp, vertical = 8.dp)) {
-                if (reviewTarget != null) key(reviewTarget) { CursorReviewButton(app, pc, reviewTarget) }
+                if (reviewTarget != null) key(reviewTarget) { CommandReviewButton(app, pc, reviewTarget) }
                 else Label("Cursor 待审批 · " + pc.cursorReviewHint(turn), rust)
             }
         } else if (approvalKind != null) {

@@ -15,7 +15,7 @@ import { NativeCursor } from "./nativeCursor";
 import { CursorNotSubmitted } from "./cursorUIA";
 import { CursorHistory, type Transcript } from "./cursorHistory";
 import { approvalNotice, cursorApprovalView, cursorLiveTurn, pendingCursorInput, updateCursorApproval, type CursorApproval } from "./cursorPending";
-import { cursorReviewCommand, CursorReviews } from "./cursorReview";
+import { codexReviewCommand, cursorReviewCommand, CursorReviews } from "./cursorReview";
 import { MobilePaths } from "./relay";
 import { awaitingReply, missingReply, replyGraceMs, TaskFlow, viewState } from "../tasks/TaskFlow";
 import { taskHistory } from "./conversationHistory";
@@ -29,7 +29,7 @@ const hex = z.string().regex(/^[a-f0-9]{64}$/);
 const target = z.string().regex(/^(cursor|codex):[a-zA-Z0-9_-]{1,120}$/);
 const command = z.discriminatedUnion("type", [
   fileCommand,
-  cursorReviewCommand,
+  cursorReviewCommand, codexReviewCommand,
   z.object({ type: z.literal("outbox"), target, session: z.string().min(1).max(2048), version: z.string().max(64),
     op: z.enum(["add","edit","up","down","cancel","resume","skip","clear","restore"]), item: z.string().uuid().optional(),
     text: z.string().max(16000).optional(), id: z.string().uuid(), revision: hex }).strict(),
@@ -88,6 +88,7 @@ export async function serveMobile(store: MobileStore, host: string, port: number
   const steering = new Set<string>();
   const outbox = new Outbox(store);
   const reviews = new CursorReviews(store);
+  const codexReviews = new CursorReviews(store,"Codex");
   const running = new Map<string, Task>();
   const probes = new Set<string>();
   const cursorWatch = new Map<string, Task>();
@@ -582,14 +583,31 @@ export async function serveMobile(store: MobileStore, host: string, port: number
     if (!windows.some(w => w.target === msg.target)) throw new Error("窗口已关闭，请刷新。");
     const browser = browse(pin);
     const agent = msg.target === local?.info.target ? browser.codex! : resolve(msg.target);
+    if (msg.type === "codexReview") {
+      const writer = writers.get(msg.session);
+      if (!writer) throw new Error(codexApprovalNotice);
+      const result = await codexReviews.handle(socket, pin, msg, writer, () => {
+        if (closed || maintaining || restarting || !allowed(socket) || socket.readyState !== WebSocket.OPEN ||
+            writers.get(msg.session) !== writer || browser.codex?.selectedSession !== msg.session) return;
+        const view = browser.views.get(msg.target);
+        const task = running.get(scopeOf(msg.target,msg.session));
+        return view && task ? {view,task} : undefined;
+      });
+      if (allowed(socket) && store.canReviewCodex(pin)) emit(socket,result);
+      return;
+    }
     if (msg.type === "cursorReview") {
       if (!(agent instanceof NativeCursor)) throw new Error("当前审批不支持手机处理，请在 Cursor 核对。");
+      // A native Agents window can own the task, without a Courier submission.
+      const live: Task = {id:"agents:" + msg.revision, target:msg.target,session:msg.session,turnId:msg.turnId,
+        title:"",prompt:"",text:"",status:"question",cursorApproval:true,revision:msg.revision,at:0};
       const result = await reviews.handle(socket, pin, msg, agent, () => {
         if (closed || maintaining || restarting || !allowed(socket) || socket.readyState !== WebSocket.OPEN ||
             native.get(msg.target) !== agent || browser.archive.has(msg.target)) return;
         const view = browser.views.get(msg.target);
         const task = running.get(scopeOf(msg.target,msg.session)) ?? [...cursorWatch.values()].find(t =>
           t.target === msg.target && t.session === msg.session && t.turnId === msg.turnId && t.revision === msg.revision);
+        if (agent.info.agentWindow && view?.cursorApproval) return {view,task:live};
         return view && task ? {view,task} : undefined;
       });
       if (allowed(socket) && store.canReviewCursor(pin)) emit(socket,result);
@@ -793,6 +811,8 @@ export async function serveMobile(store: MobileStore, host: string, port: number
       }
       if (agent instanceof LocalCodex) {
         if (view.session) writers.set(view.session, agent);
+        const sender = lane?.owner ?? initiator;
+        agent.canReviewCommand = () => !!sender && !closed && store.canReviewCodex(sender);
         agent.onUnsupportedApproval = () => {
           const owner = lane?.owner ?? initiator;
           if (owner && !closed && writers.get(task.session) === agent)
@@ -945,17 +965,29 @@ export async function serveMobile(store: MobileStore, host: string, port: number
 
   function recordView(task: Task, view: View) {
     if (task.session !== view.session || !running.has(scopeOf(task.target, task.session))) return;
+    if (native.get(view.target)?.info.agentWindow && task.cursorApproval && !view.cursorApproval) {
+      delete task.turnId;
+      delete task.cursorApproval;
+      task.status="running";
+      task.liveForm=false;
+      task.text=view.text;
+      save(task);
+    }
     if (!view.turnId) {
       // Agents-only windows expose a message element but no transcript ID.
       // onView is called after the adapter verified the new row and pinned tab.
       if (!task.turnId && native.has(view.target)) task.revision = view.revision;
       return;
     }
-    const waiting = !!view.question || !!view.codexApproval;
+    const waiting = !!view.question || !!view.codexApproval || !!view.cursorApproval;
     if (task.turnId && task.turnId !== view.turnId) return;
     const newImages = view.images && view.images.length > (task.images?.length ?? 0);
     if (task.turnId === view.turnId && !!task.liveForm === waiting &&
-        !!task.codexApproval === !!view.codexApproval && !newImages) return;
+        !!task.codexApproval === !!view.codexApproval && !!task.cursorApproval === !!view.cursorApproval &&
+        (!(view.codexApproval || view.cursorApproval) || task.revision === view.revision) && !newImages) return;
+    if (view.codexApproval || view.cursorApproval) task.revision = view.revision;
+    if (view.cursorApproval) task.cursorApproval = true;
+    else delete task.cursorApproval;
     if (view.codexApproval) task.codexApproval = true;
     else delete task.codexApproval;
     if (newImages && view.images) task.images = view.images;
@@ -963,7 +995,7 @@ export async function serveMobile(store: MobileStore, host: string, port: number
     task.liveForm = waiting;
     task.status = waiting ? "question" : "running";
     task.awaitingReceipt = false;
-    task.text = view.codexApproval ? codexApprovalNotice : waiting ? view.text + "\n\n" + view.question :
+    task.text = view.codexApproval ? view.questionHint || codexApprovalNotice : waiting ? view.text + "\n\n" + view.question :
       view.text || awaitingReply(view.target === "codex:local" ? "Codex" : "Cursor");
     save(task);
   }
@@ -1149,7 +1181,8 @@ export async function serveMobile(store: MobileStore, host: string, port: number
       browse(pin);
       emit(socket, { type: "ready", v: 1, version, maintenance: maintenanceText, name, pin: identity.pin, ...(host ? {} : { routes: paths.routes }),
         features: [...(streams.has(socket) ? ["fileResume", "queueActions", "queueReceipts", "receiptBatch", "switchAck", "reading", "outbox", "parallel", "tracking", "stream", "delivery", "usage", "historyDelta", ...(local ? ["steer", "steerPosition", "queueSteer", "queueRestore"] : [])] : []), "history", "receipts", "delta", "files", "imagePreview", "codexProjects", ...(launch ? ["launchDesktop"] : []),
-          ...(access?.cursor ? ["cursorReviewSetup", ...(reviews.accessChange(socket,pin)?.enabled ? ["cursorReview"] : [])] : []),
+          ...(local ? ["codexReviewSetup", ...(codexReviews.accessChange(socket,pin)?.enabled ? ["codexReview"] : [])] : []),
+          ...(access?.cursor ? ["cursorReviewSetup","agentReview", ...(reviews.accessChange(socket,pin)?.enabled ? ["cursorReview"] : [])] : []),
           ...(launch && access?.cursor ? ["launchAgents"] : []), ...(maintenance ? ["restart"] : []),
           ...(maintenance?.upgrade ? ["upgrade"] : [])] });
       if (streams.has(socket)) emit(socket, { type: "reading", rows: store.reading(pin) });
@@ -1183,7 +1216,7 @@ export async function serveMobile(store: MobileStore, host: string, port: number
       } else {
         // Background refreshes must not spend the budget for stop, approval or send.
         const background = ["ping","refresh","usage","history","sessions","receipts","receipt","reading"].includes(parsed.type);
-        const urgent = ["control","cursorReview","send","steer","queueSteer"].includes(parsed.type);
+        const urgent = ["control","cursorReview","codexReview","send","steer","queueSteer"].includes(parsed.type);
         const n = background ? ++reads : urgent ? ++priority : ++count;
         const limit = background ? 48 : 30;
         if (n > limit * 4) return socket.close(4008, "slow down");
@@ -1233,7 +1266,12 @@ export async function serveMobile(store: MobileStore, host: string, port: number
     }
     for (const [socket,pin] of clients) {
       if (!allowed(socket)) socket.close(4003, "revoked");
-      else if (access?.cursor) {
+      else {
+        if (local) {
+          const codexChange = codexReviews.accessChange(socket,pin);
+          if (codexChange) emit(socket,codexChange);
+        }
+        if (!access?.cursor) continue;
         const change = reviews.accessChange(socket,pin);
         if (change) emit(socket,change);
       }

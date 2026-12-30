@@ -29,12 +29,23 @@ function releaseAsset(data, requested, installed) {
   return { size, digest, url: "https://github.com/" + repo + "/releases/download/v" + requested + "/" + name };
 }
 
-async function stage(root, work, version) {
-  const response = await fetch("https://api.github.com/repos/" + repo + "/releases/latest",
+async function latest(request = fetch) {
+  const response = await request("https://api.github.com/repos/" + repo + "/releases/latest",
     { headers: { "User-Agent": "Courier-Updater" }, signal: AbortSignal.timeout(15000), redirect: "error" });
   assert(response.ok);
-  const asset = releaseAsset(await response.json(), version, manifest(root).version);
-  const zip = await fetch(asset.url, { signal: AbortSignal.timeout(120000) });
+  return response.json();
+}
+
+function installDependencies(candidate, env = process.env) {
+  const cli = path.join(path.dirname(process.execPath), "node_modules", "npm", "bin", "npm-cli.js");
+  execFileSync(process.execPath, [cli, "ci", "--include=dev", "--ignore-scripts", "--no-fund", "--no-audit"],
+    { cwd: candidate, env, windowsHide: true, timeout: 180000, stdio: "ignore" });
+}
+
+async function stage(root, work, version, request = fetch, env = process.env, expectedDigest) {
+  const asset = releaseAsset(await latest(request), version, manifest(root).version);
+  if (expectedDigest) assert.equal(asset.digest, expectedDigest, "Approved release asset changed");
+  const zip = await request(asset.url, { signal: AbortSignal.timeout(120000) });
   assert(zip.ok && zip.body && new URL(zip.url).protocol === "https:");
   const hash = createHash("sha256");
   let length = 0;
@@ -59,9 +70,7 @@ async function stage(root, work, version) {
   for (const file of ["dist/index.js", "src/index.ts", "scripts/windows/start-courier.ps1", "package-lock.json"]) {
     assert(fs.statSync(path.join(candidate, file)).isFile());
   }
-  const cli = path.join(path.dirname(process.execPath), "node_modules", "npm", "bin", "npm-cli.js");
-  execFileSync(process.execPath, [cli, "ci", "--include=dev", "--ignore-scripts", "--no-fund", "--no-audit"],
-    { cwd: candidate, windowsHide: true, timeout: 180000, stdio: "ignore" });
+  installDependencies(candidate, env);
   return candidate;
 }
 
@@ -93,8 +102,9 @@ async function switchRelease(root, candidate, backup, verify) {
   }
 }
 
-async function startChecked(root, version) {
-  const child = spawn(process.execPath, [path.join(root, "dist", "index.js")], {
+async function startChecked(root, version, source = false) {
+  const args = source ? ["--import", "tsx", path.join(root, "src", "index.ts")] : [path.join(root, "dist", "index.js")];
+  const child = spawn(process.execPath, args, {
     cwd: root, env: { ...process.env, COURIER_CHECK_START: "1", COURIER_QUIET_START: "1" },
     windowsHide: true, detached: true, stdio: ["ignore", "ignore", "ignore", "ipc"]
   });
@@ -155,7 +165,7 @@ async function update(root, version) {
   }
 }
 
-module.exports = { releaseAsset, switchRelease, startChecked };
+module.exports = { repo, semver, manifest, latest, releaseAsset, stage, installDependencies, switchRelease, startChecked };
 if (require.main === module) {
   update(process.cwd(), process.argv[2]).catch(() => { process.exitCode = 1; })
     .finally(() => { if (process.connected) process.disconnect(); });

@@ -14,6 +14,7 @@ import { sha, type MobileStore, type Task } from "./store";
 import { activityLabel, type StepDetails } from "./steps";
 import { legacyAnswers } from "./codexHistory";
 import { SharedCodex } from "./sharedCodex";
+import { phoneReview, type ReviewDetails } from "./cursorPending";
 import { awaitingReply, missingReply, replyGraceMs, resultStatus } from "../tasks/TaskFlow";
 import { promptDigest } from "../tasks/localOwnership";
 export { promptDigest };
@@ -283,6 +284,28 @@ export class LocalCodex {
   private selected: Thread | undefined;
   private active: View | undefined;
   private approval = false;
+  canReviewCommand?: () => boolean;
+  private command?: { id:RequestId; revision:string; details:ReviewDetails; timer:NodeJS.Timeout };
+  private clearCommand() {
+    if (this.command) clearTimeout(this.command.timer);
+    delete this.command;
+  }
+
+  async reviewTerminal(task: Task, action: "inspect" | "allowOnce" | "deny",
+    guard: (digest:string, key:string, commit:boolean) => void) {
+    const pending = this.command;
+    if (!pending || !this.writer || !this.active || task.session !== this.active.session ||
+        task.turnId !== this.turnId || task.revision !== pending.revision || !this.canReviewCommand?.())
+      throw new Error("审批已变化，请重新核对。");
+    guard(pending.details.digest, pending.revision, action !== "inspect");
+    if (action !== "inspect") {
+      this.writer.write({ id: pending.id, result: { decision: action === "allowOnce" ? "accept" : "decline" } });
+      this.clearCommand();
+      this.approval = false;
+      this.onView?.(this.activeView());
+    }
+    return pending.details;
+  }
   onUnsupportedApproval?: () => void;
   private turnId = "";
   private asking: { id: RequestId; questions: Question[]; answers: Record<string, { answers: string[] }> } | undefined;
@@ -330,6 +353,7 @@ export class LocalCodex {
 
   private activeView() {
     const view = { ...this.active!, turnId: this.turnId };
+    if (this.command) return { ...approvalView(view), revision:this.command.revision, commandReview:true, questionHint:"Codex 终端命令待审批。" };
     if (this.approval && !view.question) return approvalView(view);
     return this.forms.decorate(view, this.turnId, openQuestions(this.liveItems));
   }
@@ -780,8 +804,30 @@ export class LocalCodex {
           this.approval = value;
           this.onView?.(this.activeView());
         };
-        // Reject unsupported RPCs immediately. Keep only a turn ID if one
-        // preceded turn/start, never its request body or an approval handle.
+        // Only a command requested by this writer for our exact turn is actionable.
+        // A history/status event never supplies an approval handle.
+        const offerCommand = (id: RequestId, params: Event["params"]) => {
+          if (!this.canReviewCommand?.() || !this.turnId || params.threadId !== thread.id ||
+              params.turnId !== this.turnId || this.asking || this.command || !params.itemId) return false;
+          const p = params as Record<string, unknown>;
+          if ((p.kind != null && p.kind !== "command") || p.networkApprovalContext || p.additionalPermissions ||
+              p.environmentId || typeof p.command !== "string" || p.command.length > 16000 ||
+              typeof p.cwd !== "string" || p.cwd.length > 2048 || !isAbsolute(p.cwd)) return false;
+          const digest = sha(JSON.stringify([id,p]));
+          const details = phoneReview({ command:p.command, cwd:p.cwd, digest });
+          if (!details || details.command !== p.command || details.cwd !== p.cwd) return false;
+          const revision = sha(JSON.stringify(["codex-review",thread.id,this.turnId,digest]));
+          const timer = setTimeout(() => {
+            if (complete || this.command?.revision !== revision) return;
+            this.clearCommand();
+            writer.write({id, result:{decision:"decline"}});
+            unsupported();
+            this.onView?.(this.activeView());
+          }, 300000);
+          this.command = {id, revision, details, timer};
+          this.onView?.(this.activeView());
+          return true;
+        };
         const earlyRejections = new Set<string>();
         let notified = false;
         const unsupported = () => {
@@ -794,7 +840,8 @@ export class LocalCodex {
         const receive = ({ method, params: p, id }: Event) => {
           if (complete) return;
           if (id !== undefined) {
-            if (method === "item/tool/requestUserInput" && p.threadId === thread.id && p.turnId === this.turnId && p.questions?.length &&
+            if (method === "item/commandExecution/requestApproval" && offerCommand(id, p)) return;
+            if (!this.command && method === "item/tool/requestUserInput" && p.threadId === thread.id && p.turnId === this.turnId && p.questions?.length &&
                 !this.asking && p.questions.every(q => q?.id && q.id !== "__proto__" && q.question?.trim() && !q.isSecret &&
                   sanitize(q.question) === q.question && (q.options ?? []).every(o => o.label && sanitize(o.label) === o.label)) &&
                 new Set(p.questions.map(q => q.id)).size === p.questions.length) {
@@ -817,7 +864,12 @@ export class LocalCodex {
             return;
           }
           if (method === "turn/completed" && !p.turn?.id && !p.turnId) return;
-          if (method === "turn/completed") setApproval(false);
+          if (method === "turn/completed" || (method === "serverRequest/resolved" && this.command && this.command.id === p.requestId)) {
+            const pending = this.command;
+            this.clearCommand();
+            setApproval(false);
+            if (pending) this.onView?.(this.activeView());
+          }
           if (method === "serverRequest/resolved" && this.asking && this.asking.id === p.requestId) {
             this.asking = undefined;
             this.showQuestion();
@@ -901,7 +953,8 @@ export class LocalCodex {
           // A thread-only status during resume may belong to the preceding turn.
           if (event.method === "thread/status/changed" && event.id === undefined) return;
           if (event.params?.threadId === thread.id &&
-              (event.id === undefined || event.method === "item/tool/requestUserInput")) early.push(event);
+              (event.id === undefined || event.method === "item/tool/requestUserInput" ||
+                (event.method === "item/commandExecution/requestApproval" && this.canReviewCommand?.()))) early.push(event);
           else receive(event);
         };
         options.onSubmitting?.();
@@ -920,6 +973,7 @@ export class LocalCodex {
           }).catch(failed);
       });
     } finally {
+      this.clearCommand();
       if (this.active) this.active.stop = false;
       if (this.writer) {
         delete this.writer.onEvent;

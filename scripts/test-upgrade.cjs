@@ -4,6 +4,49 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { tmpdir } = require("node:os");
 const { releaseAsset, switchRelease, startChecked } = require("./windows/desktop-update.cjs");
+const { sourcePlan, gitClient, releasePlan } = require("./windows/tray-update.cjs");
+
+async function testSourceUpdate(lab) {
+  const root = fs.mkdtempSync(path.join(lab, "source-"));
+  const git = gitClient(root);
+  git("init", "-b", "main");
+  assert.equal(fs.realpathSync.native(git("rev-parse", "--show-toplevel")), fs.realpathSync.native(root));
+  git("config", "user.email", "test@example.invalid");
+  git("config", "user.name", "Courier test");
+  git("config", "commit.gpgsign", "false");
+  const pkg = path.join(root, "package.json");
+  const write = v => fs.writeFileSync(pkg, JSON.stringify({ name: "courier", version: v }));
+  write("0.9.0");
+  git("add", "package.json");
+  git("commit", "-m", "first");
+  const old = git("rev-parse", "HEAD");
+  git("switch", "-c", "incoming");
+  write("0.10.0");
+  git("commit", "-am", "second");
+  const target = git("rev-parse", "HEAD");
+  git("switch", "main");
+  git("remote", "add", "origin", root);
+  assert.throws(() => sourcePlan(root, git), /官方仓库/);
+  // Only substitute the remote location. Fetch, fast-forward and recovery are real.
+  const local = (...args) => args[0] === "remote" ? "https://github.com/elmagnificogi/Courier.git" :
+    git(...args.map(s => s === "refs/heads/main" ? "refs/heads/incoming" : s));
+  const plan = sourcePlan(root, local);
+  assert.equal(plan.version, "0.10.0");
+  const work = () => fs.mkdtempSync(path.join(lab, "prepare-"));
+  const canceled = await plan.prepare(work());
+  assert.equal(git("rev-parse", "HEAD"), old);
+  write("0.9.1");
+  assert.throws(() => sourcePlan(root, local), /本地改动/);
+  await assert.rejects(canceled(() => assert.fail()), /本地改动/);
+  write("0.9.0");
+  const rollback = await plan.prepare(work());
+  await assert.rejects(rollback(() => { throw Error("failed startup"); }), /failed startup/);
+  assert.equal(git("rev-parse", "HEAD"), old);
+  assert.equal(JSON.parse(fs.readFileSync(pkg)).version, "0.9.0");
+  const install = await plan.prepare(work());
+  await install(() => assert.equal(git("rev-parse", "HEAD"), target));
+  assert.equal(sourcePlan(root, local), undefined);
+}
 
 async function test() {
   const entry = { name: "Courier-Desktop-v0.10.0.zip", size: 10, digest: "sha256:" + "a".repeat(64) };
@@ -20,6 +63,17 @@ async function test() {
 
   const lab = fs.mkdtempSync(path.join(tmpdir(), "courier-upgrade-"));
   try {
+    await testSourceUpdate(lab);
+    fs.writeFileSync(path.join(lab, "package.json"), JSON.stringify({ version:"0.9.0" }));
+    assert.equal(releasePlan(lab, data).version, "0.10.0");
+    const replaced = { ...data, assets: [{ ...entry, digest: "sha256:" + "b".repeat(64) }] };
+    const deferred = releasePlan(lab, data, async () => ({ ok:true, json:async () => replaced }));
+    assert.notEqual(deferred.token, releasePlan(lab, replaced).token);
+    await assert.rejects(deferred.prepare(lab), /Approved release asset changed/);
+    assert.equal(releasePlan(lab, { tag_name:"v0.9.0" }), undefined);
+    assert.equal(releasePlan(lab, { tag_name:"v0.8.0" }), undefined);
+    assert.throws(() => releasePlan(lab, { ...data, assets:[] }), /安装包/);
+    console.log("Tray: version check, dirty checkout, fast-forward and source rollback passed");
     const root = path.join(lab, "app"), incoming = path.join(lab, "incoming");
     for (const dir of [root, incoming]) {
       fs.mkdirSync(path.join(dir, "dist"), { recursive: true });

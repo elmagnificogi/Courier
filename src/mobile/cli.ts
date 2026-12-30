@@ -47,7 +47,7 @@ async function main() {
   if (action === "tray-list") {
     console.log(JSON.stringify({
       devices: store.db.prepare("SELECT pin,label,created FROM devices ORDER BY created DESC").all()
-        .map(row => ({ ...row, cursorReview: store.canReviewCursor(String(row.pin)) })),
+        .map(row => ({ ...row, cursorReview: store.canReviewCursor(String(row.pin)), codexReview: store.canReviewCodex(String(row.pin)) })),
       active: store.history().filter(t => ["running","queued","tracking","question"].includes(t.status)).length
     }));
     return;
@@ -71,15 +71,17 @@ async function main() {
   }
   if (action === "list") {
     console.table(store.db.prepare("SELECT pin,label,datetime(created/1000, 'unixepoch','localtime') AS paired FROM devices").all()
-      .map(row => ({ ...row, cursorReview: store.canReviewCursor(String(row.pin)) })));
+        .map(row => ({ ...row, cursorReview: store.canReviewCursor(String(row.pin)), codexReview: store.canReviewCodex(String(row.pin)) })));
     return;
   }
-  if (action === "cursor-review") {
+  if (action === "cursor-review" || action === "codex-review") {
+    const ide = action === "codex-review" ? "codex" : "cursor";
     const mode = process.argv[4];
-    if (!pin || (mode !== "on" && mode !== "off")) throw new Error("cursor-review <手机完整指纹> on|off");
+    if (!pin || (mode !== "on" && mode !== "off")) throw new Error(action + " <手机完整指纹> on|off");
     const paired = process.argv[5];
-    store.setCursorReview(pin, mode === "on", paired === undefined ? undefined : Number(paired));
-    console.log(mode === "on" ? "已开启这台手机的 Cursor 逐条审批。旧版手机请重新连接。" : "已关闭这台手机的 Cursor 审批。");
+    store.setReview(ide, pin, mode === "on", paired === undefined ? undefined : Number(paired));
+    const name = ide === "codex" ? "Codex" : "Cursor";
+    console.log(mode === "on" ? "已开启这台手机的 " + name + " 逐条审批。旧版手机请重新连接。" : "已关闭这台手机的 " + name + " 审批。");
     return;
   }
   if (action === "revoke" && pin) {

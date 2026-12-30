@@ -90,7 +90,7 @@ internal fun JSONObject.imageKeys(): List<String> {
 
 internal enum class Approval(val ide: String, val status: String, val notice: String) {
     Cursor("Cursor", "approval", "Cursor 终端命令待审批。"),
-    Codex("Codex", "codexApproval", "Codex 正在等待审批，请在电脑上查看。");
+    Codex("Codex", "codexApproval", "Codex 正在等待审批。");
 
     val label get() = "$ide 待审批"
     // Only the desktop can certify that this turn's public text excludes approval details.
@@ -124,7 +124,8 @@ data class Turn(val target: String, val title: String, val session: String, val 
     val steers: List<String> = emptyList(), val freeformGroups: List<Int> = emptyList(),
     val customAnswered: List<Int> = emptyList(), val freeformGroup: Int? = null,
     val cursorApproval: Boolean = false, val codexApproval: Boolean = false,
-    val tabKey: String = "", val historyOrigin: String = "", val steerOffsets: List<Int> = emptyList(), val finalStart: Int = -1) {
+    val tabKey: String = "", val historyOrigin: String = "", val steerOffsets: List<Int> = emptyList(), val finalStart: Int = -1,
+    val commandReview: Boolean = false) {
     internal val approval get() = Approval.of(cursorApproval, codexApproval)
     val draftScope get() = session.ifEmpty { projectKey }
     val cursorWindow get() = target.startsWith("cursor:uia-")
@@ -151,7 +152,7 @@ data class Turn(val target: String, val title: String, val session: String, val 
                     startedAt = o.optLong("startedAt"), finishedAt = o.optLong("finishedAt"),
                     projectKey = o.optString("projectKey"), state = o.optString("state"), workspace = o.optString("workspace"),
                     cursorApproval = approval == Approval.Cursor, codexApproval = approval == Approval.Codex,
-                    tabKey = o.optString("tabKey"))
+                    tabKey = o.optString("tabKey"), commandReview = o.opt("commandReview") == true)
             }
             val choices = o.getJSONArray("choices")
             fun groups(name: String) = o.optJSONArray(name)?.let { a ->
@@ -178,23 +179,30 @@ internal data class ReviewTarget private constructor(val pin: String, val target
     val turnId: String, val revision: String, private val connection: Long, private val state: String) {
     companion object {
         fun current(pc: Pc?, target: String): ReviewTarget? {
-            if (pc == null || !pc.live(target) || "cursorReview" !in pc.features ||
-                pc.windows.any { it.target == target && it.agentWindow }) return null
+            if (pc == null || !pc.live(target)) return null
             val t = pc.turns.getValue(target)
-            if (!t.cursorWindow || t.approval != Approval.Cursor || t.readOnly || t.minimized || !t.busy ||
+            val authorized = when (t.approval) {
+                Approval.Cursor -> t.cursorWindow && "cursorReview" in pc.features &&
+                    ("agentReview" in pc.features || pc.windows.none { it.target == target && it.agentWindow })
+                Approval.Codex -> target == "codex:local" && t.commandReview && "codexReview" in pc.features
+                null -> false
+            }
+            if (!authorized || t.readOnly || t.minimized || !t.busy ||
                 t.session.isBlank() || t.turnId.isBlank() || !t.revision.isFingerprint()) return null
             return ReviewTarget(pc.endpoint.pin, target, t.session, t.turnId, t.revision, pc.lastOnline, t.state)
         }
     }
-    fun message(action: String) = obj("type" to "cursorReview", "id" to UUID.randomUUID().toString(),
+    val ide get() = if (target == "codex:local") "Codex" else "Cursor"
+    val requestType get() = if (target == "codex:local") "codexReview" else "cursorReview"
+    fun message(action: String) = obj("type" to requestType, "id" to UUID.randomUUID().toString(),
         "target" to target, "session" to session, "turnId" to turnId, "revision" to revision, "action" to action)
 }
 
 internal fun Pc.cursorReviewHint(turn: Turn? = null): String = when {
     !online -> "等待电脑重新连接"
     turn != null && !live(turn.target) -> "等待当前会话同步"
-    turn != null && windows.any { it.target == turn.target && it.agentWindow } ->
-        "独立 Agents 窗口暂不支持审批，请在 Cursor 编辑器的原会话处理。"
+    turn != null && "agentReview" !in features && windows.any { it.target == turn.target && it.agentWindow } ->
+        "此版本不支持 Agents 审批，请更新电脑端 Courier。"
     turn?.readOnly == true -> "请切回正在运行的 Cursor 会话。"
     turn?.minimized == true -> "请先还原 Cursor 窗口。"
     "cursorReview" in features -> if (turn == null) "已开启逐条审批" else "尚未匹配到当前命令，正在等待同步。"
@@ -221,12 +229,12 @@ internal class CommandReview private constructor(val target: ReviewTarget, val c
             "命令包含敏感信息或无法完整显示，请在 Cursor 核对。", "未匹配到当前审批的完整命令和按钮，请在 Cursor 核对。",
             "已提交过本次审批，请等待 Cursor 更新。", "无法确认 Cursor 是否收到操作，请核对原会话，勿重复提交。",
             "当前审批不支持手机处理，请在 Cursor 核对。", "正在核对审批，请稍候。")
-        fun error(text: String) = text.takeIf { it in errors } ?: "无法确认本次操作，请在 Cursor 核对。"
+        fun error(text: String, ide: String = "Cursor") = text.takeIf { it.replace("Codex", "Cursor") in errors } ?: "无法确认本次操作，请在 $ide 核对。"
 
         // Fail closed if the command cannot be shown verbatim without invisible direction changes.
         private val hidden = Regex("[\\u0000-\\u0008\\u000b\\u000c\\u000e-\\u001f\\u007f-\\u009f\\p{Cf}]|\\r(?!\\n)")
         fun read(target: ReviewTarget, reply: JSONObject, requestId: String, started: Long): CommandReview? {
-            if (reply.optString("type") != "cursorReviewResult" || reply.optString("id") != requestId) return null
+            if (reply.optString("type") != target.requestType + "Result" || reply.optString("id") != requestId) return null
             val challenge = reply.opt("challenge") as? String ?: return null
             val command = reply.opt("command") as? String ?: return null
             val cwd = reply.opt("cwd") as? String ?: return null
@@ -422,6 +430,8 @@ data class Pc(val endpoint: Endpoint, val status: String = "正在连接", val o
                 code = "", synced = emptySet(), firstSnapshot = true, sessions = emptyMap(),
                 controlId = "", controlOk = false)
         }
+        "codexReviewAccess" -> if (!online || "codexReviewSetup" !in features) this
+            else copy(features = if (m.opt("enabled") == true) features + "codexReview" else features - "codexReview")
         "cursorReviewAccess" -> if (!online || "cursorReviewSetup" !in features) this
             else copy(features = if (m.opt("enabled") == true) features + "cursorReview" else features - "cursorReview")
         "outbox" -> copy(lanes = m.getJSONArray("lanes").mapRows { row ->

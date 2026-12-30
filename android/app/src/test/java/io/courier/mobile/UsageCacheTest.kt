@@ -126,6 +126,23 @@ class UsageCacheTest {
         assertTrue(cache.peek("a", target).rows.isEmpty())
     }
 
+    @Test fun cursorRetriesAnEmptyFirstFrameOnlyOnce() = runBlocking {
+        val cursor = "cursor:uia-test"
+        var reads = 0
+        val cache = UsageCache(this, { now }) { _, _ ->
+            if (++reads <= 2) reply(cursor) else reply(cursor, obj("bucket" to "spacex", "remaining" to 61))
+        }
+        cache.refresh("a", cursor)!!.join()
+        assertEquals(5_000L, cache.peek("a", cursor).refreshIn)
+        assertNull(cache.refresh("a", cursor))
+        now += 5_000L
+        cache.refresh("a", cursor)!!.join()
+        assertEquals(300_000L, cache.peek("a", cursor).refreshIn)
+        cache.refresh("a", cursor, force = true)!!.join()
+        assertEquals("61%", cache.peek("a", cursor).rows.single().percent)
+        assertEquals(300_000L, cache.peek("a", cursor).refreshIn)
+    }
+
     @Test fun emptyReplyAndClockRollbackDiscardOldNumbers() = runBlocking {
         var empty = false
         val cache = UsageCache(this, { now }) { _, _ ->

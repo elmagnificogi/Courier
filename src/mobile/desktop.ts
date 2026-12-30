@@ -38,6 +38,7 @@ export interface View {
   tabKey?: string; turnId?: string; startedAt?: number; finishedAt?: number;
   workspace?: string;
   canSteer?: boolean;
+  commandReview?: boolean;
   steers?: string[];
   steerOffsets?: number[];
   finalStart?: number;

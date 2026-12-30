@@ -69,7 +69,12 @@ internal class UsageCache(
                 } else {
                     // An explicit empty reply can mean an account change. Drop all old buckets.
                     val rows = usageWindows(reply, target, time)
-                    Entry(rows, time, minOf(time + REFRESH_INTERVAL_MS, rows.nextReset()))
+                    // Cursor can render the chat before the account's usage bar.
+                    // Retry that empty first frame once, then resume the normal cadence.
+                    val firstEmpty = target.startsWith("cursor:") && rows.isEmpty() &&
+                        values[key]?.rows?.isEmpty() != true
+                    val interval = if (firstEmpty) 5_000L else REFRESH_INTERVAL_MS
+                    Entry(rows, time, minOf(time + interval, rows.nextReset()))
                 }
                 if (values.size > 24) values.remove(values.keys.first())
             } finally {

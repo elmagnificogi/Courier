@@ -78,6 +78,8 @@ export class MobileStore {
       "CREATE TABLE IF NOT EXISTS tasks(seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE, data TEXT);" +
       "CREATE INDEX IF NOT EXISTS task_turn ON tasks(json_extract(data,'$.target')," +
       "json_extract(data,'$.session'),json_extract(data,'$.turnId')) WHERE json_extract(data,'$.status')='done';" +
+      "CREATE TABLE IF NOT EXISTS outbox(scope TEXT PRIMARY KEY, data TEXT NOT NULL);" +
+      "CREATE TABLE IF NOT EXISTS codex_review_devices(pin TEXT PRIMARY KEY, paired INTEGER NOT NULL);" +
       "CREATE TABLE IF NOT EXISTS task_receipts(id TEXT PRIMARY KEY);" +
       "INSERT OR IGNORE INTO task_receipts SELECT id FROM tasks;");
   }
@@ -121,6 +123,7 @@ export class MobileStore {
       .get(sha(token), code, Date.now());
     if (!row) return false;
     this.db.prepare("DELETE FROM cursor_review_devices WHERE pin=?").run(row.pin!);
+    this.db.prepare("DELETE FROM codex_review_devices WHERE pin=?").run(row.pin!);
     this.db.prepare("INSERT OR REPLACE INTO devices VALUES (?,?,?)").run(row.pin!, row.label!, Date.now());
     return true;
   }
@@ -129,20 +132,29 @@ export class MobileStore {
     return !!this.db.prepare("SELECT 1 FROM devices WHERE pin=?").get(pin);
   }
 
+  canReviewCodex(pin: string) {
+    return !!this.db.prepare("SELECT 1 FROM devices d JOIN codex_review_devices r ON d.pin=r.pin AND d.created=r.paired WHERE d.pin=?").get(pin);
+  }
+
   canReviewCursor(pin: string) {
     return !!this.db.prepare("SELECT 1 FROM devices d JOIN cursor_review_devices r ON d.pin=r.pin AND d.created=r.paired WHERE d.pin=?").get(pin);
   }
 
   // Local administration only. Pairing a phone never grants terminal review.
   setCursorReview(pin: string, enabled: boolean, paired?: number) {
+    this.setReview("cursor", pin, enabled, paired);
+  }
+
+  setReview(ide: "codex" | "cursor", pin: string, enabled: boolean, paired?: number) {
+    const table = ide === "codex" ? "codex_review_devices" : "cursor_review_devices";
     const device = this.db.prepare("SELECT created FROM devices WHERE pin=?").get(pin);
     if (!device) throw new Error("请使用已配对手机的完整指纹。");
     if (paired !== undefined && paired !== device.created) throw new Error("配对已变化，请重新选择设备。");
     if (enabled) {
-      const result = this.db.prepare("INSERT OR REPLACE INTO cursor_review_devices SELECT pin,created FROM devices WHERE pin=? AND created=?")
+      const result = this.db.prepare(`INSERT OR REPLACE INTO ${table} SELECT pin,created FROM devices WHERE pin=? AND created=?`)
         .run(pin,device.created!);
       if (!result.changes) throw new Error("配对已变化，请重新选择设备。");
-    } else this.db.prepare("DELETE FROM cursor_review_devices WHERE pin=? AND paired=?").run(pin,device.created!);
+    } else this.db.prepare(`DELETE FROM ${table} WHERE pin=? AND paired=?`).run(pin,device.created!);
   }
 
   receipt(id: string) {
@@ -189,6 +201,7 @@ export class MobileStore {
   revoke(pin: string) {
     this.db.prepare("DELETE FROM reading WHERE pin=?").run(pin);
     this.db.prepare("DELETE FROM cursor_review_devices WHERE pin=?").run(pin);
+    this.db.prepare("DELETE FROM codex_review_devices WHERE pin=?").run(pin);
     this.db.prepare("DELETE FROM selections WHERE pin=?").run(pin);
     return this.db.prepare("DELETE FROM devices WHERE pin=?").run(pin).changes === 1;
   }
@@ -203,7 +216,8 @@ export class MobileStore {
       const row = this.db.prepare("INSERT OR REPLACE INTO tasks(id,data) VALUES(?,?)").run(task.id, payload);
       this.db.exec(`DELETE FROM tasks WHERE seq IN (SELECT seq FROM tasks
           WHERE json_extract(data,'$.status') NOT IN ('running','queued','tracking','question')
-          ORDER BY seq DESC LIMIT -1 OFFSET 200)`);
+          ORDER BY seq DESC LIMIT -1 OFFSET 200)
+          AND id NOT IN (SELECT json_extract(data,'$.after') FROM outbox WHERE json_extract(data,'$.after') IS NOT NULL)`);
       this.db.exec("COMMIT");
       return Number(row.lastInsertRowid);
     } catch (error) {

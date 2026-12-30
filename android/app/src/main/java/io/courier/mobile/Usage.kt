@@ -56,6 +56,7 @@ internal fun usageWindows(message: JSONObject?, target: String, now: Long): List
             "api" -> "API"
             "other" -> "其他模型"
             "grok" -> "Grok"
+            "spacex" -> "SpaceX"
             else -> return@mapNotNull null
         }
         UsageWindow(label, remaining, reset)
@@ -107,7 +108,7 @@ internal fun UsageStrip(app: CourierApp, pin: String, target: String) {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(16.dp)) {
                 if (rows.isEmpty()) Text(when {
                     loading -> "正在读取用量…"
-                    name == "Cursor" -> "未读到用量。可在 Cursor 设置中将 Usage Summary 设为 Always，并展开聊天面板。仅支持显示百分比的用量栏。"
+                    name == "Cursor" -> "请在这台电脑的 Cursor 设置中搜索 Usage Summary，选择 Always（始终显示）。展开聊天面板，看到用量百分比后点刷新。"
                     else -> "暂时读不到当前账号的额度，请稍后刷新。"
                 })
                 rows.forEach { row ->

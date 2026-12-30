@@ -116,6 +116,26 @@ class ProtocolTest {
         obj("type" to "cursorReviewResult", "id" to requestId, "challenge" to "c".repeat(64),
             "command" to "  first line\nsecond line ", "cwd" to "Cursor 默认目录（工作区 A）"), requestId, 100L)!!
 
+    @Test fun commandReviewIsBoundToDeviceIdeAndLiveRequest() {
+        val codex = cursorNotice.copy(target = "codex:local", codexApproval = true, cursorApproval = false, commandReview = true)
+        val pc = questionPc(codex).copy(features = setOf("cursorReview", "codexReviewSetup"))
+        assertNull(ReviewTarget.current(pc, codex.target))
+        val granted = pc.update(obj("type" to "codexReviewAccess", "enabled" to true))
+        val target = ReviewTarget.current(granted, codex.target)!!
+        assertEquals("codexReview", target.message("inspect").getString("type"))
+        val result = obj("type" to "cursorReviewResult", "id" to "read", "command" to "git status",
+            "cwd" to "C:/test", "challenge" to "c".repeat(64))
+        assertNull(CommandReview.read(target, result, "read", 100))
+        val card = CommandReview.read(target, result.put("type","codexReviewResult"), "read", 100)!!
+        assertNotNull(card.confirm(target, ReviewChoice.AllowOnce, 200))
+        assertNull(card.confirm(target, ReviewChoice.AllowOnce, 201))
+        assertNull(ReviewTarget.current(granted.copy(turns = mapOf(codex.target to codex.copy(commandReview = false))), codex.target))
+        val cursor = reviewPc()
+        val agents = cursor.copy(windows = cursor.windows.map { it.copy(agentWindow = true) })
+        assertNull(ReviewTarget.current(agents, cursorNotice.target))
+        assertNotNull(ReviewTarget.current(agents.copy(features = agents.features + "agentReview"), cursorNotice.target))
+    }
+
     @Test fun cursorReviewFollowsThisComputersGrantWithoutLosingThePendingTurn() {
         val target = cursorNotice.target
         val waiting = reviewPc().copy(features = setOf("cursorReviewSetup", "files"))
@@ -195,7 +215,7 @@ class ProtocolTest {
         val turn = Turn.read(row)
         val pc = questionPc(turn).copy(features = setOf("outbox", "steer"))
         assertTrue(turn.codexApproval && !turn.cursorApproval)
-        assertEquals("Codex 正在等待审批，请在电脑上查看。", turn.question)
+        assertEquals("Codex 正在等待审批。", turn.question)
         assertEquals("Codex 待审批", pc.activity(turn).label)
         assertTrue(turn.text.isEmpty() && turn.questionHint.isEmpty() && turn.choices.isEmpty())
         assertFalse(turn.asyncQuestion || turn.questionHidden || turn.stop || turn.submit || turn.freeform)

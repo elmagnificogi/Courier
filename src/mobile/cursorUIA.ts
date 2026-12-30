@@ -17,7 +17,7 @@ export class CursorDesktopRequired extends CursorNotSubmitted {}
 export interface NativeTab { key: string; title: string; selected: boolean }
 export interface CursorFrame {
   usageLabel?: string;
-  reviewKey?: string;
+  reviewKey?: string; agentCommand?: string;
   formState?: string;
   freeformGroups?: number[] | null; freeformGroup?: number; customAnswered?: number[];
   keyboardAvailable?: boolean;

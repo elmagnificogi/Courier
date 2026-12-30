@@ -32,6 +32,11 @@ export async function testMobileFlow(root: string, pin: string, tls: { ca: strin
   assert.deepEqual(codexUsage({rateLimits:{...limits,limitId:"another"}}), []);
   assert.deepEqual(codexUsage({rateLimits:{primary:{usedPercent:0,windowDurationMins:300},secondary:limits.primary}}),
     [{bucket:"primary",remaining:100,minutes:300},{...weekly,bucket:"secondary"}]);
+  const pools = [{bucket:"spacex",remaining:61},{bucket:"other",remaining:50}];
+  assert.deepEqual(cursorUsage("SpaceX Models: 39% used · Other Models: 50% used"), pools);
+  assert.deepEqual(cursorUsage("SpaceX 模型：已用 39% • 其他模型：剩余 50%"), pools);
+  assert.deepEqual(cursorUsage("New Models: 12% used · Other Models: 50% used"), [pools[1]]);
+  assert.deepEqual(cursorUsage("99% context used · SpaceX Models: 39% used"), [pools[0]]);
   assert.deepEqual(cursorUsage("Auto: 12% used · API: 39% used"),
     [{bucket:"auto",remaining:88},{bucket:"api",remaining:61}]);
   assert.deepEqual(cursorUsage("Auto + Composer：已使用 12% · 其他模型：剩余 9%"),
@@ -46,6 +51,23 @@ export async function testMobileFlow(root: string, pin: string, tls: { ca: strin
   assert.deepEqual(await cached.get(Date.now()+16000), []);
   assert.equal(polls,2);
   await testTray(root);
+  // Keep the previous receipt while a different session fills the history limit.
+  const lab = new MobileStore(join(root, "pruning"));
+  try {
+    const queue = new Outbox(lab);
+    const view = { target:"codex:local", session:"pinned", title:"example", revision:"r", busy:false, question:"", turnId:"turn" };
+    const first = { ...view, id:"anchor", text:"result", status:"done" as const, prompt:"first", at:1 };
+    lab.save(first);
+    queue.change(pin, view, {op:"add",version:"",text:"next"}, first);
+    for (let i=0; i<202; i++) lab.save({...first,session:"other",id:String(i)});
+    const lane = new Outbox(lab).get(view.target, view.session)!;
+    assert.equal(lab.task(lane.after)?.status, "done");
+    assert.equal(lab.history().length,201);
+    queue.change(pin,view,{op:"clear",version:lane.version});
+    lab.save({...first,id:"latest"});
+    assert.equal(lab.task(first.id), undefined);
+    assert.ok(lab.accepted(first.id));
+  } finally { lab.db.close(); }
   const store = new MobileStore(join(root, "flow"));
   const invite = store.issue();
   assert.ok(store.approve(invite, store.claim(invite, pin, "test")!));
@@ -257,6 +279,7 @@ export async function testMobileFlow(root: string, pin: string, tls: { ca: strin
   let lane: Lane | undefined;
   const errors: string[] = [];
   const approvalNotices: string[] = [];
+  const commands: {challenge:string; command:string; text?:string}[] = [];
   const usageResults: object[] = [];
   const outboxResults: string[] = [];
   const batchResults: {id:string; accepted:boolean}[] = [];
@@ -265,6 +288,7 @@ export async function testMobileFlow(root: string, pin: string, tls: { ca: strin
   const connectPrimary = () => new WebSocket(url, config).on("message", raw => {
     const msg = JSON.parse(raw.toString());
     if (msg.type === "receipts") batchResults.push(...msg.rows);
+    if (msg.type === "codexReviewResult") commands.push(msg);
     if (msg.type === "switchResult") switched.push(msg.id);
     if (msg.type === "error" && msg.id) rejected.push(msg.id);
     if (msg.type === "usageResult") usageResults.push(msg);
@@ -382,6 +406,34 @@ export async function testMobileFlow(root: string, pin: string, tls: { ca: strin
     assert.equal(store.task(first)?.status, "running");
     const denied: object[] = [];
     runs[0]!.writer.write = msg => { denied.push(msg); };
+    store.setReview("codex",pin,true);
+    const approval = { threadId:"a", turnId:runs[0]!.turnId, itemId:randomUUID(), kind:"command",
+      command:"git status --short", cwd:root };
+    runs[0]!.writer.onEvent!({method:"item/commandExecution/requestApproval",id:72,params:approval});
+    await wait(() => !!current?.commandReview);
+    assert.ok(!JSON.stringify(store.task(first)).includes(approval.command));
+    const inspect = { id:randomUUID(), action:"inspect", session:"a", turnId:approval.turnId };
+    send("codexReview",inspect);
+    await wait(() => commands.length === 1);
+    assert.equal(commands[0]?.command, approval.command);
+    const decision = { ...inspect,id:randomUUID(),revision:current!.revision,
+      action:"allowOnce", confirm:true, challenge:commands[0]!.challenge };
+    store.setReview("codex",pin,false);
+    send("codexReview",decision);
+    await wait(() => errors.length === 1);
+    assert.match(errors.pop()!, /未开通/);
+    assert.equal(denied.length,0);
+    store.setReview("codex",pin,true);
+    send("codexReview",{ ...inspect,id:randomUUID() });
+    await wait(() => commands.length === 2);
+    send("codexReview",{ ...decision,id:randomUUID(),challenge:commands[1]!.challenge });
+    await wait(() => commands.length === 3 && !current?.codexApproval);
+    assert.deepEqual(denied.pop(),{id:72,result:{decision:"accept"}});
+    send("codexReview",decision);
+    await wait(() => errors.length === 1);
+    assert.match(errors.pop()!,/变化|提交/);
+    assert.equal(denied.length,0);
+    store.setReview("codex",pin,false);
     const requests = ["other", "a", "a"];
     for (const [id, threadId] of requests.entries())
       runs[0]!.writer.onEvent!({method:"item/fileChange/requestApproval",id,params:{threadId,turnId:runs[0]!.turnId}});

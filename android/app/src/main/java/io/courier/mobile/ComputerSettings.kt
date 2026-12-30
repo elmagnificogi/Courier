@@ -72,6 +72,10 @@ internal fun ComputerSettings(app: CourierApp, back: () -> Unit) {
                                     enabled = pc.endpoint.paths(mode).isNotEmpty())
                             }
                         }
+                        if (pc.online && "codexReviewSetup" in pc.features) {
+                            if ("codexReview" in pc.features) Label("Codex 审批 · 已开启逐条命令审批", pine)
+                            else Label("Codex 审批 · 可在电脑托盘的「管理配对设备」中授权本手机")
+                        }
                         if (pc.endpoint.relay == null) Label("未配置中转，直连或扫码同步")
                         if (upgrade && "upgrade" !in pc.features) Label("请在电脑端手动更新或启用远程升级。")
                         Row(Modifier.horizontalScroll(rememberScrollState())) {

@@ -156,6 +156,7 @@ partial class CursorWindow {
     }
     class Frame {
         public string reviewKey;
+        [ScriptIgnore] public string agentCommand;
         public string usageLabel="";
         [ScriptIgnore] public E allowOnce,skipOnce;
         public string stamp="",tab="",tabId="",prompt="",question="",hint="",text="",messageKey="",editorKey="";
@@ -341,6 +342,27 @@ partial class CursorWindow {
         f.context=Hash(host.target,f.tabId,Id(input),Id(editor),Id(log),f.tab,Id(f.halt),f.busy,
             f.question,f.choices,f.selected,f.submit,tabs.Select(Id).ToArray(),f.formKey,f.answers,f.freeformGroups,f.freeform,Id(f.ok));
         f.stamp=Hash(f.context,f.prompt,f.messageKey);
+        if(log!=null && human>=0 && !string.IsNullOrEmpty(f.messageKey) && f.question=="" && f.formState=="") {
+            // Only the single native shell card after this turn's human row.
+            // Commands never appear in a normal frame or phone history.
+            var tail=nodes.Skip(human+1).ToList();
+            var run=Only(tail.Where(x=>Has(x,"ui-shell-tool-call__run-btn")&&!x.Cached.IsOffscreen));
+            var skip=Only(tail.Where(x=>Has(x,"ui-shell-tool-call__skip-btn")&&!x.Cached.IsOffscreen));
+            if(run!=null&&skip!=null) {
+                f.busy=true; f.stop=false;
+                var panel=Only(tail.Where(x=>!x.Cached.IsOffscreen&&x.Cached.ControlType==ControlType.Group&&
+                    x.CachedChildren!=null&&x.CachedChildren.Cast<E>().Contains(run)&&x.CachedChildren.Cast<E>().Contains(skip)));
+                if(panel!=null&&!Walk(panel).Any(UnsafeReviewNode)) {
+                    var code=Only(panel.CachedChildren.Cast<E>().Where(x=>ShellText(x)!=null));
+                    var value=code==null?null:ShellText(code);
+                    if(!String.IsNullOrWhiteSpace(value)&&value.Length<=16000&&!value.Contains("…")&&!value.EndsWith("...")) {
+                        TerminalReview(f,log,CommandHash(value),panel);
+                        if(f.reviewKey!=null)f.agentCommand=value;
+                    }
+                }
+                if(f.reviewKey==null)f.hint="无法核对完整命令，请在 Cursor Agents 中审批。";
+            }
+        }
         return f;
     }
     static string CommandHash(string text) {
@@ -352,23 +374,23 @@ partial class CursorWindow {
     // The React shell card renders "$ " plus the command in one Text node.
     // UIA splits that node into syntax spans, including a zero-height newline.
     // Never trim or guess separators, or accept an individual matching span.
-    static bool ShellCommand(E code, string commandHash) {
-        if(code.Cached.IsOffscreen||code.Cached.IsPassword||code.Cached.ControlType!=ControlType.Text)return false;
+    static string ShellText(E code) {
+        if(code.Cached.IsOffscreen||code.Cached.IsPassword||code.Cached.ControlType!=ControlType.Text)return null;
         var raw=code.Cached.Name??"";
         var children=code.CachedChildren;
         if(children!=null&&children.Count>0) {
             var text=new StringBuilder();
             foreach(E part in children) {
                 if(part.Cached.IsPassword||part.Cached.ControlType!=ControlType.Text||
-                   (part.CachedChildren!=null&&part.CachedChildren.Count>0))return false;
+                   (part.CachedChildren!=null&&part.CachedChildren.Count>0))return null;
                 var token=part.Cached.Name??"";
-                if(part.Cached.IsOffscreen&&token!="\n"&&token!="\r\n")return false;
+                if(part.Cached.IsOffscreen&&token!="\n"&&token!="\r\n")return null;
                 text.Append(token);
             }
-            if(raw.Length!=0&&raw!=text.ToString())return false;
+            if(raw.Length!=0&&raw!=text.ToString())return null;
             raw=text.ToString();
         }
-        return raw.StartsWith("$ ",StringComparison.Ordinal)&&CommandHash(raw.Substring(2))==commandHash;
+        return raw.StartsWith("$ ",StringComparison.Ordinal)?raw.Substring(2):null;
     }
     static bool UnsafeReviewNode(E x) {
         return Has(x,"composer-human-message")||Has(x,"anysphere-markdown-container-root")||
@@ -376,7 +398,7 @@ partial class CursorWindow {
     }
     // Only the two native per-command controls in the same visible review.
     // Never infer a decision from generic Run/OK buttons, menu items, or focus.
-    static void TerminalReview(Frame f, E bar, string commandHash) {
+    static void TerminalReview(Frame f, E bar, string commandHash, E agentPanel=null) {
         if(bar==null || !f.available || f.minimized || string.IsNullOrEmpty(f.tabId) ||
             f.question!="" || f.formState!="" || string.IsNullOrEmpty(commandHash))return;
         var scope=Shown(bar).ToList();
@@ -389,6 +411,13 @@ partial class CursorWindow {
            !Regex.IsMatch(Name(skip),@"^(Skip|Deny|Reject|跳过|拒绝)(?:\s*\(?(?:Esc|Escape)\)?)?$",RegexOptions.IgnoreCase))return;
         if(Has(run,shellRun)||Has(skip,shellSkip)) {
             if(!Has(run,shellRun)||!Has(skip,shellSkip)||!Has(run,"ui-button")||!Has(skip,"ui-button"))return;
+            if(agentPanel!=null) {
+                if(!agentPanel.CachedChildren.Cast<E>().Contains(run)||!agentPanel.CachedChildren.Cast<E>().Contains(skip)||
+                   Walk(bar).Any(x=>Has(x,"allowlist-toggle")&&Selected(x)))return;
+                f.reviewKey=Hash(f.stamp,commandHash,Id(agentPanel),Id(run),Id(skip),Name(run),Name(skip));
+                f.allowOnce=run; f.skipOnce=skip;
+                return;
+            }
             var active=Only(scope.Where(x=>Has(x,"run-command-review-active")));
             var row=Only(Shown(active).Where(x=>Has(x,"virtualized-composer-messages-row")&&
                 Shown(x).Contains(run)&&Shown(x).Contains(skip)));
@@ -398,7 +427,7 @@ partial class CursorWindow {
             var panel=Only(Shown(row).Where(x=>x.Cached.ControlType==ControlType.Group&&x.CachedChildren!=null&&
                 x.CachedChildren.Cast<E>().Contains(run)&&x.CachedChildren.Cast<E>().Contains(skip)));
             if(panel==null)return;
-            var command=Only(panel.CachedChildren.Cast<E>().Where(x=>ShellCommand(x,commandHash)));
+            var command=Only(panel.CachedChildren.Cast<E>().Where(x=>ShellText(x)!=null&&CommandHash(ShellText(x))==commandHash));
             if(command==null)return;
             f.reviewKey=Hash(f.stamp,commandHash,Id(active),Id(row),Id(panel),Id(command),Id(run),Id(skip),Name(run),Name(skip));
             f.allowOnce=run;
@@ -754,7 +783,7 @@ partial class CursorWindow {
         Require(f.stamp==r.expected,"窗口、会话或选项已变化，请重新核对。");
         if(r.op=="review"){
             Require(r.review!=null && !string.IsNullOrEmpty(f.reviewKey),"没有与命令完全匹配的审批。");
-            if(r.review.action=="inspect")return new {reviewKey=f.reviewKey};
+            if(r.review.action=="inspect")return new {reviewKey=f.reviewKey,agentCommand=f.agentCommand};
             Require(f.reviewKey==r.review.key && (r.review.action=="allowOnce"||r.review.action=="deny") &&
                 Valid(h.handle,h.pid)&&!IsIconic(h.handle),"审批已变化。");
             var button=r.review.action=="allowOnce"?f.allowOnce:f.skipOnce;

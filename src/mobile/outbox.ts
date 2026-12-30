@@ -24,7 +24,6 @@ export const scopeOf = (target: string, session: string) => JSON.stringify([targ
 export class Outbox {
   private lanes = new Map<string, Lane>();
   constructor(private store: MobileStore) {
-    store.db.exec("CREATE TABLE IF NOT EXISTS outbox(scope TEXT PRIMARY KEY, data TEXT NOT NULL)");
     for (const row of store.db.prepare("SELECT data FROM outbox").all()) {
       const lane: Lane = JSON.parse(String(row.data));
       // Crash between saving the task receipt and advancing the lane.

@@ -100,7 +100,7 @@ class CourierApp : Application() {
         val key = pin to message.getString("id")
         val result = CompletableDeferred<JSONObject>()
         check(key !in requests) { "请求正在进行" }
-        if (message.optString("type") == "cursorReview") {
+        if (message.optString("type") in setOf("cursorReview","codexReview")) {
             if (reviews.size >= 64) reviews.remove(reviews.first())
             reviews.add(key)
         }
@@ -331,8 +331,9 @@ class CourierApp : Application() {
             links[id]?.socket?.send(data.toString()) == true
         val turn = pcs[id]?.turns?.get(target)
         val approval = turn?.approval
-        if (data.optString("type") == "cursorReview") {
+        if (data.optString("type") in setOf("cursorReview","codexReview")) {
             val expected = ReviewTarget.current(pcs[id], target) ?: return false
+            if (expected.requestType != data.optString("type")) return false
             if (!visible || getSystemService(KeyguardManager::class.java).isDeviceLocked ||
                 (id to data.optString("id")) !in reviews || reading != Destination(id, target, expected.session) ||
                 data.optString("session") != expected.session || data.optString("turnId") != expected.turnId ||
@@ -600,7 +601,7 @@ class CourierApp : Application() {
                         if ("reading" in previous.features) msg.optJSONArray("rows")?.let { syncReading(id, it) }
                         return@post
                     }
-                    if (kind == "cursorReviewResult" || kind == "error" && (id to ticket) in reviews) {
+                    if (kind == "cursorReviewResult" || kind == "codexReviewResult" || kind == "error" && (id to ticket) in reviews) {
                         if (reviews.remove(id to ticket)) requests[id to ticket]?.complete(msg)
                         return@post
                     }

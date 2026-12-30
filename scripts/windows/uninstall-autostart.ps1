@@ -1,9 +1,9 @@
 $ErrorActionPreference = "Stop"
-$taskName = "Courier"
-$existing = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
-if (-not $existing) {
-  Write-Host "计划任务「$taskName」不存在。"
-  exit 0
+. (Join-Path $PSScriptRoot "autostart-common.ps1")
+$existing = Get-CourierLoginTask
+Set-CourierStartupLink
+Set-CourierLauncherTray $false
+if ($existing) {
+  Unregister-ScheduledTask -TaskName "Courier" -TaskPath "\" -Confirm:$false -ErrorAction Stop
 }
-Unregister-ScheduledTask -TaskName $taskName -Confirm:$false
-Write-Host "已移除计划任务「$taskName」。"
+Write-Host "Courier logon startup removed. Existing processes are unchanged."

@@ -50,7 +50,9 @@ export async function testTray(root: string) {
     const list = () => JSON.parse(execFileSync(process.execPath,[...args,"tray-list"],opts).toString());
     const created = list().devices[0].created;
     assert.ok(Number.isSafeInteger(created));
-    assert.deepEqual(list(),{devices:[{pin,label:"测试手机",created,cursorReview:false}],active:0});
+    assert.deepEqual(list(),{devices:[{pin,label:"测试手机",created,cursorReview:false,codexReview:false}],active:0});
+    execFileSync(process.execPath,[...args,"codex-review",pin,"on",String(created)],opts);
+    assert.ok(store.canReviewCodex(pin) && !store.canReviewCursor(pin));
     const review = (mode: string) => execFileSync(process.execPath,[...args,"cursor-review",pin,mode,String(created)],opts);
     assert.throws(() => store.setCursorReview(pin,true,created-1), /配对已变化/);
     assert.ok(!store.canReviewCursor(pin));
@@ -59,7 +61,7 @@ export async function testTray(root: string) {
     review("off");
     assert.ok(!store.canReviewCursor(pin));
     execFileSync(process.execPath,[...args,"revoke",pin],opts);
-    assert.ok(!store.authorized(pin));
+    assert.ok(!store.authorized(pin) && !store.canReviewCodex(pin));
     console.log("mobile: tray QR, cancel, confirmation, list and revoke passed");
   } finally { store.db.close(); }
 }

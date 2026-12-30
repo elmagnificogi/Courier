@@ -1,7 +1,7 @@
 import { z } from "zod";
 
 export interface UsageWindow {
-  bucket: "primary" | "secondary" | "plan" | "auto" | "autoComposer" | "api" | "other" | "grok";
+  bucket: "primary" | "secondary" | "plan" | "auto" | "autoComposer" | "api" | "other" | "grok" | "spacex";
   remaining: number;
   minutes?: number;
   resetsAt?: number;
@@ -32,21 +32,30 @@ export function codexUsage(raw: unknown, now = Date.now()): UsageWindow[] {
   return rows;
 }
 
+// Cursor can change the display titles independently of the client version.
+// Keep only known names on the wire, including the current pair of model pools.
+const cursorBuckets = new Map<string, UsageWindow["bucket"]>([
+  ["auto", "auto"], ["auto + composer", "autoComposer"], ["api", "api"], ["grok", "grok"],
+  ["spacex models", "spacex"], ["spacex 模型", "spacex"], ["spacex模型", "spacex"],
+  ["other models", "other"], ["其他模型", "other"], ["plan", "plan"], ["套餐", "plan"],
+  ["included usage", "plan"], ["weekly usage", "plan"], ["每周用量", "plan"]
+]);
+
 // Input must come from the usage status bar, never the transcript, model
 // context gauge, or request cost. Unsupported wording is deliberately ignored.
 export function cursorUsage(label: string): UsageWindow[] {
   if (!label || label.length > 200) return [];
   const rows: UsageWindow[] = [];
   for (const part of label.split(/[·•]/)) {
-    const text = part.trim().replace(/(^|[:：]\s*)(已使用|已用|剩余)\s*(\d+(?:\.\d+)?%)$/,
+    const text = part.trim().replace(/\s+/g, " ").replace(/(^|[:：]\s*)(已使用|已用|剩余)\s*(\d+(?:\.\d+)?%)$/,
       (_, start, kind, value) => start + value + (kind === "剩余" ? " remaining" : " used"));
-    const match = /^(?:(auto(?: \+ composer)?|api|other models|grok|plan|included usage|weekly usage|每周用量|其他模型|套餐)\s*[:：]\s*)?(\d{1,3}(?:\.\d{1,2})?)%\s+(used|remaining)$/i.exec(text);
+    const match = /^(?:([^:：]+)[:：]\s*)?(\d{1,3}(?:\.\d{1,2})?)%\s+(used|remaining)$/i.exec(text);
     const plan = /^(\d{1,3}(?:\.\d{1,2})?)% of (?:your )?(weekly |included |plan )?(?:usage|limit|plan) used$/i.exec(text);
-    if (!match && !plan) return [];
-    const name = match?.[1]?.toLowerCase();
+    if (!match && !plan) continue;
+    const name = match?.[1]?.trim().toLowerCase();
+    const bucket = name ? cursorBuckets.get(name) : "plan";
+    if (!bucket) continue;
     const n = Number(match?.[2] ?? plan?.[1]);
-    const bucket = name === "auto + composer" ? "autoComposer" : name === "auto" || name === "api" || name === "grok" ?
-      name : name === "other models" || name === "其他模型" ? "other" : "plan";
     if (n > 100 || rows.some(row => row.bucket === bucket)) return [];
     rows.push({ bucket, remaining: match?.[3]?.toLowerCase() === "remaining" ? n : 100 - n,
       ...(name === "weekly usage" || name === "每周用量" || plan?.[2]?.trim().toLowerCase() === "weekly" ? { minutes: 10080 } : {}) });

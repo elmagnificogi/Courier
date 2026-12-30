@@ -379,6 +379,24 @@ async function testLocalCodex() {
     { id: "private", question: "test", isSecret: true }
   ] } });
   assert.ok("error" in replies[2]!);
+  local.canReviewCommand = () => true;
+  for (const action of ["deny", "allowOnce"] as const) {
+    const id = randomUUID();
+    const params = {...ids, itemId:id,command:"git status",cwd:process.cwd(),kind:"command"};
+    rpc.onEvent!({method:"item/commandExecution/requestApproval", id, params});
+    const live = await local.view();
+    assert.ok(live.commandReview && live.codexApproval && !JSON.stringify(live).includes(params.command));
+    const expected = { ...live, id, at:Date.now(), status:"question" as const };
+    let commits = 0;
+    const check = (_digest:string,_key:string,commit:boolean) => { if (commit) commits++; };
+    assert.equal((await local.reviewTerminal(expected,"inspect",check)).command,params.command);
+    await assert.rejects(local.reviewTerminal({...expected,turnId:"stale"},action,check), /变化/);
+    await local.reviewTerminal(expected,action,check);
+    assert.equal(commits,1);
+    assert.deepEqual(replies.pop(),{id,result:{decision:action==="deny"?"decline":"accept"}});
+    await assert.rejects(local.reviewTerminal(expected,action,check),/变化/);
+  }
+  local.canReviewCommand = () => false;
   assert.equal(rejected, 1);
   assert.equal((await local.view()).question, "");
   rpc.onEvent!({ method: "turn/completed", params: { ...ids, turn: { ...turn, status: "completed",

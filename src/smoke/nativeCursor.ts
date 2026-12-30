@@ -59,9 +59,49 @@ async function testAgentDelivery() {
   const empty:CursorFrame={stamp:sha("blank"),tab:"Cursor Agents",tabId:"input",editorKey:"input",tabs:[],
     prompt:"",text:"",busy:false,stop:false,submit:false,freeform:false,question:"",choices:[],selected:[],
     hint:"",available:true,minimized:false};
+  for (const agentWindow of [true,false]) {
+    let reads=0;
+    const agent=new NativeCursor({...info,agentWindow}, async op=>{
+      assert.equal(op,"read");
+      reads++;
+      return {...empty,usageLabel:reads===1 ? "" : "SpaceX Models: 39% used · Other Models: 50% used",minimized:reads===3};
+    });
+    assert.deepEqual(await agent.usage(),[]);
+    const rows=[{bucket:"spacex",remaining:61},{bucket:"other",remaining:50}];
+    assert.deepEqual(await Promise.all([agent.usage(),agent.usage()]),[rows,rows]);
+    assert.equal(reads,2);
+    assert.deepEqual(await agent.usage(),[]);
+    agent.close();
+  }
   const first:CursorFrame={...empty,stamp:sha("first"),prompt:"你好",messageKey:"row-1",busy:true};
   const renamed:CursorFrame={...first,tab:"General greeting",tabId:"tab",editorKey:"other-input",
     tabs:[{key:"session",title:"General greeting",selected:true}],text:"你好。有什么我可以帮你的？",busy:false};
+  {
+    const key=sha("review"), command="git status";
+    let frame={...first, reviewKey:key};
+    let invoked=0;
+    const agent=new NativeCursor(info,async (op,expected,_i,_t,_p,review,verify)=>{
+      if(op==="read")return frame;
+      assert.equal(op,"review");
+      assert.equal(expected,frame.stamp);
+      if(review?.action==="inspect")return {...frame,agentCommand:command};
+      assert.equal(review?.commandHash,sha(command));
+      verify!();
+      invoked++;
+      return frame;
+    });
+    const v=await agent.view();
+    assert.ok(v.cursorApproval && !JSON.stringify(v).includes(command));
+    const task={...v,id:"agent-review",at:Date.now(),status:"question" as const};
+    assert.equal((await agent.reviewTerminal(task,"inspect",()=>{})).command,command);
+    frame={...first,reviewKey:sha("changed")};
+    await assert.rejects(agent.reviewTerminal(task,"allowOnce",()=>{}),/变化/);
+    assert.equal(invoked,0);
+    frame={...first,reviewKey:key};
+    await agent.reviewTerminal(task,"deny",()=>{});
+    assert.equal(invoked,1);
+    agent.close();
+  }
   await Promise.all(["first","repeated","unrelated"].map(async scenario=>{
     let frame=scenario==="repeated"?renamed:empty;
     let sends=0;

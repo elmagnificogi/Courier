@@ -45,7 +45,6 @@ export class NativeCursor {
   private closed = false;
   private formState = "";
   private ongoing: Promise<CursorFrame> | undefined;
-  private lastUsage?: { at: number; rows: ReturnType<typeof cursorUsage> };
   constructor(readonly info:WindowInfo, private readonly call:CursorCall, history?:CursorHistory,
     private readonly lastTask?:()=>Task | undefined) {
     // An Agents window can span multiple projects. Its title cannot identify
@@ -64,16 +63,15 @@ export class NativeCursor {
 
   private async inspect() {
     if (this.closed) throw new Error(stale);
-    this.ongoing ??= this.call("read").then(frame => {
-      this.lastUsage = { at: Date.now(), rows: cursorUsage(frame.usageLabel ?? "") };
-      return frame;
-    }).finally(()=>{this.ongoing=undefined;});
+    this.ongoing ??= this.call("read").finally(()=>{this.ongoing=undefined;});
     return this.ongoing;
   }
 
-  // Reuse the regular accessibility snapshot. Never focus, open or hover the IDE.
+  // A request can precede the first view or arrive while viewing history.
+  // Share an in-flight read, without focusing the window or changing the chat.
   async usage() {
-    return this.lastUsage && Date.now() - this.lastUsage.at < 15000 ? this.lastUsage.rows : [];
+    const frame = await this.inspect();
+    return this.closed || frame.minimized ? [] : cursorUsage(frame.usageLabel ?? "");
   }
 
   private async match(f:CursorFrame) {
@@ -114,6 +112,12 @@ export class NativeCursor {
     if (live && text && !text.endsWith(live)) {
       if (live.startsWith(text)) text=live;
       else if (turn?.stepsOnly && f.prompt) text += "\n\n" + live;
+    }
+    if (this.info.agentWindow && f.reviewKey && /^[a-f0-9]{64}$/.test(f.reviewKey) && f.messageKey &&
+        !f.question && !f.formState && !f.minimized && !turn) {
+      return { view:{...base, session, prompt, title:base.title, tabKey:activeTab(f), busy:true, cursorApproval:true,
+        question:"Cursor 终端命令待审批。", turnId:sha(JSON.stringify([target,f.tabId,f.messageKey])),
+        revision:sha(JSON.stringify(["agents",session,f.messageKey,f.reviewKey]))} };
     }
     const question=clean(f.question);
     const choices=f.choices.map(clean);
@@ -158,13 +162,27 @@ export class NativeCursor {
     if (this.pending) throw new Error("正在核对审批，请稍候。");
     const staleReview = "审批已变化，请重新核对。";
     const unsupported = "未匹配到当前审批的完整命令和按钮，请在 Cursor 核对。";
-    if (this.closed || this.info.agentWindow || this.archive || this.info.target !== task.target ||
-        !task.turnId || !task.cursorProject || task.cursorProject !== this.project) throw new Error(staleReview);
+    if (this.closed || this.archive || this.info.target !== task.target || !task.turnId) throw new Error(staleReview);
     this.pending = true;
     try {
       const frame = await this.call("read");
       const {view,turn} = await this.snapshot(frame);
-      if (!turn || this.closed || !activeTab(frame) || frame.formState || view.question || view.readOnly ||
+      if (this.info.agentWindow) {
+        if (this.closed || !frame.reviewKey || !view.cursorApproval || view.revision !== task.revision ||
+            view.session !== task.session || view.turnId !== task.turnId) throw new Error(staleReview);
+        const key = frame.reviewKey;
+        const inspect = await this.call("review",frame.stamp,undefined,undefined,undefined,{action:"inspect",commandHash:"",key});
+        const command = inspect.agentCommand;
+        if (inspect.reviewKey !== key || !command || command.length > 16000 || this.closed) throw new Error(unsupported);
+        const digest = sha(command);
+        const details = phoneReview({command,cwd:"Cursor Agents 未提供工作目录",digest});
+        if (!details || command !== details.command) throw new Error("命令包含敏感信息或无法完整显示，请在 Cursor 核对。");
+        guard(digest,key,false);
+        if (action !== "inspect") await this.call("review",frame.stamp,undefined,undefined,undefined,
+          {action,commandHash:digest,key}, () => { if(this.closed) throw new Error(staleReview); guard(digest,key,true); });
+        return details;
+      }
+      if (!task.cursorProject || task.cursorProject !== this.project || !turn || this.closed || !activeTab(frame) || frame.formState || view.question || view.readOnly ||
           !frame.available || view.session !== task.session || view.turnId !== task.turnId) throw new Error(staleReview);
       const details = cursorReviewDetails(task, turn);
       if (!details) throw new Error("当前审批不支持手机处理，请在 Cursor 核对。");

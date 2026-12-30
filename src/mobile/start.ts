@@ -4,6 +4,15 @@ import { version } from "../../package.json";
 import { logger } from "../logger";
 
 export function startMobile() {
+  const ready = () => {
+    if (process.env.COURIER_CHECK_START === "1" && process.connected && process.send) {
+      delete process.env.COURIER_CHECK_START;
+      process.send({ ready: version });
+    }
+  };
+  // A local tray update is also valid on IM-only installations. The watchdog
+  // still requires a healthy HTTP endpoint before accepting the new version.
+  if (config.bridgeBackendMode !== "cdp" || !existsSync("artifacts/mobile/enabled")) ready();
   if (config.bridgeBackendMode !== "cdp") return;
   let current: Awaited<ReturnType<typeof import("./server").serveMobile>> | undefined;
   let store: import("./store").MobileStore | undefined;
@@ -32,10 +41,7 @@ export function startMobile() {
     await current.paths.configure(valid ? host : "",port,relay);
     if (!valid) throw new Error("手机直连端口无效。");
     if (problem) throw problem;
-    if (process.env.COURIER_CHECK_START === "1" && process.connected && process.send) {
-      delete process.env.COURIER_CHECK_START;
-      process.send({ ready: version });
-    }
+    ready();
     lastError = "";
   };
   const check = () => {
