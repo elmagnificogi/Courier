@@ -155,6 +155,25 @@ internal fun visibleHistory(rows: List<PastTurn>, source: String, current: PastT
 
 internal data class HistoryCheck(val reply: PastTurn?, val archived: Boolean, val loading: Boolean, val reload: () -> Unit)
 
+// A synced task can be available before the first history response, including
+// on a phone upgraded from the older offline snapshot format. Use only known
+// predecessors. A duplicate prompt or a later receipt isn't proof of ordering.
+internal fun Turn.initialHistory(page: HistoryPage?, tasks: List<Task>): HistoryPage? {
+    if (session.isBlank() || historyOrigin.isNotEmpty() || turnId.isBlank() || startedAt <= 0 ||
+        target != "codex:local" && !cursorWindow) return page
+    if (page != null && (page.rows.any { it.id != turnId && it.hasContent() } ||
+            historyReply(page.source, page.rows.singleOrNull()) != null)) return page
+    val previous = tasks.asSequence().filter { t ->
+        t.target == target && t.session == session && t.status == "done" && !t.deliveryFailed &&
+            !t.codexApproval && !t.cursorApproval && t.turnId.isNotBlank() && t.turnId != turnId &&
+            t.at in 1L..startedAt && (t.text.isNotBlank() || t.images.isNotEmpty())
+    }.distinctBy { it.turnId }.take(6).map { t ->
+        val (steps, body) = splitAnswer(t.text)
+        PastTurn(t.id, t.startedAt, t.prompt, steps, body, t.at, t.images, t.steers)
+    }.toList()
+    return if (previous.isEmpty()) page else HistoryPage("tasks", previous, "")
+}
+
 @Composable
 private fun Steps(steps: String) {
     if (steps.isBlank()) return
@@ -190,9 +209,9 @@ internal fun TaskFallback(pc: Pc, ticket: String, target: String, session: Strin
 internal fun conversationHistory(app: CourierApp, pc: Pc, turn: Turn, task: Task?, arriving: Task?, prompt: String, sent: SentHistory?,
                      scroll: ScrollState, anchor: ConversationAnchor, ticket: String, consumed: () -> Unit, pause: () -> Unit): HistoryCheck {
     val pin = pc.endpoint.pin
-    val live = pc.live(turn.target) && turn.historyOrigin.isEmpty()
+    val live = pc.live(turn.target) && "history" in pc.features && turn.historyOrigin.isEmpty()
     val scope = rememberCoroutineScope()
-    val seed = remember { app.recentHistory.peek(turn.historyKey(pin)) }
+    val seed = remember { turn.initialHistory(app.recentHistory.peek(turn.historyKey(pin)), pc.tasks) }
     var rows by remember { mutableStateOf(seed?.rows.orEmpty().asReversed().filter { it.hasContent() }) }
     var cursor by remember { mutableStateOf(seed?.next.orEmpty()) }
     var more by remember { mutableStateOf(seed == null || cursor.isNotBlank()) }
@@ -240,6 +259,7 @@ internal fun conversationHistory(app: CourierApp, pc: Pc, turn: Turn, task: Task
                     return@launch
                 }
                 val recent = page.asReversed().filter { it.hasContent() }
+                if (initial && recent.isEmpty() && rows.isNotEmpty()) return@launch
                 // A transient task-only fallback has different IDs and cursors.
                 // It must never replace an already loaded native transcript.
                 if (origin == "tasks" && source.isNotBlank() && source != origin) return@launch

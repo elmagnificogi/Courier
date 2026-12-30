@@ -14,7 +14,7 @@ import javax.crypto.spec.GCMParameterSpec
 // An allowlist deliberately excludes endpoints, credentials, control revisions,
 // question choices and file attachments. Only a fresh view can authorize writes.
 internal object SnapshotCodec {
-    fun encode(pc: Pc, limit: Int, now: Long): ByteArray? {
+    fun encode(pc: Pc, limit: Int, now: Long, history: List<SavedHistory> = emptyList()): ByteArray? {
         val windows = JSONArray()
         val turns = JSONArray()
         val tasks = JSONArray()
@@ -26,13 +26,14 @@ internal object SnapshotCodec {
                     "question" to t.question, "choices" to JSONArray(),
                     "busy" to false, "stop" to false, "submit" to false, "readOnly" to true,
                     "cursorApproval" to t.cursorApproval, "codexApproval" to t.codexApproval,
-                    "images" to JSONArray(t.images), "turnId" to t.turnId, "startedAt" to t.startedAt, "finishedAt" to t.finishedAt, "projectKey" to t.projectKey))
+                    "images" to JSONArray(t.images), "turnId" to t.turnId, "startedAt" to t.startedAt, "finishedAt" to t.finishedAt,
+                    "workspace" to t.workspace, "projectKey" to t.projectKey))
             }
         }
         val root = obj("v" to 1, "savedAt" to now, "windows" to windows, "turns" to turns, "tasks" to tasks)
         var remaining = limit - root.toString().toByteArray().size - 64
         if (remaining < 0) return null
-        for (t in pc.tasks.sortedByDescending { it.unfinished }) {
+        fun addTask(t: Task) {
             val row = obj("id" to t.id, "target" to t.target, "session" to t.session, "title" to t.title,
                 "prompt" to t.prompt, "text" to (t.approval?.notice ?: t.text), "status" to t.status, "startedAt" to t.startedAt,
                 "at" to t.at, "seq" to t.seq, "turnId" to t.turnId, "images" to JSONArray(t.images),
@@ -41,24 +42,65 @@ internal object SnapshotCodec {
             if (t.cursorApproval) row.put("cursorApproval", true)
             if (t.codexApproval) row.put("codexApproval", true)
             val size = row.toString().toByteArray().size + 1
-            if (size > remaining) continue
+            if (size > remaining) return
             remaining -= size
             tasks.put(row)
         }
+        pc.tasks.filter { it.unfinished }.forEach(::addTask)
+        // Most recently used pages first. Save only display fields, never
+        // continuation tokens, protocol stamps or approval controls.
+        val pages = JSONArray()
+        for ((key, page, savedAt) in history) {
+            if (key.pin != pc.endpoint.pin || key.session.isBlank() || page.source !in setOf("codex", "cursor")) continue
+            val active = pc.turns[key.target]?.takeIf { it.historyKey(key.pin) == key }
+            val rows = JSONArray()
+            for (row in page.rows.take(6)) {
+                if (!row.hasContent() || row.id.isBlank()) continue
+                if (active != null && (active.approval != null || active.questionHidden) &&
+                    (active.turnId.isBlank() || row.id == active.turnId)) continue
+                rows.put(obj("id" to row.id, "at" to row.at, "finishedAt" to row.finishedAt,
+                    "prompt" to row.prompt, "text" to row.text, "steps" to row.steps, "images" to JSONArray(row.images)))
+            }
+            if (rows.length() == 0) continue
+            val item = obj("target" to key.target, "session" to key.session, "workspace" to key.workspace,
+                "source" to page.source, "savedAt" to savedAt, "rows" to rows)
+            val size = item.toString().toByteArray().size + 1
+            if (size > remaining) continue
+            remaining -= size
+            pages.put(item)
+            if (pages.length() == 12) break
+        }
+        if (pages.length() > 0) root.put("history", pages)
+        pc.tasks.filterNot { it.unfinished }.forEach(::addTask)
         // Truncated snapshots need full receipt replay.
         root.put("sequence", if (tasks.length() == pc.tasks.size && !pc.replaying) pc.sequence else 0)
         return root.toString().toByteArray()
     }
 
-    fun decode(pc: Pc, bytes: ByteArray, now: Long, days: Int): Pc {
+    fun decode(pc: Pc, bytes: ByteArray, now: Long, days: Int,
+               restoreHistory: (List<SavedHistory>) -> Unit = {}): Pc {
         val root = JSONObject(bytes.decodeToString())
         require(root.getInt("v") == 1 && now - root.getLong("savedAt") in 0L..days * 86400000L)
         val windows = root.getJSONArray("windows").mapRows {
             Window(it.getString("target"), it.getString("ide"), it.getString("title"), it.optBoolean("agentWindow"))
         }
         val turns = root.getJSONArray("turns").mapRows { Turn.read(it) }.associateBy { it.target }
-        return pc.disconnected(pc.status).copy(windows = windows, turns = turns, sequence = root.getLong("sequence"),
+        val restored = pc.disconnected(pc.status).copy(windows = windows, turns = turns, sequence = root.getLong("sequence"),
             tasks = retainTasks(root.getJSONArray("tasks").mapRows { Task.read(it) }))
+        val pages = root.optJSONArray("history")
+        if (pages != null) restoreHistory((0 until minOf(12, pages.length())).mapNotNull { index ->
+            runCatching {
+                val item = pages.getJSONObject(index)
+                val time = item.getLong("savedAt")
+                require(now - time in 0L..days * 86_400_000L)
+                val key = HistoryKey(pc.endpoint.pin, item.getString("target"), item.getString("session"), item.getString("workspace"))
+                require(key.session.isNotBlank() && item.getJSONArray("rows").length() in 1..6)
+                val page = readHistoryPage(key, item)
+                require(page.source == "codex" || page.source == "cursor")
+                SavedHistory(key, page.copy(next = "", stamps = emptyMap()), time)
+            }.getOrNull()
+        })
+        return restored
     }
 
     fun seal(bytes: ByteArray, key: SecretKey, pin: String): ByteArray {
@@ -97,17 +139,21 @@ internal class OfflineCache(private val app: CourierApp) {
         }
     }
 
-    fun restore(pc: Pc, done: (Pc?) -> Unit) {
+    fun restore(pc: Pc, done: (Pc?, List<SavedHistory>) -> Unit) {
         val settings = app.settings
         val version = epoch
         io.execute {
+            var history = emptyList<SavedHistory>()
             val stored = runCatching {
                 val data = file(pc.endpoint.pin)
                 if (!data.baseFile.exists() || data.baseFile.length() > settings.limit) null
                 else SnapshotCodec.decode(pc, SnapshotCodec.open(data.readFully(), key, pc.endpoint.pin),
-                    System.currentTimeMillis(), settings.cacheDays)
+                    System.currentTimeMillis(), settings.cacheDays) { history = it }
             }.onFailure { file(pc.endpoint.pin).delete() }.getOrNull()
-            main.post { done(stored.takeIf { version == epoch && app.settings.cacheEnabled }) }
+            main.post {
+                if (stored != null && version == epoch && app.settings.cacheEnabled) done(stored, history)
+                else done(null, emptyList())
+            }
         }
     }
 
@@ -118,9 +164,10 @@ internal class OfflineCache(private val app: CourierApp) {
             val settings = app.settings
             val pc = app.pcs[pin] ?: return@Runnable
             if (!settings.cacheEnabled || pc.replaying || pc.windows.isEmpty() && pc.tasks.isEmpty()) return@Runnable
+            val history = app.recentHistory.snapshot(pin)
             io.execute {
                 runCatching {
-                    val bytes = SnapshotCodec.encode(pc, settings.limit - 28, System.currentTimeMillis()) ?: return@execute
+                    val bytes = SnapshotCodec.encode(pc, settings.limit - 28, System.currentTimeMillis(), history) ?: return@execute
                     val sealed = SnapshotCodec.seal(bytes, key, pin)
                     directory.mkdirs()
                     val data = file(pin)

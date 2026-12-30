@@ -39,27 +39,74 @@ internal fun readHistoryPage(key: HistoryKey, msg: JSONObject, base: HistoryPage
     return HistoryPage(source, rows, msg.optString("next"), stamps)
 }
 
-// Confined to the app's main dispatcher. Only the newest page lives beyond
-// the screen. Neither the transcript nor its continuation cursor is persisted.
+internal data class SavedHistory(val key: HistoryKey, val page: HistoryPage, val savedAt: Long)
+
+// Confined to the app's main dispatcher. Freshness only controls revalidation,
+// never whether the phone can display a page while it waits for the computer.
 internal class RecentHistory(
     private val scope: CoroutineScope,
     private val now: () -> Long,
+    private val wallTime: () -> Long = System::currentTimeMillis,
+    private val retentionDays: () -> Int? = { null },
+    private val changed: (String) -> Unit = {},
     private val request: suspend (HistoryKey, JSONObject) -> JSONObject
 ) {
     private data class Head(val id: String, val prompt: String?, val busy: Boolean, val end: Long)
     private fun head(turn: Turn) = Head(turn.turnId, turn.historyScope(turn.prompt)?.second, turn.busy, turn.finishedAt)
-    private data class Entry(val page: HistoryPage, val head: Head, val time: Long)
+    private data class Entry(val page: HistoryPage, val head: Head?, val time: Long, val savedAt: Long)
     private data class Pending(val head: Head, val result: Deferred<HistoryPage>)
     private val pages = LinkedHashMap<HistoryKey, Entry>(16, 0.75f, true)
     private val pending = mutableMapOf<HistoryKey, Pending>()
 
+    private fun trim() {
+        retentionDays()?.let { days ->
+            val time = wallTime()
+            pages.entries.removeAll { time - it.value.savedAt !in 0L..days * 86_400_000L }
+        }
+        while (pages.size > 12 || pages.values.sumOf { it.page.weight } > 2_000_000)
+            pages.remove(pages.keys.first())
+    }
+
     private fun entry(key: HistoryKey): Entry? {
-        val time = now()
-        pages.entries.removeAll { time - it.value.time >= 10 * 60_000 }
+        trim()
         return pages[key]
     }
 
+    fun snapshot(pin: String): List<SavedHistory> {
+        trim()
+        return pages.filterKeys { it.pin == pin }.map { (key, entry) ->
+            SavedHistory(key, entry.page, entry.savedAt)
+        }.asReversed()
+    }
+
+    fun restore(pin: String, saved: List<SavedHistory>) {
+        for (item in saved.asReversed()) {
+            if (item.key.pin != pin || item.key in pages) continue
+            // Disk pages have no active reader, cursor or trusted sync state.
+            pages[item.key] = Entry(item.page, null, 0, item.savedAt)
+        }
+        trim()
+    }
+
     fun peek(key: HistoryKey) = entry(key)?.page
+
+    // Keep the final answer when the first page was read during streaming.
+    // The next refresh must get a fresh stamp for the completed row.
+    fun finish(pin: String, turn: Turn, task: Task?) {
+        val key = turn.historyKey(pin)
+        val cached = entry(key) ?: return
+        if (cached.page.source == "tasks" || turn.historyOrigin.isNotEmpty()) return
+        val final = turn.finishedRow(task) ?: return
+        val page = cached.page
+        if (page.rows.firstOrNull()?.id != final.id) return
+        val row = mergeRecent(page.rows.take(1), listOf(final)).single()
+        if (page.rows.first() == row) return
+        val updated = page.copy(rows = listOf(row) + page.rows.drop(1),
+            stamps = page.stamps.filterValues { it.id != row.id })
+        pages[key] = cached.copy(page = updated)
+        trim()
+        changed(pin)
+    }
 
     fun clear(pin: String? = null) {
         pages.keys.removeAll { pin == null || it.pin == pin }
@@ -96,9 +143,10 @@ internal class RecentHistory(
                 if (pending[key]?.result === job) {
                     // A temporary task-only fallback cannot supersede native history.
                     if (base != null && base.source != "tasks" && page.source == "tasks") return@async base
-                    pages[key] = Entry(page, head, now())
-                    while (pages.size > 12 || pages.values.sumOf { it.page.weight } > 2_000_000)
-                        pages.remove(pages.keys.first())
+                    if (base != null && base.rows.isNotEmpty() && page.rows.none { it.hasContent() }) return@async base
+                    pages[key] = Entry(page, head, now(), wallTime())
+                    trim()
+                    changed(key.pin)
                 }
                 page
             } finally {

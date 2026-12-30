@@ -50,7 +50,9 @@ class RecentHistoryTest {
         cache.latest("pc", turn.copy(turnId = "two"), true)
         assertEquals(3, count)
         now += 610_000
-        assertNull(cache.peek(key))
+        assertNotNull(cache.peek(key))
+        cache.latest("pc", turn.copy(turnId = "two"), true)
+        assertEquals(4, count)
     }
 
     @Test fun noMixingBetweenComputersWindowsWorkspacesOrSessions() = runBlocking {
@@ -105,5 +107,73 @@ class RecentHistoryTest {
         repeat(12) { cache.latest("pc", turn.copy(session = "s$it"), true) }
         assertNull(cache.peek(key))
         assertNotNull(cache.peek(key.copy(session = "s11")))
+    }
+
+    @Test fun offlineSnapshotIsImmediatelyReadableBeforeTheFirstSync() = runBlocking {
+        val pc = Pc(Endpoint("10.0.0.1", 8790, key.pin, "Lab"), windows = listOf(Window(turn.target, "codex", "demo")),
+            turns = mapOf(turn.target to turn), online = true, features = setOf("history"))
+        val original = readHistoryPage(key, page(row("one"), row("prior").put("stamp", stamp)))
+        val raw = SnapshotCodec.encode(pc, 4096, 1000, listOf(SavedHistory(key, original, 900)))!!
+        assertFalse(raw.decodeToString().contains(stamp))
+        assertFalse(raw.decodeToString().contains("older"))
+        val network = CompletableDeferred<JSONObject>()
+        val cache = RecentHistory(scope, { 10 }, wallTime = { 1001 }, retentionDays = { 1 }) { _, msg ->
+            assertEquals(0, msg.getJSONArray("known").length())
+            network.await()
+        }
+        val restored = SnapshotCodec.decode(Pc(pc.endpoint), raw, 1001, 1) { cache.restore(key.pin, it) }
+        assertFalse(restored.live(turn.target))
+        val current = restored.turns.getValue(turn.target)
+        assertTrue(current.readOnly)
+        assertEquals(key, current.historyKey(key.pin))
+        val refresh = async(start = CoroutineStart.UNDISPATCHED) { cache.latest(key.pin, turn, true) }
+        assertFalse(refresh.isCompleted)
+        assertEquals(listOf("one", "prior"), cache.peek(key)!!.rows.map { it.id })
+        network.complete(page(row("one"), row("prior", "更新后")))
+        assertEquals("更新后", refresh.await().rows.last().text)
+        assertEquals("更新后", cache.peek(key)!!.rows.last().text)
+    }
+
+    @Test fun offlinePagesRespectSizeExpiryPairingAndApprovalExclusions() {
+        val pc = Pc(Endpoint("10.0.0.1", 8790, "pc", "Lab"), windows = listOf(Window(turn.target, "codex", "demo")),
+            turns = mapOf(turn.target to turn.copy(codexApproval = true)))
+        val original = readHistoryPage(key, page(row("one", "hidden command"), row("prior")))
+        val saved = SavedHistory(key, original, 1000)
+        val raw = SnapshotCodec.encode(pc, 4096, 5000, listOf(saved,
+            saved.copy(key = key.copy(pin = "other", session = "wrong pc")),
+            saved.copy(page = readHistoryPage(key, page(row("large", "x".repeat(5000)))))))!!
+        assertTrue(raw.size <= 4096)
+        assertFalse(raw.decodeToString().contains("hidden command"))
+        assertFalse(raw.decodeToString().contains("wrong pc"))
+        var pages = emptyList<SavedHistory>()
+        SnapshotCodec.decode(pc, raw, 5001, 1) { pages = it }
+        assertEquals("prior", pages.single().page.rows.single().id)
+        SnapshotCodec.decode(pc, raw, 86_401_001L, 1) { pages = it }
+        assertTrue(pages.isEmpty())
+    }
+
+    @Test fun fallbackUsesOnlyCompletedPredecessorsInThisConversation() {
+        val t = turn.copy(startedAt = 500)
+        val ok = Task("receipt", t.target, t.session, "demo", t.prompt, "› 步骤\n\n结果", "done", 300,
+            startedAt = 200, turnId = "prior")
+        val records = listOf(ok.copy(session = "other"), ok.copy(target = "cursor:uia-x"), ok.copy(status = "failed"),
+            ok.copy(turnId = t.turnId), ok.copy(turnId = ""), ok.copy(at = 600), ok.copy(codexApproval = true))
+        assertNull(t.initialHistory(null, records))
+        val seed = t.initialHistory(null, records + ok + ok.copy(id = "duplicate"))!!
+        assertEquals("tasks", seed.source)
+        assertEquals("结果", seed.rows.single().text)
+        val native = readHistoryPage(key, page(row("one"), row("prior")))
+        assertSame(native, t.initialHistory(native, listOf(ok)))
+        val answer = readHistoryPage(key, page(row("one")))
+        assertSame(answer, t.copy(text = "").initialHistory(answer, listOf(ok)))
+        assertNull(t.copy(turnId = "").initialHistory(null, listOf(ok)))
+    }
+
+    @Test fun completedFrameUpdatesCachedPartialTextAndRemovesItsOldStamp() = runBlocking {
+        val cache = RecentHistory(scope, { 0 }) { _, _ -> page(row("one", "进行").put("stamp", stamp)) }
+        cache.latest(key.pin, turn.copy(busy = true), true)
+        cache.finish(key.pin, turn, null)
+        assertEquals(turn.text, cache.peek(key)!!.rows.single().text)
+        assertTrue(cache.peek(key)!!.stamps.isEmpty())
     }
 }

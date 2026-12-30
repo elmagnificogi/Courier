@@ -35,7 +35,9 @@ class CourierApp : Application() {
     private val saved by lazy { getSharedPreferences("computers", MODE_PRIVATE) }
     private val notifications by lazy { getSystemService(NotificationManager::class.java) }
     private val cache by lazy { OfflineCache(this) }
-    internal val recentHistory = RecentHistory(transferScope, SystemClock::elapsedRealtime) { key, message ->
+    internal val recentHistory = RecentHistory(transferScope, SystemClock::elapsedRealtime,
+        retentionDays = { settings.cacheDays.takeIf { settings.cacheEnabled } },
+        changed = { pin -> if (settings.cacheEnabled) cache.schedule(pin) }) { key, message ->
         fun current() = pcs[key.pin]?.let { pc ->
             val turn = pc.turns[key.target]
             pc.live(key.target) && turn?.session == key.session && turn.historyKey(key.pin) == key
@@ -206,10 +208,11 @@ class CourierApp : Application() {
         links[pc.pin] = link
         if (settings.cacheEnabled && token == null) {
             link.restoring = true
-            cache.restore(base) { cached ->
+            cache.restore(base) { cached, pages ->
                 if (links[pc.pin] === link) {
                     link.restoring = false
                     if (cached != null) {
+                        recentHistory.restore(pc.pin, pages)
                         val current = pcs.getValue(pc.pin)
                         pcs[pc.pin] = alias(cached.copy(mode = current.mode, clearedIssues = current.clearedIssues))
                     }
@@ -626,6 +629,7 @@ class CourierApp : Application() {
                             if (!previous.live(target) || old?.historySession != turn.historySession ||
                                 old.historyOrigin.isNotEmpty() && turn.historyOrigin.isEmpty()) preload(next, turn)
                             val task = next.activity(turn).task
+                            if (!turn.busy && turn.turnId.isNotBlank()) recentHistory.finish(id, turn, task)
                             val ticket = task?.id ?: turn.turnId.takeIf { it.isNotBlank() }?.let { "turn:$it" }.orEmpty()
                             val dest = Destination(id, target, turn.draftScope, ticket)
                             val approval = turn.approval

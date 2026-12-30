@@ -200,7 +200,7 @@ fun SettingsScreen(app: CourierApp, back: () -> Unit) {
                 }
             }
             SettingsGroup("离线阅读") {
-                Option("加密缓存", "在手机保留最近的任务与各窗口当前对话，重连前仅供阅读", settings.cacheEnabled) {
+                Option("加密缓存", "加密保存最近的会话历史、当前对话和任务记录，重启后先显示缓存，连接前仅供阅读", settings.cacheEnabled) {
                     app.updateSettings(settings.copy(cacheEnabled = it))
                 }
                 if (settings.cacheEnabled) Column(Modifier.padding(horizontal = 18.dp)) {

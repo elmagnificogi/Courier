@@ -644,7 +644,7 @@ fun Conversation(app: CourierApp, pc: Pc, target: String, back: () -> Unit, tick
                 verticalArrangement = Arrangement.spacedBy(14.dp, Alignment.Bottom)) {
                 if (!live && turn != null) Label("只读缓存")
                 val seeking = ticket.isNotBlank() && task?.id != ticket && ticket != "turn:" + turn?.turnId
-                val canLoad = turn != null && turn.session.isNotBlank() && "history" in pc.features
+                val canLoad = turn != null && turn.session.isNotBlank() && ("history" in pc.features || !live)
                 // Native history belongs to the session. A queue receipt or a new turn
                 // must not discard pages, selection, search or the reading position.
                 val history = if (turn != null && canLoad) key(turn.historyKey(id)) {
