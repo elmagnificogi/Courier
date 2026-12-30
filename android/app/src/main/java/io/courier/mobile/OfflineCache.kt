@@ -27,7 +27,8 @@ internal object SnapshotCodec {
                     "busy" to false, "stop" to false, "submit" to false, "readOnly" to true,
                     "cursorApproval" to t.cursorApproval, "codexApproval" to t.codexApproval,
                     "images" to JSONArray(t.images), "turnId" to t.turnId, "startedAt" to t.startedAt, "finishedAt" to t.finishedAt,
-                    "workspace" to t.workspace, "projectKey" to t.projectKey))
+                    "workspace" to t.workspace, "projectKey" to t.projectKey,
+                    "steers" to JSONArray(t.steers), "steerOffsets" to JSONArray(t.steerOffsets)))
             }
         }
         val root = obj("v" to 1, "savedAt" to now, "windows" to windows, "turns" to turns, "tasks" to tasks)
@@ -39,6 +40,8 @@ internal object SnapshotCodec {
                 "at" to t.at, "seq" to t.seq, "turnId" to t.turnId, "images" to JSONArray(t.images),
                 "artifacts" to JSONArray(t.artifacts.map { obj("name" to it.name, "size" to it.size, "at" to it.at, "key" to it.key) }))
             if (t.waitingForDesktop) row.put("waitingForDesktop", true)
+            if (t.steers.isNotEmpty() && t.approval == null)
+                row.put("steers", JSONArray(t.steers)).put("steerOffsets", JSONArray(t.steerOffsets))
             if (t.cursorApproval) row.put("cursorApproval", true)
             if (t.codexApproval) row.put("codexApproval", true)
             val size = row.toString().toByteArray().size + 1
@@ -59,7 +62,8 @@ internal object SnapshotCodec {
                 if (active != null && (active.approval != null || active.questionHidden) &&
                     (active.turnId.isBlank() || row.id == active.turnId)) continue
                 rows.put(obj("id" to row.id, "at" to row.at, "finishedAt" to row.finishedAt,
-                    "prompt" to row.prompt, "text" to row.text, "steps" to row.steps, "images" to JSONArray(row.images)))
+                    "prompt" to row.prompt, "text" to row.text, "steps" to row.steps, "images" to JSONArray(row.images),
+                    "steers" to JSONArray(row.steers), "steerOffsets" to JSONArray(row.steerOffsets)))
             }
             if (rows.length() == 0) continue
             val item = obj("target" to key.target, "session" to key.session, "workspace" to key.workspace,

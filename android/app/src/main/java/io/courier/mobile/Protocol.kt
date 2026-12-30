@@ -16,6 +16,10 @@ internal fun showNotice(text: String, inConversation: Boolean = false) =
         !(inConversation && text in intermediateAnswerNotices)
 
 internal fun String.isFingerprint() = matches(Regex("[0-9a-f]{64}"))
+internal fun JSONObject.steerTexts() = optJSONArray("steers")?.let { a -> List(a.length()) { a.getString(it) } }.orEmpty()
+internal fun JSONObject.steerPositions() = optJSONArray("steerOffsets")?.let { a ->
+    List(a.length()) { a.optInt(it, 0).coerceAtLeast(0) }
+}.orEmpty()
 fun pinOf(bytes: ByteArray) = MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
 fun <T> JSONArray.mapRows(read: (JSONObject) -> T) = List(length()) { read(getJSONObject(it)) }
 
@@ -120,7 +124,7 @@ data class Turn(val target: String, val title: String, val session: String, val 
     val steers: List<String> = emptyList(), val freeformGroups: List<Int> = emptyList(),
     val customAnswered: List<Int> = emptyList(), val freeformGroup: Int? = null,
     val cursorApproval: Boolean = false, val codexApproval: Boolean = false,
-    val tabKey: String = "", val historyOrigin: String = "") {
+    val tabKey: String = "", val historyOrigin: String = "", val steerOffsets: List<Int> = emptyList()) {
     internal val approval get() = Approval.of(cursorApproval, codexApproval)
     val draftScope get() = session.ifEmpty { projectKey }
     val cursorWindow get() = target.startsWith("cursor:uia-")
@@ -161,7 +165,7 @@ data class Turn(val target: String, val title: String, val session: String, val 
                 o.optBoolean("readOnly"), o.optBoolean("minimized"), o.optString("turnId"),
                 o.optLong("startedAt"), o.optLong("finishedAt"), o.optString("projectKey"), o.optString("state"), o.optString("workspace"), o.imageKeys(),
                 canSteer = if (o.has("canSteer")) o.optBoolean("canSteer") else null,
-                steers = o.optJSONArray("steers")?.let { a -> List(a.length()) { a.getString(it) } }.orEmpty(),
+                steers = o.steerTexts(), steerOffsets = o.steerPositions(),
                 freeformGroups = groups("freeformGroups"), customAnswered = groups("customAnswered"),
                 freeformGroup = o.optInt("freeformGroup").takeIf { it in 1..50 }, tabKey = o.optString("tabKey"))
         }
@@ -258,7 +262,8 @@ internal fun Turn.showHint(task: Task?) = questionHint.isNotBlank() &&
     !(task?.waitingForDesktop == true && task.text == questionHint)
 
 data class PendingJob(val id: String, val text: String)
-data class JobLane(val target: String, val session: String, val version: String, val items: List<PendingJob>, val title: String = "", val reason: String = "")
+data class JobLane(val target: String, val session: String, val version: String, val items: List<PendingJob>,
+                   val title: String = "", val reason: String = "", val heldSteer: String = "")
 data class Artifact(val key: String, val name: String, val size: Long, val at: Long)
 internal val issueStates = setOf("failed", "executionFailed", "unconfirmed", "interrupted")
 fun statusText(status: String) = when (status) {
@@ -312,7 +317,8 @@ data class Task(val id: String, val target: String, val session: String, val tit
     val text: String, val status: String, val at: Long, val startedAt: Long = at, val seq: Long = 0,
     val turnId: String = "", val revision: String = "", val artifacts: List<Artifact> = emptyList(),
     val images: List<String> = emptyList(), val steers: List<String> = emptyList(), private val desktopWait: Boolean = false,
-    val cursorApproval: Boolean = false, val codexApproval: Boolean = false, val deliveryFailed: Boolean = false) {
+    val cursorApproval: Boolean = false, val codexApproval: Boolean = false, val deliveryFailed: Boolean = false,
+    val steerOffsets: List<Int> = emptyList()) {
     internal val approval get() = if (status == "question") Approval.of(cursorApproval, codexApproval) else null
     val waitingForDesktop get() = desktopWait && status == "queued" && target.startsWith("cursor:uia-") && turnId.isEmpty()
     val noticeStatus get() = approval?.status ?: status
@@ -376,10 +382,11 @@ data class Task(val id: String, val target: String, val session: String, val tit
                 o.optLong("seq"), o.optString("turnId"), o.optString("revision"),
                 o.optJSONArray("artifacts")?.mapRows { Artifact(it.getString("key"), it.getString("name"),
                     it.getLong("size"), it.getLong("at")) }.orEmpty(), o.imageKeys(),
-                o.optJSONArray("steers")?.let { a -> List(a.length()) { a.getString(it) } }.orEmpty(),
+                o.steerTexts(),
                 // Older PCs set only awaitingReceipt while a native Cursor send is waiting for the desktop.
                 o.optBoolean("waitingForDesktop", o.optBoolean("awaitingReceipt")),
-                deliveryFailed = o.optString("failure") == "delivery" && o.optString("status") == "failed")
+                deliveryFailed = o.optString("failure") == "delivery" && o.optString("status") == "failed",
+                steerOffsets = o.steerPositions())
         }
     }
 }
@@ -419,7 +426,8 @@ data class Pc(val endpoint: Endpoint, val status: String = "正在连接", val o
             else copy(features = if (m.opt("enabled") == true) features + "cursorReview" else features - "cursorReview")
         "outbox" -> copy(lanes = m.getJSONArray("lanes").mapRows { row ->
             JobLane(row.getString("target"), row.getString("session"), row.getString("version"),
-                row.getJSONArray("items").mapRows { PendingJob(it.getString("id"), it.getString("text")) }, row.optString("title"), row.optString("reason"))
+                row.getJSONArray("items").mapRows { PendingJob(it.getString("id"), it.getString("text")) },
+                row.optString("title"), row.optString("reason"), row.optString("heldSteer"))
         })
         "maintenanceState" -> copy(maintenance = m.getString("text"))
         "routes" -> copy(endpoint = endpoint.withRoutes(m.getJSONObject("routes")))

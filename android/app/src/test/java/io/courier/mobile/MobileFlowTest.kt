@@ -272,6 +272,41 @@ class MobileFlowTest {
         assertFalse(pc.offersSteer(shared.copy(target = "cursor:uia-one")))
     }
 
+    @Test fun queuedSteerUsesOnlyTheSelectedItemAtTheCurrentStreamPosition() {
+        val turn = Turn("codex:local","project","s","rev","task","first",true,false,"",emptyList(),false,
+            turnId = "one", canSteer = true)
+        val job = PendingJob("two", "第二条")
+        val lane = JobLane(turn.target,turn.session,"v1",listOf(PendingJob("one","第一条"),job))
+        val pc = Pc(Endpoint("localhost",8790,"a".repeat(64),"PC"), online = true,
+            windows = listOf(Window(turn.target,"codex","Codex")), synced = setOf(turn.target),
+            turns = mapOf(turn.target to turn), features = setOf("outbox","steer","queueSteer"), lanes = listOf(lane))
+        val selected = QueueConfirmation(QueueAction.Steer,job,lane.version,turn.revision,turn.turnId)
+        fun request(current: Pc) = selected.steerCommand(current, turn.target, turn.session)
+        fun updated(t: Turn) = pc.copy(turns = mapOf(turn.target to t))
+        val command = request(updated(turn.copy(text = "first plus")))!!
+        assertEquals("queueSteer", command.getString("type"))
+        assertEquals("two", command.getString("item"))
+        assertEquals("one", command.getString("turnId"))
+        assertEquals("v1", command.getString("version"))
+        assertFalse(command.has("text"))
+        assertEquals(10, command.getInt("position"))
+        assertNull(request(pc.copy(features = pc.features - "queueSteer")))
+        assertNull(request(pc.copy(replaying = true)))
+        assertNull(request(pc.disconnected("offline")))
+        assertNull(request(pc.copy(lanes = listOf(lane.copy(version = "v2")))))
+        val paused = lane.copy(heldSteer = job.id)
+        assertNull(request(pc.copy(lanes = listOf(paused))))
+        assertFalse(pc.canQueue(turn, false, paused))
+        assertFalse(ComposerAction.Queue.enabled(Draft(text = "下一条"), turn, paused))
+        assertNull(pc.composerAction(turn.copy(canSteer = false), false, paused))
+        assertNull(request(pc.copy(lanes = listOf(lane.copy(items = listOf(job.copy(text = "修改")))))))
+        for (changed in listOf(turn.copy(session = "other"),turn.copy(revision = "new"),turn.copy(turnId = "two"),
+            turn.copy(canSteer = false),turn.copy(busy = false),turn.copy(readOnly = true),
+            turn.copy(codexApproval = true),turn.copy(question = "请选择"),turn.copy(questionHidden = true))) {
+            assertNull(request(updated(changed)))
+        }
+    }
+
     @Test fun queueDestructiveActionsStayBoundToTheSelectedJobAndVersion() {
         val first = PendingJob("one", "first")
         val second = PendingJob("two", "second")

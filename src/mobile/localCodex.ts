@@ -230,19 +230,32 @@ function turnPrompt(turn?: Turn) {
 
 // Desktop turns can have no Courier task. Surface their additional user messages
 // directly, excluding structured question replies already rendered by the form.
-function turnSteers(turn?: Turn) {
-  const extra = turn?.items.filter(i => i.type === "userMessage").slice(1) ?? [];
-  const rows: string[] = [];
-  let remaining = 48000;
-  for (const item of extra.reverse()) {
+function turnSteers(items: Item[], visible: Item[], length: number) {
+  const first = items.findIndex(i => i.type === "userMessage");
+  if (first < 0 || !items.some((i, index) => index > first && i.type === "userMessage")) return {};
+  const shown = new Set(visible);
+  const steers: string[] = [], steerOffsets: number[] = [];
+  // Count backwards over the visible, sanitized transcript. Both JS and
+  // Android use UTF-16 offsets. The front of long replies may be truncated.
+  let remaining = 48000, suffix = 0;
+  for (let index = items.length - 1; index > first; index--) {
+    const item = items[index]!;
+    if (item.type !== "userMessage") {
+      if (shown.has(item)) {
+        const part = itemText(item);
+        if (part) suffix += sanitize(part).length + 2;
+      }
+      continue;
+    }
     const raw = itemPrompt(item);
     if (!raw.trim() || displayPrompt(raw) !== raw) continue;
     const text = sanitize(raw).slice(0, 16000);
     if (text.length > remaining) break;
     remaining -= text.length;
-    rows.unshift(text);
+    steers.push(text);
+    steerOffsets.push(Math.max(0, length - suffix));
   }
-  return rows;
+  return steers.length ? { steers: steers.reverse(), steerOffsets: steerOffsets.reverse() } : {};
 }
 
 function unfinished(turn: Turn) {
@@ -398,9 +411,11 @@ export class LocalCodex {
     const rows = turns.map(turn => {
       const visible = turn.items.filter(i => !i.questions?.some(q => q.isSecret) && itemText(i));
       const last = visible.at(-1);
-      const final = last?.type === "agentMessage" && last.phase !== "commentary" ? visible.pop() : undefined;
-      return { ...historyRow(turn.id, timestamp(turn.startedAt ?? turn.completedAt), displayPrompt(turnPrompt(turn)),
-        final ? itemText(final) : "", visible.map(itemText).join("\n\n"), timestamp(turn.completedAt)),
+      const final = last?.type === "agentMessage" && last.phase !== "commentary" ? last : undefined;
+      const steps = final ? visible.slice(0, -1) : visible;
+      const row = historyRow(turn.id, timestamp(turn.startedAt ?? turn.completedAt), displayPrompt(turnPrompt(turn)),
+        final ? itemText(final) : "", steps.map(itemText).join("\n\n"), timestamp(turn.completedAt));
+      return { ...row, ...turnSteers(turn.items, visible, [row.steps, row.text].filter(Boolean).join("\n\n").length),
         ...this.store?.images.collect(session, turn.items) };
     });
     return { source: "codex", rows, next: page.nextCursor ?? "" };
@@ -446,18 +461,18 @@ export class LocalCodex {
     // Hold an unfinished async item until its question metadata arrives. A
     // finished turn can also contain plain notices without an item timestamp.
     const pending = !!turn && unfinished(turn);
-    const text = turn?.items.filter(i => !cards.has(i.id) &&
-      !(pending && i.type === "agentMessage" && i.delivery === "async" && i.completedAtMs === null))
-      .map(itemText).filter(Boolean).join("\n\n") ?? "";
+    const visible = turn?.items.filter(i => !cards.has(i.id) &&
+      !(pending && i.type === "agentMessage" && i.delivery === "async" && i.completedAtMs === null)) ?? [];
+    const text = visible.map(itemText).filter(Boolean).join("\n\n");
+    const display = sanitize(text).slice(-120000);
     const session = thread?.id ?? "";
     const project = !thread ? this.newProject : undefined;
     const workspace = project?.key ?? (!thread ? "project:" + sha(process.cwd()) :
       thread.cwd && isAbsolute(thread.cwd) ? "project:" + sha(thread.cwd) : "");
-    const steers = turnSteers(turn);
-    const view = { target, ...(steers.length ? { steers } : {}), ...this.store?.images.collect(session, turn?.items ?? []), turnId: turn?.id ?? "", startedAt: timestamp(turn?.startedAt), finishedAt: timestamp(turn?.completedAt),
+    const view = { target, ...turnSteers(turn?.items ?? [], visible, display.length), ...this.store?.images.collect(session, turn?.items ?? []), turnId: turn?.id ?? "", startedAt: timestamp(turn?.startedAt), finishedAt: timestamp(turn?.completedAt),
       ...(project ? { projectKey: project.key } : {}), ...(workspace ? { workspace } : {}),
       title: thread ? sanitize((thread.name || thread.preview || "本机会话").slice(0, 160)) :
-      "新任务 · " + (project?.label ?? basename(process.cwd())), session, prompt: sanitize(displayPrompt(prompt)).slice(0, 16000), text: sanitize(text).slice(-120000),
+      "新任务 · " + (project?.label ?? basename(process.cwd())), session, prompt: sanitize(displayPrompt(prompt)).slice(0, 16000), text: display,
       busy: pending, stop: false, stopped: !pending && turn?.status === "interrupted",
       failed: turn?.status === "failed", question: "", choices: [], submit: false,
       revision: sha(JSON.stringify([session, turn?.id, turn?.status, pending, prompt, text, project?.key])) };
@@ -615,7 +630,7 @@ export class LocalCodex {
 
   // A reader, even with the correct thread ID, cannot write to another
   // process's active turn. Never resume, enqueue or start a turn as a fallback.
-  async steer(session: string, turnId: string, text: string, id: string) {
+  async steer(session: string, turnId: string, text: string, id: string, beforeSend?: () => void) {
     const writer = this.writer;
     if (!writer || !this.active?.stop || this.active.session !== session || !turnId || this.turnId !== turnId)
       throw new Error("当前任务已变化，未追加。");
@@ -624,6 +639,7 @@ export class LocalCodex {
     if (this.asking || view.question || view.questionHidden || view.readOnly)
       throw new Error("请先处理当前提问。");
     if (this.steering) throw new Error("上一条追加指令仍在确认中。");
+    beforeSend?.();
     this.steering = true;
     try {
       const result = await writer.call<{turnId: string}>("turn/steer", {
@@ -717,6 +733,7 @@ export class LocalCodex {
       if (thread.cwd && isAbsolute(thread.cwd)) this.active.workspace = "project:" + sha(thread.cwd);
       delete this.active.images;
       delete this.active.steers;
+      delete this.active.steerOffsets;
       delete this.active.projectKey;
       onSelected?.(thread.id, this.active.title);
       this.turnId = "";

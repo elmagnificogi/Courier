@@ -118,9 +118,10 @@ export class SharedCodex {
     return !!await this.active(session, turn).catch(() => undefined);
   }
 
-  async steer(session: string, turn: string, text: string, id: string, permitted: () => boolean) {
+  async steer(session: string, turn: string, text: string, id: string, permitted: () => boolean, beforeSend?: () => void) {
     const client = await this.active(session, turn).catch(() => undefined);
     if (!client || !permitted()) throw new Error("会话已变化或共享服务不可用，未追加。");
+    beforeSend?.();
     // A timeout is ambiguous. Never retry, queue, resume, or start a different turn.
     const reply = await client.call<{turnId: string}>("turn/steer", {
       threadId: session, expectedTurnId: turn, clientUserMessageId: id,

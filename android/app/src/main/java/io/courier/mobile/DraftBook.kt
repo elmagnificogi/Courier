@@ -19,14 +19,14 @@ fun draftKey(pin: String, target: String, session: String) =
 
 data class Draft(val text: String = "", val revision: String = "", val ticket: String = "", val retry: Boolean = false,
                  val steer: Boolean = false, val sentAt: Long = 0, val previousTurn: String = "",
-                 val steerCount: Int = 0, val rejected: Boolean = false) {
+                 val steerCount: Int = 0, val rejected: Boolean = false, val steerPosition: Int = 0) {
     fun encoded() = obj("text" to text, "revision" to revision, "ticket" to ticket, "retry" to retry,
         "steer" to steer, "sentAt" to sentAt, "previousTurn" to previousTurn, "steerCount" to steerCount,
-        "rejected" to rejected).toString()
+        "rejected" to rejected, "steerPosition" to steerPosition).toString()
     companion object {
         fun decode(raw: String) = JSONObject(raw).run {
             Draft(getString("text"), getString("revision"), optString("ticket"), optBoolean("retry"), optBoolean("steer"),
-                optLong("sentAt"), optString("previousTurn"), optInt("steerCount"), optBoolean("rejected"))
+                optLong("sentAt"), optString("previousTurn"), optInt("steerCount"), optBoolean("rejected"), optInt("steerPosition"))
         }
     }
 }

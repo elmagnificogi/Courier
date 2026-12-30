@@ -176,4 +176,34 @@ class RecentHistoryTest {
         assertEquals(turn.text, cache.peek(key)!!.rows.single().text)
         assertTrue(cache.peek(key)!!.stamps.isEmpty())
     }
+
+    @Test fun reopeningKeepsVerifiedFinalParagraphsSeparateFromToolCommentary() = runBlocking {
+        val steps = "› 检查\n\n正在核对结果"
+        val answer = "已完成。\n\n第二段也属于最终结果。"
+        val entry = row("one", answer).put("steps", steps).put("stamp", stamp).put("finishedAt", 200)
+        val cache = RecentHistory(scope, { 0 }) { _, _ -> page(entry) }
+        val completed = turn.copy(text = joinAnswer(steps, answer), finishedAt = 200)
+        val original = cache.latest(key.pin, completed, true)
+        cache.finish(key.pin, completed, null)
+        val cached = cache.peek(key)!!
+        assertEquals(answer, cached.rows.single().text)
+        assertEquals(steps, cached.rows.single().steps)
+        assertEquals(original.stamps, cached.stamps)
+        cache.finish(key.pin, completed.copy(text = "› 检查\n\n新的结果"), null)
+        assertEquals("新的结果", cache.peek(key)!!.rows.single().text)
+    }
+
+    @Test fun onlyAnAmbiguousReceiptNeedsTheFirstHistoryResponse() {
+        val current = turn.copy(startedAt = 500)
+        val receipt = Task("receipt", current.target, current.session, "demo", "上一题",
+            "› 检查\n\n正在核对结果\n\n已完成。", "done", 200, turnId = "previous")
+        val row = current.initialHistory(null, listOf(receipt))!!.rows.single()
+        assertEquals("previous", row.provisionalTurnId)
+        assertTrue(row.awaitingSplit(current.target, true))
+        assertFalse(row.awaitingSplit(current.target, false))
+        assertFalse(row.awaitingSplit("cursor:uia-1", true))
+        assertFalse(row.copy(text = "已完成。").awaitingSplit(current.target, true))
+        assertFalse(row.copy(steps = "").awaitingSplit(current.target, true))
+        assertFalse(row.copy(provisionalTurnId = "").awaitingSplit(current.target, true))
+    }
 }

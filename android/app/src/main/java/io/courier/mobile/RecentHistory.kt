@@ -18,7 +18,8 @@ internal data class HistoryPage(
     val stamps: Map<String, PastTurn> = emptyMap()
 ) {
     val weight = rows.sumOf { row ->
-        row.id.length + row.prompt.length + row.text.length + row.steps.length + row.images.sumOf { it.length }
+        row.id.length + row.prompt.length + row.text.length + row.steps.length +
+            row.images.sumOf { it.length } + row.steers.sumOf { it.length }
     }
 }
 
@@ -31,7 +32,8 @@ internal fun readHistoryPage(key: HistoryKey, msg: JSONObject, base: HistoryPage
         val row = if (reuse.isNotBlank()) {
             checkNotNull(base?.takeIf { it.source == source }?.stamps?.get(reuse)) { "历史记录已变化，请重新读取。" }
         } else PastTurn(item.getString("id"), item.optLong("at"), item.getString("prompt"),
-            item.optString("steps"), item.getString("text"), item.optLong("finishedAt"), item.imageKeys())
+            item.optString("steps"), item.getString("text"), item.optLong("finishedAt"), item.imageKeys(),
+            item.steerTexts(), item.steerPositions())
         val stamp = reuse.ifEmpty { item.optString("stamp") }
         if (stamp.isFingerprint()) stamps[stamp] = row
         row
@@ -99,7 +101,7 @@ internal class RecentHistory(
         val final = turn.finishedRow(task) ?: return
         val page = cached.page
         if (page.rows.firstOrNull()?.id != final.id) return
-        val row = mergeRecent(page.rows.take(1), listOf(final)).single()
+        val row = mergeRecent(page.rows.take(1), listOf(final), fromLiveView = true).single()
         if (page.rows.first() == row) return
         val updated = page.copy(rows = listOf(row) + page.rows.drop(1),
             stamps = page.stamps.filterValues { it.id != row.id })

@@ -22,8 +22,8 @@ import java.security.MessageDigest
 import java.util.Base64
 import java.util.UUID
 
-internal fun CourierApp.downloading(pin: String, key: String) =
-    transfers.values.any { it.pin == pin && it.fileKey == key }
+internal fun Collection<TransferProgress>.downloadFor(pin: String, key: String) =
+    firstOrNull { it.pin == pin && it.fileKey == key }
 
 @Composable
 internal fun rememberDownload(app: CourierApp, pin: String, result: (String) -> Unit = {}): (Artifact) -> Unit {
@@ -38,7 +38,7 @@ internal fun rememberDownload(app: CourierApp, pin: String, result: (String) -> 
         }
     }
     return { file ->
-        if (pending == null && !app.downloading(pin, file.key)) {
+        if (pending == null && app.transfers.values.downloadFor(pin, file.key) == null) {
             result("")
             if (Build.VERSION.SDK_INT >= 29 && !app.settings.chooseDownloadLocation) {
                 app.startDownload(pin, file, null, result)
@@ -60,7 +60,7 @@ internal fun rememberDownload(app: CourierApp, pin: String, result: (String) -> 
 }
 
 private fun CourierApp.startDownload(pin: String, file: Artifact, destination: Uri?, result: (String) -> Unit) {
-    if (downloading(pin, file.key)) return
+    if (transfers.values.downloadFor(pin, file.key) != null) return
     if ("fileResume" !in pcs[pin]?.features.orEmpty() && transfers.values.any { it.pin == pin }) {
         note("请等待当前文件传输完成。")
         return

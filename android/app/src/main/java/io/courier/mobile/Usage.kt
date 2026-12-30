@@ -19,10 +19,8 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
-import java.util.UUID
 import kotlin.math.roundToInt
 
 internal data class UsageWindow(val label: String, val remaining: Double, val resetsAt: Long) {
@@ -68,28 +66,23 @@ internal fun usageWindows(message: JSONObject?, target: String, now: Long): List
 internal fun UsageStrip(app: CourierApp, pin: String, target: String) {
     val lifecycle = (LocalContext.current as? ComponentActivity)?.lifecycle ?: return
     val name = if (target == "codex:local") "Codex" else "Cursor"
-    var rows by remember { mutableStateOf(emptyList<UsageWindow>()) }
+    val cache = app.usageCache
+    var rows by remember(cache, pin, target) { mutableStateOf(cache.peek(pin, target).rows) }
     var details by remember { mutableStateOf(false) }
     var loading by remember { mutableStateOf(true) }
     var refresh by remember { mutableIntStateOf(0) }
-    LaunchedEffect(lifecycle, refresh) {
+    LaunchedEffect(lifecycle, cache, pin, target, refresh) {
+        var force = refresh > 0
         lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
             while (true) {
-                loading = true
-                rows = rows.filter { it.resetsAt == 0L || it.resetsAt > System.currentTimeMillis() }
-                val reply = try {
-                    withTimeoutOrNull(13000) {
-                        app.request(pin, obj("type" to "usage", "id" to UUID.randomUUID().toString(), "target" to target))
-                    }
-                } catch (_: Exception) {
-                    coroutineContext.ensureActive()
-                    null
-                }
-                val now = System.currentTimeMillis()
-                rows = usageWindows(reply, target, now)
-                loading = false
-                val reset = rows.filter { it.resetsAt > now }.minOfOrNull { it.resetsAt }
-                delay(if (reset == null) 60000L else (reset - now).coerceIn(1000L, 60000L))
+                val job = cache.refresh(pin, target, force)
+                force = false
+                val snapshot = cache.peek(pin, target)
+                rows = snapshot.rows
+                loading = job?.isActive == true
+                // A reset can occur while a slow refresh is still in flight.
+                if (job != null && job.isActive) withTimeoutOrNull(snapshot.expiresIn) { job.join() }
+                else delay(snapshot.refreshIn.coerceAtLeast(1L))
             }
         }
     }

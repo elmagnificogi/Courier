@@ -209,6 +209,20 @@ export async function testMobileFlow(root: string, pin: string, tls: { ca: strin
   };
   await local.sessions();
   await local.select("a");
+  const user = (id: string, text: string) => ({ id, type: "userMessage", text: "", content: [{ type: "text", text }] });
+  const reply = (id: string, text: string) => ({ id, type: "agentMessage", text });
+  turns.set("a", { id:"ordered", status:"inProgress", items: [
+    user("first", "go"), reply("r1", "开始🚀"), user("s1", "补充"), reply("r2", "继续"),
+    user("s2", "补充"), user("s3", "再看"), reply("r3", "结果")
+  ] });
+  const liveOrder = await local.view(true);
+  const archivedOrder = (await local.historyPage("a", "")).rows[0]!;
+  for (const order of [liveOrder, archivedOrder]) {
+    assert.deepEqual(order.steers, ["补充", "补充", "再看"]);
+    assert.deepEqual(order.steerOffsets, ["开始🚀".length, "开始🚀\n\n继续".length, "开始🚀\n\n继续".length]);
+  }
+  assert.equal(liveOrder.text, "开始🚀\n\n继续\n\n结果");
+  assert.equal(archivedOrder.steps, "开始🚀\n\n继续");
   const png = await sharp({ create: { width: 800, height: 400, channels: 3, background: "#07685e" } }).png().toBuffer();
   const output = { id: "image", type: "imageGeneration", status: "completed", result: png.toString("base64") };
   const imageKey = sha(png);
@@ -238,6 +252,7 @@ export async function testMobileFlow(root: string, pin: string, tls: { ca: strin
   const errors: string[] = [];
   const approvalNotices: string[] = [];
   const usageResults: object[] = [];
+  const outboxResults: string[] = [];
   const connectPrimary = () => new WebSocket(url, config).on("message", raw => {
     const msg = JSON.parse(raw.toString());
     if (msg.type === "usageResult") usageResults.push(msg);
@@ -245,6 +260,7 @@ export async function testMobileFlow(root: string, pin: string, tls: { ca: strin
     if (msg.type === "view") current = msg.view;
     if (msg.type === "receipt" && msg.accepted) receipts.push(msg.id);
     if (msg.type === "outbox") lane = msg.lanes[0];
+    if (msg.type === "outboxResult") outboxResults.push(msg.id);
     if (msg.type === "error") errors.push(msg.text);
   });
   let socket = connectPrimary();
@@ -293,7 +309,7 @@ export async function testMobileFlow(root: string, pin: string, tls: { ca: strin
     otherSocket.send(JSON.stringify({type:"switch",target,revision:other!.revision,key:"b"}));
     await wait(()=>other?.session==="b");
     assert.equal(store.selection(secondPin,target),"b");
-    assert.ok(features.includes("fileResume") && features.includes("queueActions"));
+    assert.ok(features.includes("fileResume") && features.includes("queueActions") && features.includes("queueSteer"));
     otherSocket.send(JSON.stringify(upload));
     await wait(()=>ack?.offset === 3);
     assert.ok(!service.idle());
@@ -376,12 +392,19 @@ export async function testMobileFlow(root: string, pin: string, tls: { ca: strin
     await wait(() => lane?.items.length === 1);
     const saved = new Outbox(store).get(target, "a")!;
     assert.equal(saved.items[0]?.text, "edited");
-    const steer = { id: randomUUID(), session: "a", turnId: runs[0]!.turnId, text: "补充说明" };
+    runs[0]!.writer.onEvent!({method:"item/agentMessage/delta",params:{
+      threadId:"a", turnId:runs[0]!.turnId, itemId:"reply", delta:"reply"
+    }});
+    await wait(() => current?.text === "reply");
+    // The phone saw "rep" when the user tapped. Two more characters
+    // arrived while that request was in flight.
+    const steer = { id: randomUUID(), session: "a", turnId: runs[0]!.turnId, text: "补充说明", position: 3 };
     send("steer", steer);
     await wait(() => receipts.includes(steer.id));
     assert.deepEqual(steers, [{threadId:"a", expectedTurnId:steer.turnId, clientUserMessageId:steer.id,
       input:[{type:"text",text:steer.text,text_elements:[]}]}]);
     assert.deepEqual(store.task(first)?.steers, [steer.text]);
+    assert.deepEqual(store.task(first)?.steerOffsets, [3]);
     assert.equal(store.task(first)?.prompt, "A");
     assert.equal(store.task(first)?.status, "running");
     assert.equal(store.task(steer.id),undefined);
@@ -424,6 +447,47 @@ export async function testMobileFlow(root: string, pin: string, tls: { ca: strin
     assert.ok(!readyForNext(saved, { ...idle, turnId: "other" }, { ...predecessor, status: "done" }));
     assert.throws(() => new Outbox(store).change(pin, current!, { op:"cancel", item:saved.items[0]!.id, version:"old" }), /变化/);
     assert.throws(() => new Outbox(store).change("another", current!, { op:"down", item:saved.items[0]!.id, version:saved.version }), /变化/);
+    // Reopen the queue after reconnect, on a separate command-rate window.
+    await new Promise<void>(resolve => { socket.once("close", resolve); socket.close(); });
+    const beforeReconnect = current;
+    const previousLane = lane;
+    socket = connectPrimary();
+    await wait(() => current !== beforeReconnect && current?.turnId === steer.turnId && !!current?.stop &&
+      lane !== previousLane && lane?.version === saved.version);
+    // Promote a non-head item. The original head must still start once when this turn finishes.
+    change("add", {text:"先补充这一条"});
+    await wait(() => lane?.items.length === 2);
+    const promote = { id:randomUUID(), session:"a", turnId:steer.turnId, version:lane!.version,
+      item:lane!.items[1]!.id, position:4 };
+    assert.throws(() => new Outbox(store).steerItem(secondPin, {target,...promote}), /变化/);
+    assert.throws(() => new Outbox(store).steerItem(pin, {target,...promote,version:saved.version}), /变化/);
+    send("queueSteer", promote);
+    await wait(() => outboxResults.includes(promote.id));
+    assert.deepEqual(lane!.items, saved.items);
+    assert.equal(new Outbox(store).get(target,"a")?.after,first);
+    assert.equal(steers.at(-1)?.input[0]?.text,"先补充这一条");
+    assert.equal(steers.at(-1)?.clientUserMessageId,promote.id);
+    assert.equal(store.task(promote.item),undefined);
+    assert.equal(runs.length,1);
+    send("queueSteer",promote);
+    await wait(() => errors.length === 1);
+    assert.match(errors.pop()!,/变化/);
+    assert.equal(steers.length,3);
+    // A lost or mismatched acknowledgement must not release the item to automatic drain.
+    change("add", {text:"mismatch"});
+    await wait(() => lane?.items.length === 2);
+    const uncertain = lane!.items[1]!.id;
+    send("queueSteer",{...promote,id:randomUUID(),version:lane!.version,item:uncertain});
+    await wait(() => errors.length === 1 && lane?.heldSteer === uncertain);
+    assert.match(errors.pop()!, /未确认/);
+    const held = new Outbox(store).get(target,"a")!;
+    assert.equal(held.heldSteer,uncertain);
+    assert.ok(!readyForNext(held,idle,{...predecessor,status:"done"}));
+    assert.match(queueReason(held), /第 2 项追加结果未确认/);
+    assert.throws(() => new Outbox(store).change(pin,idle,{op:"resume",version:held.version}),/未确认/);
+    change("cancel",{item:uncertain});
+    await wait(() => lane?.items.length === 1 && !lane.heldSteer);
+    assert.deepEqual(lane!.items,saved.items);
     send("switch", {key: "b"});
     await wait(() => current?.session === "b");
     const second = randomUUID();
@@ -434,7 +498,7 @@ export async function testMobileFlow(root: string, pin: string, tls: { ca: strin
     send("steer",{...steer,id:randomUUID()});
     await wait(() => errors.length === 1);
     assert.match(errors.pop()!,/无法追加/);
-    assert.equal(steers.length,2);
+    assert.equal(steers.length,4);
     send("control", {index: -1});
     await wait(() => interrupted.length === 1);
     assert.deepEqual(interrupted, ["b"]);
@@ -444,7 +508,8 @@ export async function testMobileFlow(root: string, pin: string, tls: { ca: strin
     assert.equal(runs[2]?.session, "a");
     assert.equal(runs[2]?.prompt, "edited");
     assert.equal(store.task(first)?.text, "reply0");
-    assert.deepEqual(store.task(first)?.steers, [steer.text]);
+    assert.deepEqual(store.task(first)?.steerOffsets, [3,4]);
+    assert.deepEqual(store.task(first)?.steers, [steer.text,"先补充这一条"]);
     assert.deepEqual(store.task(first)?.images, [imageKey]);
     assert.equal(current!.images, undefined);
     assert.equal(store.task(saved.items[0]!.id)?.images, undefined);
@@ -510,8 +575,12 @@ export async function testMobileFlow(root: string, pin: string, tls: { ca: strin
     let sharedCalls = 0;
     let sharedActive = true;
     reader.shared.canSteer = async (session, turn) => sharedActive && session === "b" && turn === desktop.id;
-    reader.shared.steer = async (session, turn, text, id, permitted) => {
+    let sharedRefuse = false;
+    reader.shared.steer = async (session, turn, text, id, permitted, beforeSend) => {
       assert.ok(permitted());
+      if (sharedRefuse) throw new Error("共享服务不可用，未追加。");
+      beforeSend?.();
+      if (text === "共享队列补充") return;
       assert.deepEqual({session,turnId:turn,text,id},more);
       sharedCalls++;
     };
@@ -530,19 +599,35 @@ export async function testMobileFlow(root: string, pin: string, tls: { ca: strin
     assert.equal(sharedCalls,1);
     assert.equal(store.task(more.id),undefined);
     assert.equal(runs.length,5);
+    change("add",{session:"b",text:"共享队列补充"});
+    await wait(() => lane?.session === "b" && lane.items.length === 1);
+    const sharedItem = {session:"b",turnId:desktop.id,version:lane!.version,item:lane!.items[0]!.id};
+    sharedRefuse = true;
+    send("queueSteer",{...sharedItem,id:randomUUID()});
+    await wait(() => errors.length === 1);
+    assert.match(errors.pop()!, /未追加/);
+    assert.equal(lane!.version,sharedItem.version);
+    assert.equal(lane!.heldSteer,undefined);
+    sharedRefuse = false;
+    const sharedTicket = randomUUID();
+    send("queueSteer",{...sharedItem,id:sharedTicket});
+    await wait(() => outboxResults.includes(sharedTicket) && !lane);
+    assert.equal(runs.length,5);
     // An approval may appear after the phone received an editable view.
     // A stale shared writer capability must not override the newer state.
     awaitingApproval = true;
     send("steer",{...more,id:randomUUID()});
     await wait(() => errors.length === 1);
     assert.match(errors.pop()!,/未追加|审批|会话已更新/);
-    send("switch", {key:"b"});
+    // The selection hasn't changed. Re-selecting with the pre-approval
+    // revision can race the periodic refresh and leave an unrelated error.
+    socket.send(JSON.stringify({type:"refresh"}));
     await wait(() => !!current?.codexApproval);
     assert.equal(current!.canSteer,false);
     assert.equal(sharedCalls,1);
     awaitingApproval = false;
     sharedActive = false;
-    send("switch", {key:"b"});
+    socket.send(JSON.stringify({type:"refresh"}));
     await wait(() => current?.turnId === desktop.id && !current.canSteer && !current.codexApproval);
     send("steer",{...more,id:randomUUID()});
     await wait(() => errors.length === 1);

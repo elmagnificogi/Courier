@@ -71,6 +71,40 @@ class WorkspaceTest {
         assertTrue(first.searchDesk("无此项目").isEmpty())
     }
 
+    @Test fun openSessionUsesTheExactDestinationEvenIfTitlesMatch() {
+        val d = Destination(pc.endpoint.pin, target, "old", "task")
+        val wrong = Session("different", "同名", "src", false)
+        val expected = Session("old", "同名", "src", false, projectKey = "project:original")
+        val ready = pc.copy(sessions = mapOf(target to listOf(wrong, expected)),
+            turns = mapOf(target to turn.copy(revision = "latest")))
+        val command = d.switchCommand(pc, ready)!!
+        assertEquals("switch", command.getString("type"))
+        assertEquals("old", command.getString("key"))
+        assertEquals("latest", command.getString("revision"))
+        assertEquals(target, command.getString("target"))
+        assertEquals("project:original", d.copy(session = "project:original").switchCommand(pc, ready)!!.getString("key"))
+        assertNull(d.switchKey(listOf(wrong)))
+        assertNull(d.copy(session = "").switchKey(listOf(wrong.copy(key = ""))))
+        assertNull(d.copy(session = "project:other").switchCommand(pc, ready))
+        assertNull(d.copy(session = "s").switchCommand(pc, ready))
+        assertNull(d.copy(pin = "b".repeat(64)).switchCommand(pc, ready))
+        assertNull(d.copy(target = "other").switchCommand(pc, ready))
+        assertNull(d.switchCommand(pc, ready.disconnected("离线")))
+        assertNull(d.switchCommand(pc, ready.copy(lastOnline = 123)))
+        assertNull(d.switchCommand(pc, ready.copy(turns = mapOf(target to turn.copy(session = "another")))))
+    }
+
+    @Test fun cursorHistoryStaysReadOnlyAndUnrelatedTabsAreNeverSelected() {
+        val d = Destination(pc.endpoint.pin, "cursor:uia-12", "old")
+        val rows = listOf(Session("tab", "同名", "", true), Session("history:old", "同名", "", false),
+            Session("live", "返回当前窗口", "", false))
+        assertEquals("history:old", d.switchKey(rows))
+        assertEquals("tab", d.copy(session = "tab").switchKey(rows))
+        assertNull(d.copy(session = "live").switchKey(rows))
+        assertNull(d.copy(session = "missing").switchKey(rows))
+        assertNull(d.copy(target = target).switchKey(rows))
+    }
+
     @Test fun filtersDistinguishWaitingFromRunningAndOffline() {
         val waiting = pc.copy(turns = mapOf(target to turn.copy(busy = true, question = "请选择")))
         val queued = Task("t", target, "s", "任务", "检查", "测试结果", "queued", 100)
@@ -84,6 +118,41 @@ class WorkspaceTest {
         assertEquals(1, offline.count(DeskFilter.Problems::accepts))
         assertFalse(offline.any(DeskFilter.Questions::accepts))
         assertTrue(queued.matchesSearch("电脑", "结果"))
+    }
+
+    @Test fun disconnectsAndRetriesKeepCachedRowsBehindOnlineConversations() {
+        val old = Task("t", target, "old", "项目旧记录", "检查", "完成", "done", 10)
+        val online = pc.copy(tasks = listOf(old), sessions = mapOf(target to
+            listOf(Session("search", "项目搜索结果", "", false))))
+        val second = pc.copy(endpoint = pc.endpoint.copy(pin = "b".repeat(64), name = "家里"),
+            turns = mapOf(target to turn.copy(title = "项目缓存", startedAt = 500, finishedAt = 600)),
+            tasks = listOf(old.copy(id = "new", session = "new", at = 900, status = "running")))
+        fun rows(other: Pc, query: String = "") =
+            listOf(other, online).flatMap { it.searchDesk(query) }.sortedWith(deskOrder)
+        val offline = second.disconnected("离线")
+        val sorted = rows(offline)
+        assertEquals(listOf("测试", "项目旧记录", "项目旧记录", "项目缓存", "家里"), sorted.map { it.title })
+        assertEquals(listOf(0L, 10L, 900L, 600L, 0L), sorted.map { it.at })
+        assertEquals("离线", sorted.single(DeskFilter.Problems::accepts).status)
+        assertEquals(sorted.map { it.dest }, rows(offline.disconnected("正在重试")).map { it.dest })
+        assertEquals(listOf("old", "search", "new", "s"), rows(offline, "项目").map { it.dest.session })
+        val empty = offline.copy(windows = emptyList(), turns = emptyMap(), tasks = emptyList())
+        assertEquals("家里", rows(empty).last().title)
+        assertEquals("家里", rows(empty.copy(online = true, firstSnapshot = true)).last().title)
+    }
+
+    @Test fun replayDoesNotPromoteCachedQuestionsOrRunningTasksBeforeSync() {
+        val other = pc.copy(endpoint = pc.endpoint.copy(pin = "b".repeat(64)), tasks = listOf(
+            Task("q", target, "q", "提问", "检查", "?", "question", 200),
+            Task("r", target, "r", "任务", "检查", "", "running", 100))).disconnected("离线")
+        val ready = other.update(obj("type" to "ready", "v" to 1, "name" to "公司",
+            "pin" to other.endpoint.pin, "features" to JSONArray().put("delta")))
+        fun sorted(host: Pc) = (dashboard(host) + dashboard(pc)).sortedWith(deskOrder)
+        assertEquals(pc.endpoint.pin, sorted(ready).first().dest.pin)
+        assertFalse(sorted(ready).any { DeskFilter.Questions.accepts(it) || DeskFilter.Running.accepts(it) })
+        val synced = ready.update(obj("type" to "synced", "seq" to 3, "ids" to JSONArray().put("r")))
+        assertEquals("r", sorted(synced).first().dest.session)
+        assertFalse(sorted(synced).any(DeskFilter.Questions::accepts))
     }
 
     @Test fun failedStartCannotBeRetriedInAnotherProjectByAccident() {

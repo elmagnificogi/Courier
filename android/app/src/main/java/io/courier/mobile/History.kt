@@ -15,7 +15,8 @@ import kotlinx.coroutines.*
 import java.util.UUID
 
 data class PastTurn(val id: String, val at: Long, val prompt: String, val steps: String, val text: String, val finishedAt: Long,
-    val images: List<String> = emptyList(), val steers: List<String> = emptyList())
+    val images: List<String> = emptyList(), val steers: List<String> = emptyList(), val steerOffsets: List<Int> = emptyList(),
+    val provisionalTurnId: String = "")
 
 // Cursor can publish the UIA tab hash while its transcript still describes
 // the previous prompt. Keep only the display history under the original ID.
@@ -39,6 +40,31 @@ internal fun Turn.historyScope(prompt: String) =
 internal fun Turn.additions(confirmed: Task?): List<String> =
     confirmed?.steers?.takeIf { it.size > steers.size } ?: steers
 
+internal fun additionOffsets(messages: List<String>, offsets: List<Int>, task: Task?): List<Int> = when {
+    task == null -> offsets
+    task.steers.size > messages.size -> task.steerOffsets
+    task.steers == messages && offsets.isEmpty() -> task.steerOffsets
+    else -> offsets
+}
+
+// Split only the displayed copy. Offsets point into the accumulated response,
+// not the last network delta. Equal offsets mean consecutive user messages.
+internal fun splitAtSteers(text: String, offsets: List<Int>): List<String> {
+    if (offsets.isEmpty()) return listOf(text)
+    return buildList {
+        var start = 0
+        for (offset in offsets) {
+            var end = offset.coerceIn(start, text.length)
+            if (end in 1 until text.length && text[end].isLowSurrogate() && text[end - 1].isHighSurrogate()) end++
+            add(text.substring(start, end))
+            start = end
+        }
+        add(text.substring(start))
+    }
+}
+
+internal fun joinAnswer(steps: String, text: String) = listOf(steps, text).filter { it.isNotEmpty() }.joinToString("\n\n")
+
 internal fun splitAnswer(answer: String): Pair<String, String> {
     val parts = answer.split("\n\n")
     val index = parts.indexOfLast { it.startsWith("› ") } + 1
@@ -55,7 +81,7 @@ internal fun Turn.finishedRow(task: Task?): PastTurn? {
     if (answer.isBlank() && images.isEmpty()) return null
     val (steps, body) = splitAnswer(answer)
     return PastTurn(turnId, startedAt, prompt.ifBlank { confirmed?.prompt.orEmpty() }, steps, body,
-        finishedAt, images, additions(confirmed))
+        finishedAt, images, additions(confirmed), additionOffsets(steers, steerOffsets, confirmed))
 }
 
 // A Cursor Agents window may only have task receipts. A response started on
@@ -68,7 +94,7 @@ internal fun Turn.beforeSend(draft: Draft, task: Task?): SentHistory? {
     val saved = task?.takeIf { !it.unfinished && it.matches(this) }
     val (steps, body) = splitAnswer(text)
     return SentHistory(draft, PastTurn(saved?.id ?: "visible:${draft.ticket}", startedAt, prompt, steps, body,
-        finishedAt, images, additions(saved)))
+        finishedAt, images, additions(saved), additionOffsets(steers, steerOffsets, saved)))
 }
 
 internal fun SentHistory.replaced(turn: Turn, task: Task?) =
@@ -95,7 +121,7 @@ internal fun SentHistory.mergePrevious(rows: List<PastTurn>): List<PastTurn> {
 // Both lists are oldest first. Overlapping rows retain their position, even
 // if the desktop is still writing the last turn. Do not lose a visible answer
 // or the user's follow-ups to a shorter snapshot of the same ID.
-internal fun mergeRecent(rows: List<PastTurn>, recent: List<PastTurn>): List<PastTurn> {
+internal fun mergeRecent(rows: List<PastTurn>, recent: List<PastTurn>, fromLiveView: Boolean = false): List<PastTurn> {
     if (recent.isEmpty()) return rows
     val result = rows.toMutableList()
     var insertAt = result.size
@@ -109,15 +135,21 @@ internal fun mergeRecent(rows: List<PastTurn>, recent: List<PastTurn>): List<Pas
         }
         insertAt = index
         val old = result[index]
+        // A live frame flattens commentary and final text. For an identical
+        // transcript keep the exact split already supplied by native history.
+        val keepSplit = fromLiveView && old.text.isNotBlank() && old.steps != row.steps &&
+            joinAnswer(old.steps, old.text) == joinAnswer(row.steps, row.text)
         result[index] = row.copy(
             prompt = row.prompt.ifBlank { old.prompt },
-            steps = row.steps.ifBlank { old.steps },
-            text = if (old.finishedAt > 0 && row.finishedAt == 0L && old.text.isNotBlank()) old.text
+            steps = if (keepSplit) old.steps else row.steps.ifBlank { old.steps },
+            text = if (keepSplit || old.finishedAt > 0 && row.finishedAt == 0L && old.text.isNotBlank()) old.text
                 else row.text.ifBlank { old.text },
             at = row.at.takeIf { it > 0 } ?: old.at,
             finishedAt = row.finishedAt.takeIf { it > 0 } ?: old.finishedAt,
             images = (row.images + old.images).distinct(),
-            steers = if (row.steers.size >= old.steers.size) row.steers else old.steers
+            steers = if (row.steers.size >= old.steers.size) row.steers else old.steers,
+            steerOffsets = if (row.steers.size < old.steers.size || row.steers == old.steers && row.steerOffsets.isEmpty())
+                old.steerOffsets else row.steerOffsets
         )
     }
     return result
@@ -155,6 +187,13 @@ internal fun visibleHistory(rows: List<PastTurn>, source: String, current: PastT
 
 internal data class HistoryCheck(val reply: PastTurn?, val archived: Boolean, val loading: Boolean, val reload: () -> Unit)
 
+// A receipt has no boundary between commentary after the last tool call
+// and a multi-paragraph final answer. Only defer that provisional body
+// during the first native read. Cached pages and offline content render immediately.
+internal fun PastTurn.awaitingSplit(target: String, readingFirstPage: Boolean) =
+    readingFirstPage && target == "codex:local" && provisionalTurnId.isNotEmpty() &&
+        steers.isEmpty() && images.isEmpty() && steps.isNotBlank() && text.contains("\n\n")
+
 // A synced task can be available before the first history response, including
 // on a phone upgraded from the older offline snapshot format. Use only known
 // predecessors. A duplicate prompt or a later receipt isn't proof of ordering.
@@ -169,7 +208,7 @@ internal fun Turn.initialHistory(page: HistoryPage?, tasks: List<Task>): History
             t.at in 1L..startedAt && (t.text.isNotBlank() || t.images.isNotEmpty())
     }.distinctBy { it.turnId }.take(6).map { t ->
         val (steps, body) = splitAnswer(t.text)
-        PastTurn(t.id, t.startedAt, t.prompt, steps, body, t.at, t.images, t.steers)
+        PastTurn(t.id, t.startedAt, t.prompt, steps, body, t.at, t.images, t.steers, t.steerOffsets, t.turnId)
     }.toList()
     return if (previous.isEmpty()) page else HistoryPage("tasks", previous, "")
 }
@@ -287,7 +326,7 @@ internal fun conversationHistory(app: CourierApp, pc: Pc, turn: Turn, task: Task
                 val merged = when {
                     source == origin -> (recent + rows).distinctBy { it.id }
                     source.isBlank() && origin == "tasks" -> previous?.mergePrevious(recent) ?: recent
-                    source.isBlank() -> mergeRecent(recent, rows)
+                    source.isBlank() -> mergeRecent(recent, rows, fromLiveView = true)
                     else -> recent
                 }
                 if (merged.size > rows.size && query.isNullOrBlank()) anchor.onPrepend()
@@ -318,7 +357,7 @@ internal fun conversationHistory(app: CourierApp, pc: Pc, turn: Turn, task: Task
     val finished = if (live && source != "tasks" && !turn.busy)
         remember(turn, task) { turn.finishedRow(task) } else null
     LaunchedEffect(finished) {
-        if (finished != null) rows = mergeRecent(rows, listOf(finished))
+        if (finished != null) rows = mergeRecent(rows, listOf(finished), fromLiveView = true)
     }
     LaunchedEffect(live, scroll) {
         snapshotFlow { scroll.value == 0 && scroll.maxValue > 0 && scroll.isScrollInProgress }
@@ -364,14 +403,12 @@ internal fun conversationHistory(app: CourierApp, pc: Pc, turn: Turn, task: Task
     val match = if (nativeId != null && source != "tasks") rows.find { it.id == nativeId }
         else requested?.let { findHistoryRow(rows, source, it) }
     var budget by remember(ticket) { mutableIntStateOf(12) }
-    var highlight by remember { mutableStateOf("") }
     val jump = remember { BringIntoViewRequester() }
     LaunchedEffect(ticket, match?.id, live, loading, cursor, pc.replaying, requested?.id, error) {
         if (ticket.isEmpty() || pc.replaying || loading) return@LaunchedEffect
         query = null
         if (match != null && match != current) {
             onPause()
-            highlight = match.id
             withFrameNanos { }
             jump.bringIntoView()
             consumed()
@@ -381,7 +418,6 @@ internal fun conversationHistory(app: CourierApp, pc: Pc, turn: Turn, task: Task
             loadPage()
         }
     }
-    LaunchedEffect(highlight) { if (highlight.isNotEmpty()) { delay(2200); highlight = "" } }
     if (ticket.isNotBlank() && !pc.replaying && !loading &&
         (!live || !canSeek || match == current && current != null ||
             match == null && (!more || error.isNotEmpty() || budget == 0))) {
@@ -415,29 +451,42 @@ internal fun conversationHistory(app: CourierApp, pc: Pc, turn: Turn, task: Task
             }
         }
     }
-    for (row in filtered) key(row.id) {
-        val focus = row.id == highlight
-        Column(Modifier.fillMaxWidth().readingMark(row.id).then(if (focus) Modifier.bringIntoViewRequester(jump).background(mint, rounded) else Modifier),
+    // The task receipt and the desktop history use different row IDs for
+    // the same turn. Keep the already measured bubble when the page arrives.
+    val readingFirstPage = live && seeded && (requestedHead == null || loading)
+    for (row in filtered) key(row.provisionalTurnId.ifEmpty { row.id }) {
+        val focus = row.id == match?.id
+        Column(Modifier.fillMaxWidth().readingMark(row.id).then(if (focus) Modifier.bringIntoViewRequester(jump) else Modifier),
             verticalArrangement = Arrangement.spacedBy(6.dp)) {
             if (row.prompt.isNotBlank()) OutgoingMessage(row.prompt, row.at)
             val attachment = attachments[row.id]
             val additions = attachment?.steers?.takeIf { it.size > row.steers.size } ?: row.steers
-            additions.forEach { OutgoingMessage(it, 0L) }
-            var collapsed by remember(reading?.collapse, focus) { mutableStateOf(reading?.collapse == true && !focus) }
+            var collapsed by remember(reading?.collapse) { mutableStateOf(reading?.collapse == true && !focus) }
+            if (focus && collapsed) SideEffect { collapsed = false }
+            val parts = remember(row, attachment?.steerOffsets, additions) {
+                val offsets = additionOffsets(row.steers, row.steerOffsets, attachment)
+                splitAtSteers(joinAnswer(row.steps, row.text), List(additions.size) { offsets.getOrNull(it) ?: 0 })
+            }
+            additions.forEachIndexed { index, message ->
+                if (!collapsed) EarlierReply(parts[index], false, row.id)
+                OutgoingMessage(message, 0L)
+            }
             val pictures = (row.images + attachment?.images.orEmpty() + attachment?.imageArtifacts().orEmpty()).distinct()
             if (row.steps.isNotBlank() || row.text.isNotBlank() || pictures.isNotEmpty()) {
                 if (collapsed || reading?.collapse == true)
                     TextButton({ collapsed = !collapsed }) { Text(if (collapsed) "展开此轮" else "折叠此轮") }
             }
             if (!collapsed) {
-                Steps(row.steps)
-                if (row.text.isNotBlank() || pictures.isNotEmpty()) Column(
+                val (steps, tail) = if (additions.isEmpty()) row.steps to row.text
+                    else splitAnswer(parts.last().removePrefix("\n\n"))
+                Steps(steps)
+                if (pictures.isNotEmpty() || tail.isNotBlank() && !row.awaitingSplit(turn.target, readingFirstPage)) Column(
                     Modifier.fillMaxWidth().background(Color.White, rounded).padding(16.dp)) {
                     Label("最终结果  " + messageTime(row.finishedAt), pine)
-                    if (row.text.isNotBlank() && row.text.length <= 4000) Body(row.text)
-                    else if (row.text.length > 4000) {
+                    if (tail.isNotBlank() && tail.length <= 4000) Body(tail)
+                    else if (tail.length > 4000) {
                         var expanded by remember { mutableStateOf(false) }
-                        Body(if (expanded) row.text else row.text.take(1000) + "…")
+                        Body(if (expanded) tail else tail.take(1000) + "…")
                         TextButton({ expanded = !expanded }) { Text(if (expanded) "收起" else "展开全文") }
                     }
                     ReplyImages(app, pc, pictures)

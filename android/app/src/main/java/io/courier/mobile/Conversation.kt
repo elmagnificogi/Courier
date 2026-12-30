@@ -1,6 +1,8 @@
 package io.courier.mobile
 
+import android.graphics.Picture
 import android.os.SystemClock
+import android.text.Spanned
 import android.view.ActionMode
 import android.view.Menu
 import android.view.MenuItem
@@ -38,6 +40,7 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.SecureFlagPolicy
 import io.noties.markwon.Markwon
 import io.noties.markwon.ext.tables.TablePlugin
+import io.noties.markwon.ext.tables.TableRowSpan
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.TimeoutCancellationException
@@ -131,6 +134,22 @@ private class CopyActions(private val selecting: (Boolean) -> Unit) : ActionMode
 
 private const val CHAT_TEXT_SIZE_SP = 16
 
+// Markwon learns cell heights on first draw. Give only the row spans
+// the actual line width before TextView lays out the paragraph.
+private class PendingTable(val content: Spanned, val rows: Array<out TableRowSpan>) {
+    private val picture = Picture()
+
+    fun measure(width: Int, paint: android.text.TextPaint) {
+        val canvas = picture.beginRecording(width, 1)
+        try {
+            for (row in rows) {
+                row.draw(canvas, content, content.getSpanStart(row), content.getSpanEnd(row),
+                    0f, 0, 0, 1, paint)
+            }
+        } finally { picture.endRecording() }
+    }
+}
+
 @Composable
 internal fun Body(text: String) {
     // Replacing a TextView's spans clears its selection. Hold the displayed
@@ -142,6 +161,32 @@ internal fun Body(text: String) {
     AndroidView(factory = { ctx -> object : TextView(ctx) {
         private var touching = false
         private var selecting = false
+        private var pendingTable: PendingTable? = null
+
+        fun render(value: String) {
+            pendingTable = null
+            if ('|' !in value) return markdown.setMarkdown(this, value)
+            val parsed = markdown.toMarkdown(value)
+            val rows = parsed.getSpans(0, parsed.length, TableRowSpan::class.java)
+            if (rows.isEmpty()) {
+                markdown.setParsedMarkdown(this, parsed)
+            } else {
+                pendingTable = PendingTable(parsed, rows)
+                requestLayout()
+            }
+        }
+
+        override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+            pendingTable?.let { table ->
+                pendingTable = null
+                val available = MeasureSpec.getSize(widthMeasureSpec) - paddingLeft - paddingRight
+                if (available > 0 && MeasureSpec.getMode(widthMeasureSpec) == MeasureSpec.EXACTLY) runCatching {
+                    table.measure(available, paint)
+                }
+                runCatching { markdown.setParsedMarkdown(this, table.content) }.onFailure { this.text = tag as? String }
+            }
+            super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+        }
 
         private fun holdText() {
             selectedBody = if (touching || selecting) tag as? String else null
@@ -177,7 +222,7 @@ internal fun Body(text: String) {
     } }, modifier = Modifier.fillMaxWidth(), update = { view ->
         if (view.tag != shown) {
             view.tag = shown
-            runCatching { markdown.setMarkdown(view, shown) }.onFailure { view.text = shown }
+            runCatching { view.render(shown) }.onFailure { view.text = shown }
         }
     })
     val blocks = remember(shown) { codeBlocks(shown) }
@@ -233,7 +278,14 @@ fun TaskCard(task: Task, computer: String, showOpen: Boolean = true, pc: Pc? = n
             receipt != null && !task.hasCodexAnswer() -> receipt
             else -> task.recordText().ifBlank { "等待回复…" }
         }
-        if (expanded) Body(body)
+        if (expanded && task.steers.isNotEmpty()) {
+            val chunks = splitAtSteers(body, List(task.steers.size) { task.steerOffsets.getOrNull(it) ?: 0 })
+            task.steers.forEachIndexed { index, steer ->
+                if (chunks[index].isNotBlank()) Body(chunks[index].removePrefix("\n\n"))
+                OutgoingMessage(steer, 0L)
+            }
+            if (chunks.last().isNotBlank()) Body(chunks.last().removePrefix("\n\n"))
+        } else if (expanded) Body(body)
         else SelectionContainer { Text(body, maxLines = 3, overflow = TextOverflow.Ellipsis, color = muted) }
         if (pc != null) key(task.id) {
             val app = LocalContext.current.applicationContext as CourierApp
@@ -436,6 +488,7 @@ fun Conversation(app: CourierApp, pc: Pc, target: String, back: () -> Unit, tick
     // A bare receipt (notably shared Steer) can precede both task and view.
     // Keep the local copy scoped to this conversation until either catches up.
     var sent by remember(draftId) { mutableStateOf(saved.takeIf { pending != null }) }
+    val phonePositions = remember(draftId, turn?.turnId) { mutableStateMapOf<Int, Pair<String, Int>>() }
     var sentHistory by remember(id, target, turn?.historySession) { mutableStateOf<SentHistory?>(null) }
     fun edit(value: String, revision: String = turn?.revision.orEmpty()) {
         app.drafts.put(draftId, Draft(value.take(16000), revision))
@@ -512,9 +565,10 @@ fun Conversation(app: CourierApp, pc: Pc, target: String, back: () -> Unit, tick
         if (steer) {
             if (primary?.allowsSteer != true || latest.turnId != turn.turnId) return
             message.put("session", turn.session).put("turnId", turn.turnId)
+            if ("steerPosition" in pc.features) message.put("position", turn.text.length)
         }
         val outgoing = source.copy(ticket = ticket, retry = false, rejected = false, steer = steer,
-            sentAt = System.currentTimeMillis(), previousTurn = turn.turnId,
+            sentAt = System.currentTimeMillis(), previousTurn = turn.turnId, steerPosition = if (steer) turn.text.length else 0,
             steerCount = if (steer) turn.additions(currentTask?.takeIf { it.turnId == turn.turnId }).size else 0)
         if (!app.drafts.put(draftId, outgoing, immediate = true)) {
             app.drafts.put(draftId, saved)
@@ -603,15 +657,18 @@ fun Conversation(app: CourierApp, pc: Pc, target: String, back: () -> Unit, tick
         val state = if (turn == null) Echo.Show else localSend?.echo(turn, task, additions)
         val echo = localSend?.takeIf { state == Echo.Show }
         LaunchedEffect(sent?.ticket, state, pending) {
-            if (pending == null && state == Echo.Settled) sent = null
+            if (pending == null && state == Echo.Settled) {
+                sent?.takeIf { it.steer && it.previousTurn == turn?.turnId }?.let { draft ->
+                    phonePositions[draft.steerCount] = draft.text.trim() to draft.steerPosition
+                }
+                sent = null
+            }
         }
         val liveAnswer = if (useTask) currentTask!!.text else turn?.text.orEmpty()
         val livePictures = if (useTask) currentTask!!.images + currentTask.imageArtifacts()
             else (turn?.images.orEmpty() + currentTask?.takeIf { it.turnId == turn?.turnId }?.images.orEmpty() +
                 currentTask?.imageArtifacts().orEmpty()).distinct()
         // Start at the newest message until a previously saved reading anchor is available.
-        var selectedMessage by remember(scroll) { mutableStateOf(false) }
-        LaunchedEffect(selectedMessage) { if (selectedMessage) { kotlinx.coroutines.delay(2200); selectedMessage = false } }
         val autoFollow = app.settings.followReplies
         val scope = rememberCoroutineScope()
         var follow by remember(scroll, autoFollow) { mutableStateOf(autoFollow) }
@@ -657,25 +714,55 @@ fun Conversation(app: CourierApp, pc: Pc, target: String, back: () -> Unit, tick
                 val pictures = if (recovered == null) livePictures else (livePictures + recovered.images).distinct()
                 if (seeking && !canLoad && !pc.replaying) TaskFallback(pc, ticket, target, turn?.draftScope, consumed)
                 if (!seeking && ticket.isNotBlank()) LaunchedEffect(ticket) {
-                    selectedMessage = true
                     scroll.scrollTo(scroll.maxValue)
                     consumed()
                 }
                 if (!archived && prompt.isNotBlank()) {
                     val at = turn?.startedAt?.takeIf { it > 0 && !useTask }
                         ?: currentTask?.takeIf { it.prompt.trim() == prompt.trim() }?.startedAt ?: 0
-                    Box(Modifier.fillMaxWidth().readingMark(turn?.turnId.orEmpty().ifBlank { currentTask?.id.orEmpty() }).then(if (selectedMessage) Modifier.background(mint, rounded) else Modifier)) {
+                    Box(Modifier.fillMaxWidth().readingMark(turn?.turnId.orEmpty().ifBlank { currentTask?.id.orEmpty() })) {
                         val sending = currentTask?.status == "sending" && live
                         OutgoingMessage(prompt, at, if (sending) "发送中" else "", spinning = sending)
                     }
                 }
-                if (!archived) additions.forEach { OutgoingMessage(it, 0L) }
-                if (!archived && (answer.isNotBlank() || pictures.isNotEmpty())) Column(Modifier.fillMaxWidth().background(Color.White, rounded).padding(16.dp)) {
+                val localBubble: @Composable (Draft) -> Unit = { message ->
+                    LocalMessage(message, pc, turn, accepted = pending == null, retry = {
+                        val latest = app.pcs[id]
+                        if (latest != null && turn != null && saved.canRetry(latest, turn)) submit(saved.ticket)
+                    }, restore = {
+                        if (app.drafts[draftId] == saved) {
+                            sent = null
+                            edit(draft, draftRevision)
+                        }
+                    })
+                }
+                val pendingSteer = echo?.takeIf { !archived && it.steer && it.previousTurn == turn?.turnId }
+                val positions = additionOffsets(turn?.steers.orEmpty(), turn?.steerOffsets.orEmpty(), confirmed)
+                val cuts = additions.mapIndexed { index, message ->
+                    // Keep the tap position until the PC supplies transcript positions.
+                    positions.getOrNull(index)
+                        ?: phonePositions[index]?.takeIf { it.first == message }?.second
+                        ?: sent?.takeIf { it.steer && it.steerCount == index && it.text.trim() == message }?.steerPosition
+                        ?: 0
+                } + listOfNotNull(pendingSteer?.steerPosition)
+                val parts = remember(answer, recovered, cuts) {
+                    val full = if (recovered != null && cuts.isNotEmpty()) joinAnswer(recovered.steps, answer) else answer
+                    splitAtSteers(full, cuts)
+                }
+                if (!archived) cuts.indices.forEach { index ->
+                    key(draftId, turn?.turnId, index) {
+                        EarlierReply(parts[index], replying, turn?.turnId.orEmpty())
+                        if (index < additions.size) OutgoingMessage(additions[index], 0L)
+                        else if (pendingSteer != null) localBubble(pendingSteer)
+                    }
+                }
+                val tail = if (cuts.isEmpty()) answer else parts.last().removePrefix("\n\n")
+                if (!archived && (tail.isNotBlank() || pictures.isNotEmpty())) Column(Modifier.fillMaxWidth().background(Color.White, rounded).padding(16.dp)) {
                     val split = when {
                         // Keep explanations interleaved with public step summaries visible while paused.
-                        approvalKind == Approval.Cursor -> "" to answer
-                        recovered != null -> recovered.steps to recovered.text
-                        else -> remember(answer) { splitAnswer(answer) }
+                        approvalKind == Approval.Cursor -> "" to tail
+                        recovered != null && cuts.isEmpty() -> recovered.steps to recovered.text
+                        else -> remember(tail) { splitAnswer(tail) }
                     }
                     if (split.first.isNotBlank()) {
                         key(draftId, turn?.turnId, prompt) {
@@ -698,7 +785,7 @@ fun Conversation(app: CourierApp, pc: Pc, target: String, back: () -> Unit, tick
                 } else if (live && replying && echo == null && currentTask?.status != "sending" &&
                     turn.question.isBlank() && turn.questionHint.isBlank()) {
                     Label("等待回复…")
-                } else if (live && history != null && echo == null && !useTask && (local || nativeCursor) &&
+                } else if (answer.isBlank() && live && history != null && echo == null && !useTask && (local || nativeCursor) &&
                     !turn.readOnly && !turn.questionHidden && turn.question.isBlank() && turn.questionHint.isBlank() &&
                     !running && prompt.isNotBlank() && turn.state !in setOf("failed", "stopped") &&
                     task?.status !in setOf("failed", "unconfirmed", "stopped", "executionFailed", "question")) {
@@ -740,15 +827,7 @@ fun Conversation(app: CourierApp, pc: Pc, target: String, back: () -> Unit, tick
                     ArtifactCards(app, pc, task)
                     TrackingAction(app, pc, task)
                 }
-                if (echo != null) LocalMessage(echo, pc, turn, accepted = pending == null, retry = {
-                    val latest = app.pcs[id]
-                    if (latest != null && turn != null && saved.canRetry(latest, turn)) submit(saved.ticket)
-                }, restore = {
-                    if (app.drafts[draftId] == saved) {
-                        sent = null
-                        edit(draft, draftRevision)
-                    }
-                })
+                if (echo != null && pendingSteer == null) localBubble(echo)
                 if (live && !turn.minimized && !turn.questionHidden && (!turn.readOnly || turn.session.isBlank()) &&
                     turn.question.isEmpty() && turn.showHint(task)) Label(turn.questionHint, pine)
                 if (live && turn.minimized && !approval) OutlinedButton({ action(-5) }) { Text("还原 Cursor 窗口") }
@@ -815,7 +894,8 @@ fun Conversation(app: CourierApp, pc: Pc, target: String, back: () -> Unit, tick
             }, Modifier.align(Alignment.BottomCenter).padding(6.dp)) { Text("回到最新") }
         }
         }
-        Transfers(app,id)
+        // Download progress and completion belong to the file, never to the composer.
+        Transfers(app, id) { _, _ -> false }
         if (commands && turn != null && canEdit) CommandBar(app,id,turn,::insert)
         if (issueKey != null && live && failedSend == null) {
             Column(Modifier.fillMaxWidth().background(Color(0xFFFFF2EA)).padding(horizontal = 16.dp, vertical = 8.dp)) {
@@ -948,6 +1028,19 @@ fun Conversation(app: CourierApp, pc: Pc, target: String, back: () -> Unit, tick
                 confirm = ""
             }, enabled = live) { Text(if (confirm == "stop") "停止任务" else "确认") }
         }, dismissButton = { TextButton({ confirm = "" }) { Text("取消") } })
+    }
+}
+
+@Composable
+internal fun EarlierReply(text: String, running: Boolean, turnId: String) {
+    if (text.isBlank()) return
+    Column(Modifier.fillMaxWidth().background(Color.White, rounded).padding(16.dp)) {
+        val (steps, body) = remember(text) { splitAnswer(text.removePrefix("\n\n")) }
+        if (steps.isNotBlank()) ExecutionSteps(steps, running, turnId)
+        if (body.isNotBlank()) {
+            Label("AI 回复", pine)
+            Body(body)
+        }
     }
 }
 

@@ -28,6 +28,7 @@ export interface Task {
   title: string;
   prompt: string;
   steers?: string[];
+  steerOffsets?: number[];
   text: string;
   status: TaskStatus;
   startedAt?: number;

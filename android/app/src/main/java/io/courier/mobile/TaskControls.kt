@@ -29,7 +29,7 @@ internal enum class ComposerAction(val label: String) {
         // Enqueue is confirmed separately against its original turn and lane.
         return when (this) {
             Choose -> Steer.enabled(draft, turn, lane) || Queue.enabled(draft, turn, lane)
-            Queue -> (lane?.items?.size ?: 0) < 20
+            Queue -> lane?.heldSteer.isNullOrEmpty() && (lane?.items?.size ?: 0) < 20
             else -> draft.revision == turn.revision
         }
     }
@@ -49,12 +49,12 @@ internal fun Pc.composerAction(turn: Turn?, idle: Boolean, lane: JobLane?): Comp
     idle && !turn.busy && turn.state != "running" && lane == null -> ComposerAction.Send
     offersSteer(turn) && (turn.canSteer ?: turn.stop) ->
         if ("outbox" in features && (lane?.items?.size ?: 0) < 20) ComposerAction.Choose else ComposerAction.Steer
-    "outbox" in features && turn.session.isNotBlank() -> ComposerAction.Queue
+    "outbox" in features && turn.session.isNotBlank() && lane?.heldSteer.isNullOrEmpty() -> ComposerAction.Queue
     else -> null
 }
 
 internal fun Pc.canQueue(turn: Turn, idle: Boolean, lane: JobLane?) =
-    composerAction(turn, idle, lane) in setOf(ComposerAction.Queue, ComposerAction.Choose)
+    lane?.heldSteer.isNullOrEmpty() && composerAction(turn, idle, lane) in setOf(ComposerAction.Queue, ComposerAction.Choose)
 
 internal data class SendChoice(val draft: Draft, val turnId: String, val version: String?, val offerSteer: Boolean) {
     fun matches(turn: Turn, lane: JobLane?, saved: Draft) =
@@ -69,13 +69,22 @@ internal data class SendChoice(val draft: Draft, val turnId: String, val version
 }
 
 internal enum class QueueAction(val label: String, val op: String) {
+    Steer("立即追加", "queueSteer"),
     Remove("移除", "cancel"), Skip("跳过首项", "skip"), Clear("清空队列", "clear"), Resume("继续执行", "resume")
 }
 
-internal data class QueueConfirmation(val action: QueueAction, val job: PendingJob, val version: String, val revision: String) {
+// The task list has no composer. It may only steer the same live, selected chat.
+internal fun Pc.queueSteerTurn(lane: JobLane?): Turn? {
+    if (lane == null || "queueSteer" !in features || replaying || lane.heldSteer.isNotEmpty()) return null
+    return turns[lane.target]?.takeIf { it.session == lane.session && offersSteer(it) && (it.canSteer ?: it.stop) }
+}
+
+internal data class QueueConfirmation(val action: QueueAction, val job: PendingJob, val version: String,
+                                      val revision: String, val turnId: String = "") {
     fun matches(lane: JobLane?, currentRevision: String): Boolean {
         if (lane == null || lane.version != version) return false
         return when (action) {
+            QueueAction.Steer -> job in lane.items && lane.heldSteer.isEmpty() && revision == currentRevision
             QueueAction.Remove -> job in lane.items
             QueueAction.Skip, QueueAction.Clear -> lane.items.firstOrNull() == job
             QueueAction.Resume -> lane.items.firstOrNull() == job && currentRevision == revision
@@ -83,8 +92,17 @@ internal data class QueueConfirmation(val action: QueueAction, val job: PendingJ
     }
 
     val itemId get() = when (action) {
-        QueueAction.Remove, QueueAction.Skip -> job.id
+        QueueAction.Remove, QueueAction.Skip, QueueAction.Steer -> job.id
         QueueAction.Clear, QueueAction.Resume -> null
+    }
+
+    fun steerCommand(pc: Pc, target: String, session: String): org.json.JSONObject? {
+        val lane = pc.lanes.find { it.target == target && it.session == session } ?: return null
+        val turn = pc.queueSteerTurn(lane) ?: return null
+        if (action != QueueAction.Steer || turnId != turn.turnId || !matches(lane, turn.revision)) return null
+        return obj("type" to action.op, "id" to UUID.randomUUID().toString(), "target" to target,
+            "session" to session, "turnId" to turnId, "revision" to revision, "version" to version,
+            "item" to job.id, "position" to turn.text.length.coerceAtMost(160000))
     }
 }
 
@@ -131,18 +149,27 @@ internal fun QueueControls(app: CourierApp, pc: Pc, turn: Turn?, lane: JobLane?,
     var value by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
     val jobs = lane?.items.orEmpty()
-    val canAdd = turn != null && turn.approval == null
-    fun change(op: String, item: String? = null, source: Draft? = null) {
+    val held = lane?.heldSteer.orEmpty()
+    val canAdd = turn != null && turn.approval == null && held.isEmpty()
+    fun change(op: String, item: String? = null, source: Draft? = null, promote: QueueConfirmation? = null) {
         if (busy) return
-        busy = true
-        val command = obj("type" to "outbox", "op" to op, "id" to UUID.randomUUID().toString(),
+        val command = if (promote != null) {
+            app.pcs[pin]?.let { promote.steerCommand(it, target, session) } ?: run {
+                app.note("会话或队列已变化，未追加。")
+                return
+            }
+        } else obj("type" to "outbox", "op" to op, "id" to UUID.randomUUID().toString(),
             "target" to target, "session" to session, "revision" to revisionNow,
             "version" to lane?.version.orEmpty(), "item" to item.orEmpty(), "text" to (source?.text ?: value).trim())
-        if (item.isNullOrEmpty()) command.remove("item")
-        if (op != "add" && op != "edit") command.remove("text")
+            .apply {
+                if (item.isNullOrEmpty()) remove("item")
+                if (op != "add" && op != "edit") remove("text")
+            }
+        busy = true
         scope.launch {
             try {
                 app.request(pin, command)
+                if (promote != null) open = false
                 if (source != null) {
                     if (app.drafts[draftId] == source) app.drafts.put(draftId, Draft(), immediate = true)
                     closeRequest()
@@ -155,7 +182,7 @@ internal fun QueueControls(app: CourierApp, pc: Pc, turn: Turn?, lane: JobLane?,
             } finally { busy = false }
         }
     }
-    if (request != null && turn != null && canAdd) {
+    if (request != null && turn != null && turn.approval == null) {
         val saved = app.drafts[draftId]
         val queueReady = pc.canQueue(turn, idle, lane) && request.matches(turn, lane, saved)
         val steerReady = steer != null && request.canSteer(turn, saved, pc.composerAction(turn, idle, lane))
@@ -167,6 +194,7 @@ internal fun QueueControls(app: CourierApp, pc: Pc, turn: Turn?, lane: JobLane?,
                     Text(request.draft.text, Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()))
                     when {
                         busy -> LinearProgressIndicator(Modifier.fillMaxWidth())
+                        held.isNotEmpty() -> Label("上一条追加结果待确认，已暂停排队。请返回队列核对。", rust)
                         !queueReady && !steerReady -> Label("会话或队列已变化，请返回核对。", rust)
                         !queueReady -> Label("队列已变化，仍可追加到当前任务。", rust)
                         request.offerSteer && !steerReady -> Label("当前任务暂时无法追加，排队后将在本轮结束后发送。", rust)
@@ -202,12 +230,16 @@ internal fun QueueControls(app: CourierApp, pc: Pc, turn: Turn?, lane: JobLane?,
         if (idle && jobs.isNotEmpty()) Text(lane?.reason.orEmpty().ifBlank { "核对后可继续" }, Modifier.weight(2f), color = muted, maxLines = 2)
     }
     if (!open) return
+    val steerTurn = pc.queueSteerTurn(lane)
     // Confirmation belongs to this opening of this exact queue. Reopening or
     // receiving a new version must never restore a previous selection.
     var confirm by remember(pin, target, session, lane?.version) { mutableStateOf<QueueConfirmation?>(null) }
     fun ask(action: QueueAction, job: PendingJob) {
-        if (!busy && editing == null && lane != null && job in jobs)
-            confirm = QueueConfirmation(action, job, lane.version, revisionNow)
+        if (busy || editing != null || lane == null || job !in jobs) return
+        confirm = if (action == QueueAction.Steer) {
+            val current = steerTurn ?: return
+            QueueConfirmation(action, job, lane.version, current.revision, current.turnId)
+        } else QueueConfirmation(action, job, lane.version, revisionNow)
     }
     fun close() {
         if (busy) return
@@ -220,13 +252,15 @@ internal fun QueueControls(app: CourierApp, pc: Pc, turn: Turn?, lane: JobLane?,
                     Text("待发送 · " + jobs.size, Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
                     if (jobs.isNotEmpty() && "queueActions" in pc.features) {
                         QueueMenu("队列操作", !busy && editing == null, lane?.version,
-                            listOf(QueueAction.Skip, QueueAction.Clear)) { ask(it, jobs.first()) }
+                            if (held.isEmpty()) listOf(QueueAction.Skip, QueueAction.Clear) else listOf(QueueAction.Clear)) { ask(it, jobs.first()) }
                     }
                     TextButton({ close() }, enabled = !busy) { Text("返回") }
                 }
                 Label(pc.endpoint.name + " · " + title, pine)
                 Label(lane?.reason.orEmpty().ifBlank { "电脑按顺序执行。前一项失败、停止或会话变化后暂停。" })
-                if (turn == null && jobs.isNotEmpty()) Label("可在原会话核对后继续执行。")
+                if (turn == null && jobs.isNotEmpty() && steerTurn == null && held.isEmpty()) Label("可在原会话核对后继续执行。")
+                if (turn != null && jobs.isNotEmpty() && pc.offersSteer(turn) && "queueSteer" !in pc.features)
+                    Label("更新电脑端 Courier 后，可将排队消息立即追加到当前任务。")
                 if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
                 if (editing != null) {
                     val item = editing.orEmpty()
@@ -250,13 +284,18 @@ internal fun QueueControls(app: CourierApp, pc: Pc, turn: Turn?, lane: JobLane?,
                     if (jobs.isEmpty()) item { Label("此会话没有待发送任务") }
                     itemsIndexed(jobs, key = { _, job -> job.id }) { index, job ->
                         Column(Modifier.fillMaxWidth().background(Color.White, rounded).padding(14.dp)) {
-                            Text("${index + 1}. " + job.text, maxLines = 5, overflow = TextOverflow.Ellipsis)
-                            val enabled = !busy && editing == null
+                            val enabled = !busy && editing == null && held.isEmpty()
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text("${index + 1}. " + job.text, Modifier.weight(1f), maxLines = 5, overflow = TextOverflow.Ellipsis)
+                                if (steerTurn != null) TextButton({ ask(QueueAction.Steer, job) }, enabled = enabled) {
+                                    Text("立即追加")
+                                }
+                            }
                             Row(Modifier.horizontalScroll(rememberScrollState())) {
                                 TextButton({ change("up", job.id) }, enabled = enabled && index > 0) { Text("上移") }
                                 TextButton({ change("down", job.id) }, enabled = enabled && index < jobs.lastIndex) { Text("下移") }
                                 TextButton({ editing = job.id; value = job.text }, enabled = enabled) { Text("修改") }
-                                QueueMenu("第 ${index + 1} 项操作", enabled, lane?.version,
+                                QueueMenu("第 ${index + 1} 项操作", enabled || (held == job.id && !busy && editing == null), lane?.version,
                                     listOf(QueueAction.Remove)) { ask(it, job) }
                             }
                         }
@@ -268,14 +307,22 @@ internal fun QueueControls(app: CourierApp, pc: Pc, turn: Turn?, lane: JobLane?,
     val selected = confirm ?: return
     AlertDialog(onDismissRequest = { confirm = null },
         title = { Text(when (selected.action) {
+            QueueAction.Steer -> "追加到当前任务？"
             QueueAction.Clear -> "清空全部 ${jobs.size} 条待发送任务？"
             QueueAction.Skip -> "跳过首项并保留其余任务？"
             QueueAction.Resume -> "在当前会话继续执行队列？"
             QueueAction.Remove -> "移除待发送任务？"
         }) },
-        text = { Text(title + "\n" + selected.job.text.take(220)) },
+        text = {
+            if (selected.action == QueueAction.Steer) Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Label(pc.endpoint.name + " · " + title, pine)
+                Text(selected.job.text, Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()))
+                Label("追加成功后，这条消息会从队列移除，其他消息顺序不变。")
+            } else Text(title + "\n" + selected.job.text.take(220))
+        },
         confirmButton = { TextButton({
-            if (!selected.matches(lane, revisionNow)) app.note("队列或会话已变化，请重新核对。")
+            if (selected.action == QueueAction.Steer) change(selected.action.op, promote = selected)
+            else if (!selected.matches(lane, revisionNow)) app.note("队列或会话已变化，请重新核对。")
             else change(selected.action.op, selected.itemId)
             confirm = null
         }, enabled = !busy) { Text(selected.action.label) } },

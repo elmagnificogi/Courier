@@ -7,6 +7,8 @@ export interface Pending { id: string; text: string }
 export interface Lane {
   target: string; session: string; owner: string; version: string; title: string;
   after: string; turn: string; revision: string; items: Pending[];
+  // Persisted before dispatch. A lost reply or crash must not turn a steer into a new task.
+  heldSteer?: string;
 }
 export interface Edit {
   op: "add" | "edit" | "up" | "down" | "cancel" | "resume" | "clear" | "skip";
@@ -48,12 +50,36 @@ export class Outbox {
   started(lane: Lane, id: string) {
     this.put({ ...lane, after: id, turn: "", revision: "", items: lane.items.slice(1) });
   }
+  steerItem(owner: string, request: { target: string; session: string; version: string; item: string }) {
+    const lane = this.get(request.target, request.session);
+    if (!lane || lane.owner !== owner || lane.version !== request.version)
+      throw new Error("队列已变化或属于另一台手机，请刷新。");
+    if (lane.heldSteer) throw new Error(steerHoldReason(lane));
+    const item = lane.items.find(entry => entry.id === request.item);
+    if (!item) throw new Error("任务已开始或已移除。");
+    return { lane, item };
+  }
+  holdSteer(lane: Lane, item: Pending) {
+    if (lane !== this.get(lane.target, lane.session) || lane.heldSteer || !lane.items.includes(item))
+      throw new Error("队列已变化，未追加。");
+    const held = { ...lane, heldSteer: item.id };
+    this.put(held);
+    return held;
+  }
+  finishSteer(held: Lane) {
+    if (!held.heldSteer || this.get(held.target, held.session) !== held) return;
+    const { heldSteer, ...lane } = held;
+    // Do not advance the anchor: the remaining jobs still follow the same running turn.
+    this.put({ ...lane, items: held.items.filter(item => item.id !== heldSteer) });
+  }
   change(owner: string, view: Pick<View, "target" | "session" | "title" | "revision" | "turnId" | "readOnly" | "busy" | "question">, edit: Edit, active?: Task) {
     const { target, session } = view;
     if (!session || view.readOnly) throw new Error("请先打开可操作的原会话。");
     const previous = this.get(target, session);
     if ((previous && previous.owner !== owner) || (previous?.version ?? "") !== edit.version)
       throw new Error("队列已变化或属于另一台手机，请刷新。");
+    if (previous?.heldSteer && edit.op !== "clear" &&
+        !(edit.op === "cancel" && edit.item === previous.heldSteer)) throw new Error(steerHoldReason(previous));
     const items = previous?.items.slice() ?? [];
     const index = items.findIndex(item => item.id === edit.item);
     if (edit.op === "add" || edit.op === "edit") {
@@ -85,8 +111,13 @@ export class Outbox {
   }
 }
 
+export function steerHoldReason(lane: Lane) {
+  const index = lane.items.findIndex(item => item.id === lane.heldSteer);
+  return `第 ${index + 1} 项追加结果未确认，队列已暂停。请核对原会话，移除该项后其余任务才会继续。`;
+}
+
 export function readyForNext(lane: Lane, view: View, previous?: Task) {
-  if (view.busy || view.question || view.questionHidden || view.readOnly ||
+  if (lane.heldSteer || view.busy || view.question || view.questionHidden || view.readOnly ||
       view.target !== lane.target || view.session !== lane.session) return false;
   if (!lane.after && lane.revision) return lane.revision === view.revision;
   if (view.failed || view.stopped) return false;
@@ -98,6 +129,7 @@ export function readyForNext(lane: Lane, view: View, previous?: Task) {
 }
 
 export function queueReason(lane: Lane, previous?: Task, view?: View): string {
+  if (lane.heldSteer) return steerHoldReason(lane);
   if (lane.after) {
     if (!previous) return "上一项记录已过期";
     switch (previous.status) {

@@ -19,6 +19,8 @@ import java.util.UUID
 import org.json.JSONObject
 import java.util.concurrent.Executors
 
+private const val PAUSED_STATUS = "离线 · 自动重连已暂停"
+
 class CourierApp : Application() {
     internal val transferScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.Main.immediate)
     internal val importing = mutableStateMapOf<String, Boolean>()
@@ -35,6 +37,7 @@ class CourierApp : Application() {
     private val saved by lazy { getSharedPreferences("computers", MODE_PRIVATE) }
     private val notifications by lazy { getSystemService(NotificationManager::class.java) }
     private val cache by lazy { OfflineCache(this) }
+    internal val usageCache = UsageCache(transferScope, request = ::request)
     internal val recentHistory = RecentHistory(transferScope, SystemClock::elapsedRealtime,
         retentionDays = { settings.cacheDays.takeIf { settings.cacheEnabled } },
         changed = { pin -> if (settings.cacheEnabled) cache.schedule(pin) }) { key, message ->
@@ -47,8 +50,11 @@ class CourierApp : Application() {
     }
 
     private fun preload(pc: Pc, turn: Turn) {
-        if (!visible || "history" !in pc.features || !pc.live(turn.target) ||
-            turn.session.isBlank() || turn.historyOrigin.isNotEmpty() || turn.minimized) return
+        if (!visible || !pc.live(turn.target)) return
+        if (turn.target == "codex:local" && "usage" in pc.features) {
+            usageCache.refresh(pc.endpoint.pin, turn.target)
+        }
+        if ("history" !in pc.features || turn.session.isBlank() || turn.historyOrigin.isNotEmpty() || turn.minimized) return
         // Avoid fetching every open editor on computers with many windows.
         if (pc.windows.indexOfFirst { it.target == turn.target } !in 0..1) return
         recentHistory.prefetch(pc.endpoint.pin, turn, "historyDelta" in pc.features)
@@ -88,6 +94,7 @@ class CourierApp : Application() {
     }
 
     private fun disconnected(pin: String) {
+        usageCache.disconnect(pin)
         pcs[pin]?.takeIf { it.online }?.let {
             rememberOnline(it)
             pcs[pin] = it.copy(lastOnline = System.currentTimeMillis())
@@ -127,7 +134,7 @@ class CourierApp : Application() {
         getSystemService(ConnectivityManager::class.java).registerDefaultNetworkCallback(
             object : ConnectivityManager.NetworkCallback() {
                 override fun onAvailable(network: Network) {
-                    main.post { if (visible || backgroundActive) links.values.forEach { it.resume() } }
+                    main.post { if (visible || backgroundActive) links.values.forEach { it.resume(networkChanged = true) } }
                 }
             })
         saved.all.values.forEach { text ->
@@ -154,6 +161,7 @@ class CourierApp : Application() {
     fun clearCache(notify: Boolean = true) {
         thumbnails.evictAll()
         recentHistory.clear()
+        usageCache.clear()
         cache.configure(settings, clear = notify)
         pcs.toMap().forEach { (pin, pc) ->
             if (!pc.online) pcs[pin] = pc.copy(turns = emptyMap(), windows = emptyList(), tasks = emptyList(), sequence = 0)
@@ -198,13 +206,14 @@ class CourierApp : Application() {
     fun add(pc: Endpoint, token: String? = null) {
         links.remove(pc.pin)?.stop()
         recentHistory.clear(pc.pin)
+        usageCache.clear(pc.pin)
         val mode = RouteMode.entries.find { it.name == preferences.getString("route." + pc.pin,null) }
             ?.takeIf { pc.paths(it).isNotEmpty() } ?: RouteMode.AUTO
         val base = alias(Pc(pc, mode = mode, clearedIssues = clearedIssues(pc.pin),
             version = preferences.getString("version." + pc.pin, "").orEmpty(),
             lastOnline = preferences.getLong("online." + pc.pin, 0)))
-        pcs[pc.pin] = base
         val link = Link(pc.pin, token)
+        pcs[pc.pin] = if (link.paused) base.copy(status = PAUSED_STATUS) else base
         links[pc.pin] = link
         if (settings.cacheEnabled && token == null) {
             link.restoring = true
@@ -214,7 +223,7 @@ class CourierApp : Application() {
                     if (cached != null) {
                         recentHistory.restore(pc.pin, pages)
                         val current = pcs.getValue(pc.pin)
-                        pcs[pc.pin] = alias(cached.copy(mode = current.mode, clearedIssues = current.clearedIssues))
+                        pcs[pc.pin] = alias(cached.copy(status = current.status, mode = current.mode, clearedIssues = current.clearedIssues))
                     }
                     link.start()
                 }
@@ -241,11 +250,13 @@ class CourierApp : Application() {
         transfers.values.filter { it.pin == id }.forEach { it.job.cancel() }
         downloadedFiles.forget(id)
         recentHistory.clear(id)
+        usageCache.clear(id)
         drafts.forget(id)
         forgetSessions(id)
         thumbnails.evictAll()
         cache.forget(id)
-        preferences.edit().remove("route.$id").remove("name.$id").remove("version.$id").remove("online.$id").apply()
+        preferences.edit().remove("route.$id").remove("name.$id").remove("version.$id").remove("online.$id")
+            .remove("retryPaused.$id").apply()
         updateSettings(settings.copy(pcOrder = settings.pcOrder - id, defaultPc = settings.defaultPc.takeUnless { it == id }.orEmpty()))
         saved.edit().remove(id).apply()
         if (!hasPairedComputer) setBackground(false)
@@ -285,7 +296,7 @@ class CourierApp : Application() {
     }
 
     fun reconnect(id: String) {
-        links[id]?.apply { stop(); start() }
+        links[id]?.restart()
     }
 
     fun send(id: String, data: JSONObject): Boolean {
@@ -304,7 +315,7 @@ class CourierApp : Application() {
         }
         val draftEdit = data.optString("type") == "outbox" && data.optString("op") in setOf("cancel","edit","up","down","skip","clear")
         if (turn != null && approval != null && !draftEdit && data.optString("session", turn.session) == turn.session &&
-            data.optString("type") in setOf("control", "send", "steer", "outbox")) {
+            data.optString("type") in setOf("control", "send", "steer", "queueSteer", "outbox")) {
             note(approval.notice)
             return false
         }
@@ -357,7 +368,11 @@ class CourierApp : Application() {
     private inner class Link(val id: String, var token: String?) {
         var socket: WebSocket? = null
         var generation = 0
-        var retry = 0
+        private val pauseKey = "retryPaused.$id"
+        private val backoff = ReconnectBackoff(SystemClock::elapsedRealtime,
+            initiallyPaused = token == null && preferences.getBoolean(pauseKey, false))
+        val paused get() = backoff.paused
+        private var manualRequested = false
         var starting = false
         var restoring = false
         var blocked = false
@@ -368,12 +383,19 @@ class CourierApp : Application() {
         private var canProbe = false
         private var probeStarted = 0L
         private var lastProbe = 0L
-        val reconnect = Runnable { start() }
+        private val reconnect = Runnable { start() }
 
-        fun resume() {
-            main.removeCallbacks(reconnect)
-            retry = 0
+        fun resume(networkChanged: Boolean = false) {
+            if (networkChanged) backoff.networkChanged()
             if (socket != null) probe() else start()
+        }
+
+        fun restart() {
+            stop()
+            blocked = false
+            backoff.manualRetry()
+            manualRequested = true
+            start()
         }
 
         private fun probe() {
@@ -386,13 +408,21 @@ class CourierApp : Application() {
             main.postDelayed({
                 if (socket === ws && probeStarted == now) {
                     ws.cancel()
-                    lost(generation,"连接超时 · 正在切换线路",false)
+                    lost(generation, "连接超时", false)
                 }
             },3200)
         }
 
         fun start() {
             if (restoring || starting || socket != null || blocked || links[id] !== this || !visible && !backgroundActive) return
+            if (paused && !manualRequested) return
+            manualRequested = false
+            main.removeCallbacks(reconnect)
+            val remaining = backoff.remainingMs()
+            if (remaining > 0) {
+                main.postDelayed(reconnect, remaining)
+                return
+            }
             val pc = pcs.getValue(id)
             val paths = pc.endpoint.paths(pc.mode)
             if (paths.isEmpty()) {
@@ -429,7 +459,7 @@ class CourierApp : Application() {
                         main.postDelayed({
                             if (serial == generation && candidates.containsKey(ws)) {
                                 ws.cancel()
-                                failed(serial,ws,"连接超时 · 重连中",false)
+                                failed(serial, ws, "连接超时", false)
                             }
                         },9000)
                     }
@@ -459,14 +489,16 @@ class CourierApp : Application() {
 
         fun stop(forget: Boolean = false) {
             main.removeCallbacks(reconnect)
+            manualRequested = false
             disconnected(id)
             generation++
             cancelRace()
-            blocked = false
             if (forget) socket?.send(obj("type" to "forget").toString())
             socket?.close(1000, "bye")
             socket = null
-            pcs[id]?.let { pcs[id] = it.disconnected("已断开") }
+            if (!blocked && backoff.remainingMs() == 0L) pcs[id]?.let {
+                pcs[id] = it.disconnected(if (paused) PAUSED_STATUS else "已断开")
+            }
         }
 
         private fun failed(serial: Int, ws: WebSocket, reason: String, fatal: Boolean) {
@@ -492,16 +524,26 @@ class CourierApp : Application() {
             if (fatal) {
                 clearAlerts(id)
                 recentHistory.clear(id)
+                usageCache.clear(id)
                 thumbnails.evictAll()
                 cache.forget(id)
             }
-            pcs[id] = pcs.getValue(id).disconnected(reason, discard = fatal)
-            if (!fatal) {
-                main.removeCallbacks(reconnect)
-                val delay = (250L shl retry).coerceAtMost(if (visible) 8000 else 30000)
-                main.postDelayed(reconnect, delay + kotlin.random.Random.nextLong(150))
-                retry = (retry + 1).coerceAtMost(7)
+            val delay = if (fatal) null else backoff.failed()
+            val status = when {
+                fatal -> reason
+                delay == null -> {
+                    main.removeCallbacks(reconnect)
+                    if (saved.contains(id)) preferences.edit().putBoolean(pauseKey, true).apply()
+                    PAUSED_STATUS
+                }
+                delay < 15_000L -> "$reason · 等待重试"
+                else -> {
+                    val next = android.text.format.DateFormat.format("HH:mm:ss", System.currentTimeMillis() + delay)
+                    "$reason · $next 重试"
+                }
             }
+            pcs[id] = pcs.getValue(id).disconnected(status, discard = fatal)
+            if (delay != null) start()
         }
 
         fun listener(serial: Int) = object : WebSocketListener() {
@@ -596,7 +638,8 @@ class CourierApp : Application() {
                     when (msg.optString("type")) {
                         "routes" -> saved.edit().putString(id, next.endpoint.copy(name = next.serverName).saved().toString()).apply()
                         "ready" -> {
-                            retry = 0
+                            backoff.connected()
+                            if (preferences.contains(pauseKey)) preferences.edit().remove(pauseKey).apply()
                             rememberOnline(next)
                             token = null
                             canProbe = msg.has("routes")
@@ -627,6 +670,7 @@ class CourierApp : Application() {
                             val turn = next.turns.getValue(target)
                             val old = previous.turns[target]
                             if (!previous.live(target) || old?.historySession != turn.historySession ||
+                                old.busy && !turn.busy && turn.finishedAt > 0 ||
                                 old.historyOrigin.isNotEmpty() && turn.historyOrigin.isEmpty()) preload(next, turn)
                             val task = next.activity(turn).task
                             if (!turn.busy && turn.turnId.isNotBlank()) recentHistory.finish(id, turn, task)
@@ -652,13 +696,13 @@ class CourierApp : Application() {
             }
             override fun onClosing(ws: WebSocket, code: Int, reason: String) { ws.close(1000, "bye") }
             override fun onClosed(ws: WebSocket, code: Int, reason: String) {
-                main.post { failed(serial, ws, if (code == 4003) "配对过期或已撤销，请重新扫码" else "离线 · 重连中", code == 4003) }
+                main.post { failed(serial, ws, if (code == 4003) "配对过期或已撤销，请重新扫码" else "离线", code == 4003) }
             }
             override fun onFailure(ws: WebSocket, t: Throwable, response: Response?) {
                 main.post {
                     val invalid = t is javax.net.ssl.SSLPeerUnverifiedException ||
                         generateSequence(t) { it.cause }.any { it is java.security.cert.CertificateException }
-                    failed(serial, ws, if (invalid) "证书校验失败，请核对电脑身份" else "离线 · 重连中", invalid)
+                    failed(serial, ws, if (invalid) "证书校验失败，请核对电脑身份" else "离线", invalid)
                 }
             }
         }

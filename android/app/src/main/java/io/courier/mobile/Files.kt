@@ -63,19 +63,26 @@ internal suspend fun CourierApp.upload(pin: String, uri: Uri, id: String, progre
 }
 
 @Composable
-private fun DownloadActions(app: CourierApp, pc: Pc, file: Artifact, download: (Artifact) -> Unit,
-                            panel: Boolean = false, enabled: Boolean = true) {
+private fun DownloadRow(app: CourierApp, pc: Pc, file: Artifact, download: (Artifact) -> Unit,
+                        panel: Boolean = false, enabled: Boolean = true) {
     val pin = pc.endpoint.pin
-    val active = app.downloading(pin, file.key)
-    val link = app.downloadedFiles[pin, file.key]
-    val canDownload = enabled && pc.online && !active
-    if (link != null && !active) {
-        TextButton({ download(file) }, enabled = canDownload) { Text("重新下载") }
-        OpenDownloadButton(app, link, file.name)
-    } else {
-        val label = if (active) "下载中" else "下载"
-        if (panel) OutlinedButton({ download(file) }, enabled = canDownload) { Text(label) }
-        else TextButton({ download(file) }, enabled = canDownload) { Text(label) }
+    val active = app.transfers.values.downloadFor(pin, file.key)
+    Column(Modifier.fillMaxWidth()) {
+        // Keep the filename in the same place as the actions change width.
+        Text(file.name)
+        if (active != null) {
+            TransferRow(app, active, showName = false)
+        } else Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            val link = app.downloadedFiles[pin, file.key]
+            val canDownload = enabled && pc.online
+            val meta = fileSizeLabel(file.size) + if (panel) " · " + messageTime(file.at) else ""
+            Label(meta, modifier = Modifier.weight(1f))
+            if (link != null) {
+                TextButton({ download(file) }, enabled = canDownload) { Text("重新下载") }
+                OpenDownloadButton(app, link, file.name)
+            } else if (panel) OutlinedButton({ download(file) }, enabled = canDownload) { Text("下载") }
+            else TextButton({ download(file) }, enabled = canDownload) { Text("下载") }
+        }
     }
 }
 
@@ -85,14 +92,11 @@ internal fun ArtifactCards(app: CourierApp, pc: Pc, task: Task) {
     val pin = pc.endpoint.pin
     var status by remember(pin, task.id) { mutableStateOf("") }
     val download = rememberDownload(app, pin) { status = it }
-    Column(Modifier.fillMaxWidth().background(mint, rounded).padding(14.dp)) {
+    Column(Modifier.fillMaxWidth().background(mint, rounded).padding(14.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Label("任务产物", pine)
-        for (file in task.artifacts) Row(verticalAlignment = Alignment.CenterVertically) {
-            Column(Modifier.weight(1f)) {
-                Text(file.name)
-                Label(fileSizeLabel(file.size))
-            }
-            key(file.key) { DownloadActions(app, pc, file, download) }
+        for (file in task.artifacts) key(file.key) {
+            DownloadRow(app, pc, file, download)
         }
         if (status.isNotBlank()) Label(status)
     }
@@ -159,7 +163,7 @@ fun FilePanel(app: CourierApp, pc: Pc, attach: Boolean, close: () -> Unit, inser
                     fontSize = 20.sp, fontWeight = FontWeight.Bold)
                 TextButton({ if (diff != null) diff = null else close() }) { Text("返回") }
             }
-            Transfers(app,pin)
+            Transfers(app, pin) { _, key -> diff != null || files.none { it.key == key } }
             if (working) LinearProgressIndicator(Modifier.fillMaxWidth())
             if (status.isNotEmpty()) Label(status, if (working) pine else rust)
             if (diff == null) {
@@ -181,12 +185,8 @@ fun FilePanel(app: CourierApp, pc: Pc, attach: Boolean, close: () -> Unit, inser
                 LazyColumn(Modifier.weight(1f).fillMaxWidth()) {
                     if (!working && files.isEmpty()) item { Label("暂无共享文件") }
                     items(files, key = { it.key }) { file ->
-                        Row(Modifier.fillMaxWidth().padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                            Column(Modifier.weight(1f)) {
-                                Text(file.name)
-                                Label(fileSizeLabel(file.size) + " · " + messageTime(file.at))
-                            }
-                            DownloadActions(app, pc, file, download, panel = true, enabled = !working && !channelBusy)
+                        Box(Modifier.padding(vertical = 8.dp)) {
+                            DownloadRow(app, pc, file, download, panel = true, enabled = !working && !channelBusy)
                         }
                     }
                 }

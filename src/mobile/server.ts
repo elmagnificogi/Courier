@@ -21,7 +21,7 @@ import { awaitingReply, missingReply, replyGraceMs, TaskFlow, viewState } from "
 import { taskHistory } from "./conversationHistory";
 import { computerMaintenance, Maintenance, version } from "./maintenance";
 import { TextStream } from "./stream";
-import { Lane, Outbox, queueReason, scopeOf } from "./outbox";
+import { Lane, Outbox, queueReason, scopeOf, steerHoldReason } from "./outbox";
 import { CodexUsage } from "./usage";
 import { fileCommand, MobileFiles, FileTransfers, sharedImage, taskFiles } from "./files";
 
@@ -53,7 +53,12 @@ const command = z.discriminatedUnion("type", [
     group: z.number().int().min(1).max(50).optional() }),
   z.object({ type: z.literal("steer"), target: z.literal("codex:local"), id: z.string().uuid(),
     session: z.string().min(1).max(2048), turnId: z.string().min(1).max(256), revision: hex,
+    position: z.number().int().min(0).max(160000).optional(),
     text: z.string().trim().min(1).max(16000) }).strict(),
+  z.object({ type: z.literal("queueSteer"), target: z.literal("codex:local"), id: z.string().uuid(),
+    session: z.string().min(1).max(2048), turnId: z.string().min(1).max(256), revision: hex,
+    position: z.number().int().min(0).max(160000).optional(),
+    version: z.string().uuid(), item: z.string().uuid() }).strict(),
   z.object({ type: z.literal("send"), target, revision: hex, id: z.string().uuid(), text: z.string().trim().min(1).max(16000) })
 ]);
 
@@ -121,7 +126,7 @@ export async function serveMobile(store: MobileStore, host: string, port: number
     server.emit("connection", socket);
     socket.resume();
   }, () => broadcast({type:"routes",routes:paths.routes}));
-  const idle = () => !transfers.busy && !active.size && !running.size && !cursorWatch.size && !queued.size && !localTasksActive() &&
+  const idle = () => !transfers.busy && !active.size && !steering.size && !running.size && !cursorWatch.size && !queued.size && !localTasksActive() &&
     ![...views.values()].some(v => v.busy || !!v.question) &&
     ![...browsers.values()].some(b => [...b.views.values()].some(v => v.busy || !!v.question));
   const reasons = new Map<string, string>();
@@ -129,7 +134,10 @@ export async function serveMobile(store: MobileStore, host: string, port: number
     const owner = clients.get(socket);
     if (!owner || !allowed(socket) || !streams.has(socket)) return;
     emit(socket, { type: "outbox", lanes: outbox.list().filter(l => l.owner === owner)
-      .map(({ target, session, version, title, items }) => ({ target, session, version, title, items, reason:reasons.get(version) ?? "" })) });
+      .map(lane => ({ target: lane.target, session: lane.session, version: lane.version, title: lane.title,
+        items: lane.items, heldSteer: lane.heldSteer, reason: lane.heldSteer
+          ? steering.has(scopeOf(lane.target, lane.session)) ? "正在确认追加…" : steerHoldReason(lane)
+          : reasons.get(lane.version) ?? "" })) });
   };
   const lanesChanged = () => {
     const activeVersions = new Set(outbox.list().map(l => l.version));
@@ -399,7 +407,10 @@ export async function serveMobile(store: MobileStore, host: string, port: number
       if (next) {
         queued.delete(scope);
         // The poll may have started before a concurrent steer was acknowledged.
-        if (task.steers && task.turnId === next.turnId) next.steers = task.steers;
+        if (task.steers && task.turnId === next.turnId) {
+          next.steers = task.steers;
+          if (task.steerOffsets) next.steerOffsets = task.steerOffsets;
+        }
         save(next);
         if (!next.queue) {
           reservations.get(task.session)?.();
@@ -414,7 +425,7 @@ export async function serveMobile(store: MobileStore, host: string, port: number
   }
   async function dispatch(socket: WebSocket, pin: string, msg: z.infer<typeof command>) {
     if (msg.type === "pair") return;
-    if (restarting && ["send", "steer", "launch", "control", "switch", "file", "outbox","tracking"].includes(msg.type))
+    if (restarting && ["send", "steer", "queueSteer", "launch", "control", "switch", "file", "outbox","tracking"].includes(msg.type))
       throw new Error("服务正在重启，请等待电脑重新上线。");
     if (msg.type === "file") {
       if (msg.op === "preview") {
@@ -538,6 +549,8 @@ export async function serveMobile(store: MobileStore, host: string, port: number
       }
       return emit(socket, {type: "trackingResult", id: msg.id});
     }
+    if (msg.type === "outbox" && steering.has(scopeOf(msg.target, msg.session)))
+      throw new Error("正在确认追加，请稍后再操作队列。");
     if (msg.type === "outbox" && msg.op !== "add" && msg.op !== "resume") {
       // Editing an existing draft never requires reopening the IDE. CAS is
       // scoped to both the paired phone and the original conversation.
@@ -617,7 +630,7 @@ export async function serveMobile(store: MobileStore, host: string, port: number
     }
     if (!view || view.revision !== msg.revision) throw new Error("会话已更新，请刷新后重试。");
     if (view.codexApproval && msg.type !== "switch") throw new Error(codexApprovalNotice);
-    if (msg.type === "steer") {
+    if (msg.type === "steer" || msg.type === "queueSteer") {
       const writer = writers.get(msg.session);
       const scope = scopeOf(msg.target, msg.session);
       const task = writer ? running.get(scope) : queued.get(scope);
@@ -629,30 +642,49 @@ export async function serveMobile(store: MobileStore, host: string, port: number
           (writer ? !view.stop || task?.turnId !== msg.turnId : !view.canSteer))
         throw new Error("当前任务无法追加，请核对会话和轮次。");
       if (steering.has(scope)) throw new Error("上一条追加指令仍在确认中。");
-      const policy = TextSecurityGuard.evaluatePrompt(msg.text);
+      const entry = msg.type === "queueSteer" ? outbox.steerItem(pin, msg) : undefined;
+      const text = msg.type === "steer" ? msg.text : entry!.item.text;
+      const policy = TextSecurityGuard.evaluatePrompt(text);
       if (!policy.allowed) throw new Error(policy.reason);
       if (store.accepted(msg.id)) throw new Error("该编号已用于其他任务。");
       const key = "steer:" + pin + ":" + msg.id;
+      if (entry && store.receipt(key)) throw new Error("追加请求已处理，请核对原任务。");
+      const position = Math.min(msg.position ?? view.text.length, view.text.length);
       store.markReceipt(key, "pending");
+      let held: Lane | undefined;
+      const beforeSend = () => {
+        if (closed || restarting || !selected() || socket.readyState !== WebSocket.OPEN)
+          throw new Error("连接或会话已变化，未追加。");
+        if (entry) held = outbox.holdSteer(entry.lane, entry.item);
+      };
       steering.add(scope);
       try {
-        if (writer) await writer.steer(msg.session, msg.turnId, msg.text, msg.id);
+        if (writer) await writer.steer(msg.session, msg.turnId, text, msg.id, beforeSend);
         else {
           const fresh = await agent.view(true);
           if (fresh.session !== msg.session || fresh.turnId !== msg.turnId || !fresh.busy ||
               fresh.readOnly || fresh.codexApproval || fresh.question || fresh.questionHidden) throw new Error("任务已变化，未追加。");
-          await agent.rpc.shared.steer(msg.session, msg.turnId, msg.text, msg.id,
-            () => !!selected() && agent.selectedSession === msg.session && !closed);
+          await agent.rpc.shared.steer(msg.session, msg.turnId, text, msg.id,
+            () => !!selected() && agent.selectedSession === msg.session && !closed, beforeSend);
         }
-      } finally { steering.delete(scope); }
-      store.markReceipt(key, sha(JSON.stringify([msg.session, msg.turnId, msg.text])));
+        store.markReceipt(key, sha(JSON.stringify([msg.session, msg.turnId, text])));
+        if (held) outbox.finishSteer(held);
+      } finally {
+        steering.delete(scope);
+        if (held) lanesChanged();
+      }
       const current = running.get(scope) ?? queued.get(scope);
       const original = task && (current?.id === task.id ? current : store.task(task.id));
       if (original?.turnId === msg.turnId) {
-        original.steers = [...(original.steers ?? []), TextSecurityGuard.sanitizeOutbound(msg.text)];
-        while (original.steers.length > 1 && original.steers.join("").length > 48000) original.steers.shift();
+        original.steerOffsets = [...(original.steerOffsets ?? original.steers?.map(() => 0) ?? []), position];
+        original.steers = [...(original.steers ?? []), TextSecurityGuard.sanitizeOutbound(text)];
+        while (original.steers.length > 1 && original.steers.join("").length > 48000) {
+          original.steers.shift();
+          original.steerOffsets.shift();
+        }
         save(original);
       }
+      if (entry) return emit(socket, { type: "outboxResult", id: msg.id });
       return toDevice(pin, { type: "receipt", id: msg.id, accepted: true });
     }
     if (msg.type === "control") {
@@ -1025,7 +1057,7 @@ export async function serveMobile(store: MobileStore, host: string, port: number
     const scope = scopeOf(target, session);
     const first = lane.items[0];
     if (!store.authorized(owner)) { outbox.revoke(owner); return; }
-    if (!first || probes.has(scope)) return;
+    if (!first || lane.heldSteer || steering.has(scope) || probes.has(scope)) return;
     if ([...cursorWatch.values()].some(t => t.target === target && t.session === session && t.cursorApproval))
       return explain(lane, "等待电脑上的 Cursor 审批");
     const previous = after ? store.task(after) : undefined;
@@ -1039,7 +1071,7 @@ export async function serveMobile(store: MobileStore, host: string, port: number
       if (source instanceof LocalCodex && !source.knows(session)) await source.sessions();
       const agent = source instanceof LocalCodex ? source.fork(session) : source;
       const view = await agent.view(true);
-      if (closed || maintaining || restarting || lane !== outbox.get(target, session) || !store.authorized(owner)) return;
+      if (closed || maintaining || restarting || steering.has(scope) || lane !== outbox.get(target, session) || !store.authorized(owner)) return;
       const reason = queueReason(lane, previous, view);
       if (reason) return explain(lane, reason);
       await execute(agent, view, first.id, first.text, lane);
@@ -1062,7 +1094,7 @@ export async function serveMobile(store: MobileStore, host: string, port: number
       clients.set(socket, pin);
       browse(pin);
       emit(socket, { type: "ready", v: 1, version, maintenance: maintenanceText, name, pin: identity.pin, ...(host ? {} : { routes: paths.routes }),
-        features: [...(streams.has(socket) ? ["fileResume", "queueActions", "outbox", "parallel", "tracking", "stream", "delivery", "usage", "historyDelta", ...(local ? ["steer"] : [])] : []), "history", "receipts", "delta", "files", "imagePreview", "codexProjects", ...(launch ? ["launchDesktop"] : []),
+        features: [...(streams.has(socket) ? ["fileResume", "queueActions", "outbox", "parallel", "tracking", "stream", "delivery", "usage", "historyDelta", ...(local ? ["steer", "steerPosition", "queueSteer"] : [])] : []), "history", "receipts", "delta", "files", "imagePreview", "codexProjects", ...(launch ? ["launchDesktop"] : []),
           ...(access?.cursor ? ["cursorReviewSetup", ...(reviews.accessChange(socket,pin)?.enabled ? ["cursorReview"] : [])] : []),
           ...(launch && access?.cursor ? ["launchAgents"] : []), ...(maintenance ? ["restart"] : []),
           ...(maintenance?.upgrade ? ["upgrade"] : [])] });

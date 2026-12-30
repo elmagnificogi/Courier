@@ -5,6 +5,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.first
@@ -67,22 +68,35 @@ internal fun CourierApp.cancelFile(pin: String, id: String) {
 }
 
 @Composable
-internal fun Transfers(app: CourierApp, pin: String? = null) {
-    app.downloadedFiles.completed?.takeIf { pin == null || it.pin == pin }?.let { link ->
+internal fun TransferRow(app: CourierApp, item: TransferProgress, showName: Boolean = true) {
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            if (showName) Text(item.name, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Label(if (item.paused) "已暂停，请在 4 分钟内继续" else item.status)
+            val fraction = item.fraction
+            if (fraction != null) LinearProgressIndicator(progress = { fraction }, modifier = Modifier.fillMaxWidth())
+            else if (item.fileKey != null) LinearProgressIndicator(Modifier.fillMaxWidth())
+        }
+        if ("fileResume" in app.pcs[item.pin]?.features.orEmpty())
+            TextButton({ item.paused = !item.paused }) { Text(if (item.paused) "继续" else "暂停") }
+        TextButton({ item.job.cancel() }) { Text("取消", color = rust) }
+    }
+}
+
+// Only show a separate download bar when the screen has no corresponding file row.
+@Composable
+internal fun Transfers(app: CourierApp, pin: String? = null, showDownload: (String, String) -> Boolean) {
+    val items = app.transfers.values
+    app.downloadedFiles.completed?.takeIf {
+        (pin == null || it.pin == pin) && showDownload(it.pin, it.key) && items.downloadFor(it.pin, it.key) == null
+    }?.let { link ->
         key(link.tag) { DownloadComplete(app, link) }
     }
-    for (item in app.transfers.values.filter { pin == null || pin == it.pin }) {
-        Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp), verticalAlignment = Alignment.CenterVertically) {
-            Column(Modifier.weight(1f)) {
-                Text(item.name, maxLines = 1)
-                Label(if (item.paused) "已暂停，请在 4 分钟内继续" else item.status)
-                item.fraction?.let { fraction ->
-                    LinearProgressIndicator(progress = { fraction }, modifier = Modifier.fillMaxWidth())
-                }
-            }
-            if ("fileResume" in app.pcs[item.pin]?.features.orEmpty())
-                TextButton({ item.paused = !item.paused }) { Text(if (item.paused) "继续" else "暂停") }
-            TextButton({ item.job.cancel() }) { Text("取消", color = rust) }
+    for (item in items) {
+        if (pin != null && pin != item.pin) continue
+        if (item.fileKey != null && !showDownload(item.pin, item.fileKey)) continue
+        Box(Modifier.padding(horizontal = 14.dp)) {
+            TransferRow(app, item)
         }
     }
 }

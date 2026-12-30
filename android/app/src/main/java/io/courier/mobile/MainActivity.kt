@@ -61,7 +61,9 @@ class MainActivity : ComponentActivity() {
                 app.note("请分享文字或最多 8 个可读取的文件。")
                 null
             }
-        } else Destination.read(intent)?.let { app.destination = it }
+        } else if (intent.component?.className == SESSION_NOTIFICATION) {
+            Destination.read(intent)?.let { app.destination = it }
+        }
     }
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
@@ -166,7 +168,9 @@ fun Home(app: CourierApp) {
         val back = { target = ""; requested = null; ticket = "" }
         BackHandler { back() }
         val route = requested?.let { Destination(selected, target, it, ticket) }
-        if (route != null && !route.matches(current)) TaskLanding(app, current, route, back)
+        if (route != null && !route.matches(current)) key(route) {
+            OpenSession(app, current, route, back)
+        }
         else {
             if (route != null && current.live(target)) LaunchedEffect(route) { requested = null }
             key(selected, target) { Conversation(app, current, target, back, ticket) { ticket = "" } }
@@ -203,8 +207,13 @@ fun Home(app: CourierApp) {
                 }
             }
         }
-        Transfers(app)
         val canSearch = page != null && page != HomeTab.Computers && pcs.isNotEmpty()
+        val showSearch = searching && canSearch && page == selectedPage
+        val filter = if (showSearch) query.trim() else ""
+        val records = if (page == HomeTab.Tasks) taskResults(pcs, filter) else emptyList()
+        Transfers(app) { pin, key ->
+            records.orEmpty().none { (endpoint, task) -> endpoint.pin == pin && task.artifacts.any { it.key == key } }
+        }
         if (tabs.isNotEmpty()) Row(Modifier.fillMaxWidth().padding(horizontal = 18.dp), horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically) {
             tabs.forEach { tab ->
@@ -218,8 +227,6 @@ fun Home(app: CourierApp) {
             }) { Icon(if (searching) Icons.Default.Close else Icons.Default.Search,
                 if (searching) "退出搜索" else "跨电脑搜索", tint = pine) }
         }
-        val showSearch = searching && canSearch && page == selectedPage
-        val filter = if (showSearch) query.trim() else ""
         if (showSearch) {
             BackHandler { searching = false; query = "" }
             OutlinedTextField(query, { query = it.take(100) },
@@ -237,7 +244,6 @@ fun Home(app: CourierApp) {
                 }
             }
         }
-        val records = if (page == HomeTab.Tasks) taskResults(pcs, filter) else emptyList()
         LaunchedEffect(filter, focus, searching) { list.scrollToItem(0) }
         LazyColumn(Modifier.weight(1f).fillMaxWidth(), state = list, contentPadding = PaddingValues(16.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)) {

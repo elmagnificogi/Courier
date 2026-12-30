@@ -17,6 +17,19 @@ import java.security.MessageDigest
 import java.util.Base64
 
 class DownloadTest {
+    @Test fun inlineProgressMatchesComputerAndFileVersionOnly() {
+        val upload = TransferProgress("pc1", "上传文件", Job())
+        val apk = TransferProgress("pc1", "app.apk", Job(), "v1")
+        val newer = TransferProgress("pc1", "app.apk", Job(), "v2")
+        val other = TransferProgress("pc2", "app.apk", Job(), "v1")
+        val transfers = listOf(upload, apk, newer, other)
+        assertSame(apk, transfers.downloadFor("pc1", "v1"))
+        assertSame(newer, transfers.downloadFor("pc1", "v2"))
+        assertSame(other, transfers.downloadFor("pc2", "v1"))
+        assertNull(transfers.downloadFor("pc2", "v2"))
+        assertNull(transfers.downloadFor("pc1", "app.apk"))
+    }
+
     private fun block(text: String, offset: Long, done: Boolean, full: String? = null) =
         obj("data" to Base64.getEncoder().encodeToString(text.toByteArray()), "offset" to offset, "done" to done)
             .apply { if (full != null) put("checksum", MessageDigest.getInstance("SHA-256").apply { update(full.toByteArray()) }.hexDigest()) }

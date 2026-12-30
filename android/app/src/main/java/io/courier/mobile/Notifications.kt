@@ -64,10 +64,15 @@ data class Destination(val pin: String, val target: String, val session: String,
     }
 }
 
+internal const val SESSION_NOTIFICATION = "io.courier.mobile.OpenSessionNotification"
+
 fun notificationIntent(context: Context, dest: Destination?): PendingIntent {
     val intent = Intent(context, MainActivity::class.java)
         .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
-    if (dest != null) dest.put(intent).data = Uri.parse("courier://open/" + dest.tag)
+    if (dest != null) {
+        intent.setClassName(context, SESSION_NOTIFICATION)
+        dest.put(intent).data = Uri.parse("courier://open/" + dest.tag)
+    }
     return PendingIntent.getActivity(context, 0, intent, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
 }
 
