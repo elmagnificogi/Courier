@@ -49,9 +49,32 @@ fun CourierApp.lastOpened() = runCatching {
 }.getOrNull()
 
 fun CourierApp.rememberSession(d: Destination) {
-    if (d.session.isNotBlank()) bookmarks.edit().putString("last",
-        obj("pin" to d.pin, "target" to d.target, "session" to d.session).toString()).apply()
+    if (d.session.isBlank()) return
+    val last = lastOpened()
+    if (last?.tag == d.tag) return
+    val key = d.pin + ".recent"
+    val recent = (listOf(d.tag) + bookmarks.getString(key, "").orEmpty().lines().filter { it.isNotBlank() }).take(32)
+    bookmarks.edit().putString("last",
+        obj("pin" to d.pin, "target" to d.target, "session" to d.session).toString())
+        .putString(key, recent.joinToString("\n")).apply()
 }
+
+internal fun CourierApp.priorityHistory(pc: Pc): List<Turn> {
+    val pin = pc.endpoint.pin
+    val last = lastOpened()?.tag
+    val recent = bookmarks.getString(pin + ".recent", "").orEmpty().lines()
+    return pc.windows.mapNotNull { pc.turns[it.target] }
+        .filter { pc.live(it.target) && it.session.isNotBlank() && it.historyOrigin.isEmpty() && !it.minimized }
+        .sortedByDescending { turn ->
+            val tag = Destination(pin, turn.target, turn.draftScope).tag
+            val flags = marks(pin, turn.target, turn.session)
+            historyPriority(last == tag, unread.containsKey(tag), flags, recent, tag)
+        }.take(2)
+}
+
+internal fun historyPriority(last: Boolean, unread: Boolean, flags: Int, recent: List<String>, tag: String): Int =
+    (if (last) 512 else 0) + (if (unread) 256 else 0) + (flags and (PINNED or FAVORITE)) * 64 +
+        recent.count { it == tag } + recent.indexOf(tag).let { if (it < 0) 0 else 32 - it }
 
 fun CourierApp.forgetSessions(pin: String) {
     val edit = bookmarks.edit()

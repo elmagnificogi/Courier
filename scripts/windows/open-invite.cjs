@@ -8,9 +8,11 @@ const cli = createInterface({ input: stdin, output: stdout });
 const fromLink = process.argv.length > 2;
 async function main() {
   if (!stdin.isTTY || process.argv.length > 3) throw Error("请在新电脑的终端打开邀请。");
-  require("tsx/cjs");
-  const { parseInvitation, joinInvitation } = require("../../src/mobile/invitation.ts");
-  const { MobileStore, name } = require("../../src/mobile/store.ts");
+  const { existsSync } = require("node:fs");
+  const compiled = !existsSync(".git") && existsSync("dist/mobile/invitation.js");
+  if (!compiled) require("tsx/cjs");
+  const { parseInvitation, joinInvitation } = require(compiled ? "../../dist/mobile/invitation.js" : "../../src/mobile/invitation.ts");
+  const { MobileStore, name } = require(compiled ? "../../dist/mobile/store.js" : "../../src/mobile/store.ts");
   const input = fromLink ? process.argv[2] : await cli.question("在手机点「配对 → 生成邀请链接 → 生成链接」，粘贴链接后按回车\n");
   const invite = parseInvitation(input);
   console.log("中转服务器 " + invite.host + ":" + invite.port);

@@ -15,6 +15,7 @@ import androidx.compose.runtime.setValue
 import okhttp3.*
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import org.json.JSONArray
 import kotlinx.coroutines.withTimeout
@@ -52,15 +53,25 @@ class CourierApp : Application() {
         request(key.pin, message).also { if (!current()) throw LinkLost() }
     }
 
+    private val warmups = mutableMapOf<String, Job>()
     private fun preload(pc: Pc, turn: Turn) {
         if (!visible || !pc.live(turn.target)) return
         if (turn.target == "codex:local" && "usage" in pc.features) {
             usageCache.refresh(pc.endpoint.pin, turn.target)
         }
         if ("history" !in pc.features || turn.session.isBlank() || turn.historyOrigin.isNotEmpty() || turn.minimized) return
-        // Avoid fetching every open editor on computers with many windows.
-        if (pc.windows.indexOfFirst { it.target == turn.target } !in 0..1) return
-        recentHistory.prefetch(pc.endpoint.pin, turn, "historyDelta" in pc.features)
+        val pin = pc.endpoint.pin
+        if (warmups[pin]?.isActive == true) return
+        warmups[pin] = transferScope.launch {
+            try {
+                // Let views arriving in the same snapshot compete for the two slots.
+                delay(180)
+                val latest = pcs[pin] ?: return@launch
+                if (!visible || "history" !in latest.features) return@launch
+                for (v in priorityHistory(latest))
+                    recentHistory.prefetch(pin, v, "historyDelta" in latest.features)
+            } finally { warmups.remove(pin) }
+        }
     }
     val drafts by lazy { DraftBook(this) }
     internal var incoming by mutableStateOf<Incoming?>(null)
@@ -253,7 +264,9 @@ class CourierApp : Application() {
         } else link.start()
     }
 
-    internal val updates by lazy { ReleaseChecks(preferences) }
+    internal fun updateRoute() = pcs.values.filter { it.mode != RouteMode.DIRECT && it.endpoint.relay != null }
+        .maxByOrNull { it.lastOnline }?.endpoint?.relay
+    internal val updates by lazy { ReleaseChecks(preferences, ::updateRoute) }
     internal val desktopUpdates get() = updates.release?.let { release ->
         pcs.values.any { release.desktopUpdate(it.version) }
     } == true
@@ -271,6 +284,8 @@ class CourierApp : Application() {
         clearAlerts(id)
         transfers.values.filter { it.pin == id }.forEach { it.job.cancel() }
         downloadedFiles.forget(id)
+        warmups.remove(id)?.cancel()
+        if (incoming?.source == id || incoming?.destination == id) incoming = null
         recentHistory.clear(id)
         usageCache.clear(id)
         drafts.forget(id)

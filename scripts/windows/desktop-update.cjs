@@ -42,23 +42,71 @@ function installDependencies(candidate, env = process.env) {
     { cwd: candidate, env, windowsHide: true, timeout: 180000, stdio: "ignore" });
 }
 
+// Only the payload travels through the relay. The expected digest and version
+// always come directly from GitHub, including for unattended tray upgrades.
+async function relayArchive(root, asset, archive) {
+  const { connect, isIPv4 } = require("node:net");
+  const { createHmac } = require("node:crypto");
+  const file = path.join(root, "artifacts", "mobile", "relay.json");
+  if (!fs.existsSync(file)) return false;
+  const config = JSON.parse(fs.readFileSync(file, "utf8"));
+  assert(isIPv4(config.host) && Number.isInteger(config.port) && config.port > 0 && config.port <= 65535);
+  assert(/^[a-f0-9]{32}$/.test(config.route) && /^[a-f0-9]{64}$/.test(config.pcKey));
+  const socket = connect(config.port, config.host);
+  const timer = setTimeout(() => socket.destroy(new Error("relay timeout")), 120000);
+  socket.setTimeout(3500, () => socket.destroy(new Error("relay unavailable")));
+  try {
+    const header = Buffer.concat([Buffer.from("D"), Buffer.from(config.route, "hex")]);
+    const hash = createHash("sha256");
+    let length = 0, challenge = Buffer.alloc(0);
+    await pipeline(socket, async function* (source) {
+      for await (const chunk of source) {
+        if (challenge.length < 32) {
+          assert(challenge.length + chunk.length <= 32);
+          challenge = Buffer.concat([challenge, chunk]);
+          if (challenge.length === 32) {
+            const mac = createHmac("sha256", Buffer.from(config.pcKey, "hex")).update(header).update(challenge);
+            socket.write(Buffer.concat([header, mac.digest()]));
+          }
+          continue;
+        }
+        socket.setTimeout(8000);
+        length += chunk.length;
+        assert(length <= asset.size);
+        hash.update(chunk);
+        yield chunk;
+      }
+    }, fs.createWriteStream(archive, { flags:"wx" }));
+    assert(length === asset.size && "sha256:" + hash.digest("hex") === asset.digest);
+    return true;
+  } finally {
+    clearTimeout(timer);
+    socket.destroy();
+  }
+}
+
 async function stage(root, work, version, request = fetch, env = process.env, expectedDigest) {
   const asset = releaseAsset(await latest(request), version, manifest(root).version);
   if (expectedDigest) assert.equal(asset.digest, expectedDigest, "Approved release asset changed");
-  const zip = await request(asset.url, { signal: AbortSignal.timeout(120000) });
-  assert(zip.ok && zip.body && new URL(zip.url).protocol === "https:");
-  const hash = createHash("sha256");
-  let length = 0;
   const archive = path.join(work, "desktop.zip");
-  await pipeline(zip.body, async function* (source) {
-    for await (const chunk of source) {
-      length += chunk.length;
-      assert(length <= asset.size);
-      hash.update(chunk);
-      yield chunk;
-    }
-  }, fs.createWriteStream(archive, { flags: "wx" }));
-  assert(length === asset.size && "sha256:" + hash.digest("hex") === asset.digest);
+  const mirror = path.join(work, "mirror.zip");
+  if (await relayArchive(root, asset, mirror).catch(() => false)) {
+    fs.renameSync(mirror, archive);
+  } else {
+    const zip = await request(asset.url, { signal: AbortSignal.timeout(120000) });
+    assert(zip.ok && zip.body && new URL(zip.url).protocol === "https:");
+    const hash = createHash("sha256");
+    let length = 0;
+    await pipeline(zip.body, async function* (source) {
+      for await (const chunk of source) {
+        length += chunk.length;
+        assert(length <= asset.size);
+        hash.update(chunk);
+        yield chunk;
+      }
+    }, fs.createWriteStream(archive, { flags: "wx" }));
+    assert(length === asset.size && "sha256:" + hash.digest("hex") === asset.digest);
+  }
   const stageDir = path.join(work, "incoming");
   fs.mkdirSync(stageDir);
   execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-File",
@@ -165,7 +213,7 @@ async function update(root, version) {
   }
 }
 
-module.exports = { repo, semver, manifest, latest, releaseAsset, stage, installDependencies, switchRelease, startChecked };
+module.exports = { repo, semver, manifest, latest, releaseAsset, relayArchive, stage, installDependencies, switchRelease, startChecked };
 if (require.main === module) {
   update(process.cwd(), process.argv[2]).catch(() => { process.exitCode = 1; })
     .finally(() => { if (process.connected) process.disconnect(); });

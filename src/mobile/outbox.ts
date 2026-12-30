@@ -73,6 +73,23 @@ export class Outbox {
       this.lanes.set(scope, lane);
     }
   }
+  rebind(lane: Lane, owner: string, version: string, dest: View) {
+    if (!lane.target.startsWith("cursor:uia-") || !dest.target.startsWith("cursor:uia-") ||
+        this.get(lane.target, lane.session) !== lane || lane.version !== version || lane.owner !== owner ||
+        this.get(dest.target, dest.session) || lane.heldSteer || !dest.session || dest.busy || dest.readOnly ||
+        dest.question || dest.questionHidden || dest.cursorApproval || dest.minimized)
+      throw new Error("队列或目标会话已变化，请重新核对。");
+    const moved: Lane = { ...lane, target:dest.target, session:dest.session, title:dest.title,
+      version:randomUUID(), after:"", turn:dest.turnId ?? "", revision:dest.revision };
+    const old = scopeOf(lane.target, lane.session), key = scopeOf(dest.target, dest.session);
+    const db = this.store.db;
+    // One statement, with a version guard and a unique destination scope.
+    const result = db.prepare("UPDATE outbox SET scope=?,data=? WHERE scope=? AND json_extract(data,'$.version')=?")
+      .run(key, JSON.stringify(moved), old, version);
+    if (!result.changes) throw new Error("队列已更新，请刷新。");
+    this.lanes.delete(old);
+    this.lanes.set(key,moved);
+  }
   revoke(owner: string) {
     for (const lane of this.list()) if (lane.owner === owner) this.put({ ...lane, items: [] });
   }

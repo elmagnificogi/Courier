@@ -291,6 +291,7 @@ fun Home(app: CourierApp) {
                     TaskCard(task, endpoint.name, pc = app.pcs[endpoint.pin]) {
                         app.destination = Destination(endpoint.pin, task.target, task.session, task.id)
                     }
+                    app.pcs[endpoint.pin]?.let { CopyTask(app, it, task) }
                 }
             }
         }

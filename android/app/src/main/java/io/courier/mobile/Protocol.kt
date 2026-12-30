@@ -407,7 +407,7 @@ data class Pc(val endpoint: Endpoint, val status: String = "正在连接", val o
     val via: String = "", val rtt: Long = 0, val mode: RouteMode = RouteMode.AUTO,
     val offlineSince: Long = System.currentTimeMillis(), val busySince: Map<String,Long> = emptyMap(),
     val version: String = "", val maintenance: String = "", val lastOnline: Long = 0, val serverName: String = endpoint.name, val lanes: List<JobLane> = emptyList(),
-    val clearedIssues: Set<String> = emptySet()) {
+    val clearedIssues: Set<String> = emptySet(), val scheduled: Boolean = false) {
     val connectionLabel get() = if (!online || via.isEmpty()) status
         else via + "在线" + if (rtt > 0) " · " + rtt + " ms" else ""
     // Cached views are for reading only. A new connection must confirm each target.
@@ -425,7 +425,7 @@ data class Pc(val endpoint: Endpoint, val status: String = "正在连接", val o
             val features = m.optJSONArray("features")?.let { a -> List(a.length()) { a.getString(it) }.toSet() }.orEmpty()
             val updated = m.optJSONObject("routes")?.let { endpoint.withRoutes(it) } ?: endpoint
             copy(endpoint = updated.copy(name = m.getString("name")), status = "在线", online = true,
-                version = m.optString("version"), maintenance = m.optString("maintenance"), serverName = m.getString("name"), lastOnline = System.currentTimeMillis(),
+                scheduled = m.optBoolean("scheduled"), version = m.optString("version"), maintenance = m.optString("maintenance"), serverName = m.getString("name"), lastOnline = System.currentTimeMillis(),
                 features = features, lanes = emptyList(), replaying = "delta" in features,
                 code = "", synced = emptySet(), firstSnapshot = true, sessions = emptyMap(),
                 controlId = "", controlOk = false)
@@ -439,7 +439,7 @@ data class Pc(val endpoint: Endpoint, val status: String = "正在连接", val o
                 row.getJSONArray("items").mapRows { PendingJob(it.getString("id"), it.getString("text")) },
                 row.optString("title"), row.optString("reason"), row.optString("heldSteer"))
         })
-        "maintenanceState" -> copy(maintenance = m.getString("text"))
+        "maintenanceState" -> copy(scheduled = m.optBoolean("scheduled"), maintenance = m.getString("text"))
         "routes" -> copy(endpoint = endpoint.withRoutes(m.getJSONObject("routes")))
         "synced" -> {
             val high = m.getLong("seq")

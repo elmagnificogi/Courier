@@ -290,7 +290,10 @@ internal fun QueueControls(app: CourierApp, pc: Pc, turn: Turn?, lane: JobLane?,
                 }
                 Label(pc.endpoint.name + " · " + title, pine)
                 Label(lane?.reason.orEmpty().ifBlank { "电脑按顺序执行。前一项失败、停止或会话变化后暂停。" })
-                if (turn == null && jobs.isNotEmpty() && steerTurn == null && held.isEmpty()) Label("可在原会话核对后继续执行。")
+                if (turn == null && lane != null && held.isEmpty() && lane.target.startsWith("cursor:uia-") &&
+                    "moveQueue" in pc.features && pc.online && pc.windows.none { it.target == lane.target }) {
+                    MoveQueue(app, pc, lane, !busy && editing == null)
+                } else if (turn == null && jobs.isNotEmpty() && steerTurn == null && held.isEmpty()) Label("可在原会话核对后继续执行。")
                 if (turn != null && jobs.isNotEmpty() && pc.offersSteer(turn) && "queueSteer" !in pc.features)
                     Label("更新电脑端 Courier 后，可将排队消息立即追加到当前任务。")
                 if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())

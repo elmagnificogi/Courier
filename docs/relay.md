@@ -1,5 +1,14 @@
 # Courier 中转部署与接入
 
+## 正式版更新缓存
+
+0.7.0 起，中转启动时和之后每 30 分钟检查一次 Courier 在 GitHub 的最新正式发布。仅缓存同版本的标准 Android APK 和 Windows ZIP，不缓存调试包、工作区构建或会话内容。中转只接受已配置线路的鉴权请求，不接受自定义下载地址。用户已选择「仅直连」的电脑不会给手机提供更新中转。
+
+- 为中转服务账号准备可写的 `/var/lib/courier-relay/releases` 目录，建议至少预留 1 GiB。设置服务环境变量 `COURIER_RELAY_UPDATES=0` 并重启可关闭缓存。
+- 中转核对文件名、大小和官方 SHA-256，两份文件都通过才替换索引。上游慢或校验失败会保留已验证的旧版。可通过 `journalctl -u courier-relay.service` 查看刷新失败记录。
+- 自动检查优先读取带随机数和消息认证码的版本清单，手机手动检查会再查询 GitHub。手机安装前还会检查正式包签名、包名、版本和调试标志。Windows 发布包更新器从 GitHub 独立确认版本和摘要后，优先读中转 ZIP。获取缓存或校验失败会回退 GitHub。源码工作区仍走 Git。
+- 旧版电脑、手机继续沿用原有连接方式。更新缓存复用同一 TCP 端口，无需增加公网端口。
+
 ## 给另一台电脑接入已有服务器
 
 已启用手机邀请的服务器可以直接[用手机邀请新电脑](mobile.md#用手机邀请新电脑)。服务器按电脑分配新线路。保留旧的扫码和手动导入方式。
@@ -42,6 +51,7 @@ go build -trimpath -ldflags="-s -w" -o courier-relay .
 ```sh
 useradd -r -U -s /sbin/nologin -d /nonexistent -M courier-relay
 install -d -o root -g root -m 0755 /opt/courier-relay
+install -d -o courier-relay -g courier-relay -m 0700 /var/lib/courier-relay/releases
 install -d -o root -g courier-relay -m 2750 /etc/courier-relay /etc/courier-relay/rooms
 install -m 0755 courier-relay /opt/courier-relay/courier-relay
 install -m 0644 courier-relay.socket courier-relay.service /etc/systemd/system/

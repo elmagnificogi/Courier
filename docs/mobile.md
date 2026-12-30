@@ -215,13 +215,21 @@ Windows 也可以在解压目录执行 `powershell.exe -NoProfile -ExecutionPoli
 
 开启后台连接后，解锁会复用仍然可用的连接。临时断网时，应用在内存中保留最近同步的窗口、对话和任务记录。标有「只读缓存」的窗口可查看上次内容，等该窗口同步后才能发任务、切换会话或回答问题。重连不会自动重发操作。开启离线阅读后，重新启动应用可先查看加密快照，完整快照只补同步变更，截断的快照会重新拉取任务。移除电脑或检测到授权失效时会清除对应缓存。
 
+### 任务、队列和文件
+
+- 在「任务记录」或会话内点「复制到其他电脑」，编辑任务，可选附上该条回复和共享产物。选择另一台电脑及窗口后，还能切换项目或会话。核对目标后点「加入草稿」或「上传并加入草稿」，最后手动发送。请先检查提示词里的本地路径及敏感信息。复制产物需要两端在线、均支持断点续传，手机分块转发并核对 SHA-256。
+- Cursor 重开导致原窗口消失时，只有唯一匹配的项目窗口、同一个会话 UUID、相同已完成轮次都核对成功，才会自动迁移队列。其他情况到「任务记录 → 待发送 → 迁移队列」选定空闲窗口，确认后依次发送。追加接收情况未确认时需先处理原条目。
+- 「文件」按最后修改时间倒序分页，每页最多 200 个文件，可按文件名搜索。希望聊天直接展示下载入口时，让代理在回复中使用共享目录下文件的完整链接，例如 `[报告](shared/report.pdf)`。链接可引用以前生成的产物，只有文件名时仍需匹配本次任务时间。
+- 进入前台时优先预取上次打开、有未读、置顶、收藏和近期常用的会话。每台电脑每批最多预取两个窗口。
+
 ### 版本检查与服务维护
 
 - 打开应用或回到前台时，手机在后台检查正式版，24 小时内最多自动检查一次，进程重启后沿用上次检查时间和版本结果。检查失败时保留已有结果，可随时手动重试。自动检查只查询版本信息，不会下载或安装应用。
 - 设置齿轮上的红点表示手机或至少一台电脑有新版。点「设置」区分手机更新和电脑更新。「我的电脑」和「管理电脑」只标记已上报版本且有新版安装包的电脑。旧版电脑服务未上报版本时，需先在该电脑上手动升级一次。
 - 在「设置 → 检查手机和电脑更新」可随时手动读取 [Courier 正式发布](https://github.com/elmagnificogi/Courier/releases/latest) 的版本和安装包摘要。安装包名称沿用 `Courier-Android-vX.Y.Z.apk` 和 `Courier-Desktop-vX.Y.Z.zip`，需有 GitHub 提供的 SHA-256 摘要。
 - 手机校验 APK 摘要、包名、版本号和签名后交给系统安装器确认。允许此来源安装后，回到 Courier 再点安装。调试版不能用不同签名的正式版直接覆盖。
-- 打开「管理电脑」，可在支持的电脑上确认重启 Courier，已打开的 IDE 会保持运行。重启或升级会短暂断开连接，建议等任务结束后操作。
+- 在「管理电脑」中可选择空闲后重启或更新，预约后可断开手机连接。队列、提问、审批、文件传输和正在处理的任务会阻止执行。连续两次检查空闲后执行，连接会短暂断开。预约手机可以在执行前取消，服务进程退出会清除预约。
+- 配置新版中转后优先使用缓存下载，失败后回退 GitHub。手机设置为「仅直连」的电脑不会被选作更新中转。电脑更新仍需从 GitHub 独立核对发布摘要，详见[中转部署](relay.md#正式版更新缓存)。
 - 远程升级只支持 Windows 发布包安装，默认关闭。电脑端在 `.env` 设置 `COURIER_ALLOW_UPDATE=1` 并重启后，已配对的手机才可在检查到新版时确认升级。Git 工作区请手动更新。要求电脑可连接 GitHub 和 npm，并已安装带 npm 的 Node.js 22.13 或更新版本。
 - 电脑独立核对最新正式版及摘要，在临时目录安装依赖并再次检查授权和任务状态。只替换程序目录与包清单，保留 `.env` 和 `artifacts`。新版在 45 秒内未通过启动检查会尝试恢复旧版。若系统锁定文件导致恢复不完整，请在电脑上检查 `tmp/courier-update-*/previous`。
 
@@ -249,7 +257,9 @@ npm run mobile -- enable
 ```powershell
 npm run test:mobile
 cd android
-.\gradlew.bat :app:testDebugUnitTest :app:lintDebug :app:assembleDebug
+.\gradlew.bat :app:testReleaseUnitTest :app:lintRelease :app:assembleRelease
 ```
 
-调试包位于 `android/app/build/outputs/apk/debug/app-debug.apk`。覆盖升级应使用同一签名。发布给其他人前请使用自己的发布签名。
+正式构建产物位于 `android/app/build/outputs/apk/release/app-release-unsigned.apk`。交付前必须使用同一套正式密钥在本地签名，并用 `apksigner verify --verbose --print-certs` 验证证书，确认 APK 不可调试。交付文件名为 `Courier-Android-vX.Y.Z.apk`。请勿提交密钥、凭据或个人迁移包。
+
+Windows 发布机可在仓库根目录执行 `./scripts/windows/sign-android-release.ps1`。默认从当前用户的 `%LOCALAPPDATA%\Courier\signing` 读取正式证书与 DPAPI 保护的口令，核对正式指纹、包名、版本号和不可调试标志后写入 `artifacts/release/vX.Y.Z`。使用自有签名的独立部署请显式指定 `-SigningDir` 和 `-ExpectedCertificate`。

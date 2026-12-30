@@ -3,6 +3,23 @@ $ErrorActionPreference = "Continue"
 $root = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 Set-Location $root
 
+# A protected login task may still point at the checkout. Only delegate to
+# the sibling installation that explicitly shares this checkout's data.
+if ((Test-Path -LiteralPath (Join-Path $root ".git")) -and
+    (Test-Path -LiteralPath (Join-Path $root "artifacts\windows\start-desktop-release") -PathType Leaf)) {
+  $desktop = Join-Path (Split-Path $root -Parent) "Courier-Desktop"
+  $data = Get-Item -LiteralPath (Join-Path $desktop "artifacts") -Force -ErrorAction SilentlyContinue
+  $launcher = Join-Path $desktop "scripts\windows\start-courier.ps1"
+  if ($desktop -ne $root -and $data.LinkType -eq "Junction" -and
+      @($data.Target) -contains (Join-Path $root "artifacts") -and
+      !(Test-Path -LiteralPath (Join-Path $desktop ".git")) -and
+      (Test-Path -LiteralPath (Join-Path $desktop "dist\index.js") -PathType Leaf) -and
+      (Test-Path -LiteralPath $launcher -PathType Leaf)) {
+    & $launcher -ServiceOnly:$ServiceOnly
+    exit $LASTEXITCODE
+  }
+}
+
 $tmp = Join-Path $root "tmp"
 New-Item -ItemType Directory -Force -Path $tmp | Out-Null
 $log = Join-Path $tmp "courier-autostart.log"

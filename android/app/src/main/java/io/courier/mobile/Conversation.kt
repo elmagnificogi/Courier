@@ -297,6 +297,7 @@ fun TaskCard(task: Task, computer: String, showOpen: Boolean = true, pc: Pc? = n
             TrackingAction(app, pc, task)
             if (expanded) ReplyImages(app, pc, task.images + task.imageArtifacts())
             ArtifactCards(app, pc, task)
+            CopyTask(app, pc, task)
         }
         Row(verticalAlignment = Alignment.CenterVertically) {
             Label(DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date(task.at)), modifier = Modifier.weight(1f))
@@ -865,6 +866,7 @@ fun Conversation(app: CourierApp, pc: Pc, target: String, back: () -> Unit, tick
                     }
                     ArtifactCards(app, pc, task)
                     TrackingAction(app, pc, task)
+                    CopyTask(app, pc, task)
                 }
                 if (echo != null && pendingSteer == null) localBubble(echo)
                 if (live && !turn.minimized && !turn.questionHidden && (!turn.readOnly || turn.session.isBlank()) &&

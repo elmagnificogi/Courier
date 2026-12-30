@@ -21,7 +21,7 @@ import { awaitingReply, missingReply, replyGraceMs, TaskFlow, viewState } from "
 import { taskHistory } from "./conversationHistory";
 import { computerMaintenance, Maintenance, version } from "./maintenance";
 import { TextStream } from "./stream";
-import { Lane, Outbox, queueReason, scopeOf, steerHoldReason } from "./outbox";
+import { Lane, Outbox, queueReason, readyForNext, scopeOf, steerHoldReason } from "./outbox";
 import { CodexUsage } from "./usage";
 import { fileCommand, MobileFiles, FileTransfers, sharedImage, taskFiles } from "./files";
 
@@ -35,7 +35,10 @@ const command = z.discriminatedUnion("type", [
     text: z.string().max(16000).optional(), id: z.string().uuid(), revision: hex }).strict(),
   z.object({ type: z.literal("tracking"), id: z.string().uuid(), task: z.string().uuid(),
     action: z.enum(["resume", "detach"]) }).strict(),
-  z.object({ type: z.literal("maintenance"), action: z.enum(["restart", "upgrade"]), confirm: z.literal(true),
+  z.object({ type:z.literal("moveQueue"), id:z.string().uuid(), target, session:z.string().min(1).max(2048),
+    version:z.string().uuid(), destination:target, chat:z.string().min(1).max(2048), revision:hex, confirm:z.literal(true) }).strict(),
+  z.object({ type: z.literal("maintenance"), action: z.enum(["restart", "upgrade", "cancel"]), confirm: z.literal(true),
+    idle: z.boolean().optional(),
     version: z.string().regex(/^\d{1,6}\.\d{1,6}\.\d{1,6}$/).optional(), id: z.string().uuid() }).strict(),
   z.object({ type: z.literal("pair"), token: hex, label: z.string().min(1).max(80) }),
   z.object({ type: z.literal("refresh") }),
@@ -118,6 +121,8 @@ export async function serveMobile(store: MobileStore, host: string, port: number
   let maintaining = false;
   let maintenanceText = maintenance?.result?.() ?? "";
   let restarting = false;
+  type Plan = { pin:string; action:"restart"|"upgrade"; version:string | undefined; checks:number };
+  let plan: Plan | undefined;
   const launches = new Map<string, number>();
   const allowed = (socket: WebSocket) => {
     const pin = clients.get(socket);
@@ -135,6 +140,43 @@ export async function serveMobile(store: MobileStore, host: string, port: number
   const idle = () => !transfers.busy && !active.size && !steering.size && !running.size && !cursorWatch.size && !queued.size && !localTasksActive() &&
     ![...views.values()].some(v => v.busy || !!v.question) &&
     ![...browsers.values()].some(b => [...b.views.values()].some(v => v.busy || !!v.question));
+  const canMaintain = () => idle() && !probes.size && !outbox.list().length &&
+    ![...views.values(), ...[...browsers.values()].flatMap(b => [...b.views.values()])]
+      .some(v => v.questionHidden || v.cursorApproval || v.codexApproval);
+  const state = (text: string) => {
+    maintenanceText = text;
+    broadcast({ type:"maintenanceState", text, scheduled:!!plan });
+  };
+  function clearPlan() {
+    const pin = plan?.pin;
+    plan = undefined;
+    if (pin && ![...clients.values()].includes(pin)) browsers.delete(pin);
+  }
+  async function maintain(job:Plan) {
+    if (!maintenance || maintaining || restarting || closed || !store.authorized(job.pin) || !canMaintain())
+      throw new Error("仍有任务、队列或提问，请稍后再试。");
+    maintaining = true;
+    try {
+      if (job.action === "restart") {
+        restarting = true;
+        const text = await maintenance.restart();
+        restarting = !text.startsWith("重启失败");
+        state(text);
+        setTimeout(() => { maintaining = false; restarting = false; }, 10000).unref();
+      } else {
+        if (!maintenance.upgrade || !job.version) throw new Error("该安装未启用远程升级。");
+        state("正在下载并校验 Courier " + job.version);
+        maintenance.upgrade(job.version, () => !closed && store.authorized(job.pin) && canMaintain(), (text, committed) => {
+          restarting = maintaining = !!committed;
+          state(text);
+        });
+      }
+    } catch (error) {
+      maintaining = restarting = false;
+      state("维护未执行，请检查电脑状态。");
+      throw error;
+    }
+  }
   const reasons = new Map<string, string>();
   const sendLanes = (socket: WebSocket) => {
     const owner = clients.get(socket);
@@ -307,9 +349,10 @@ export async function serveMobile(store: MobileStore, host: string, port: number
     if (allowed(socket)) emit(socket, { type: "synced", seq: high, ids });
   };
   const refresh = async (force = false) => {
-    if (!clients.size && !outbox.list().length) return;
+    if (!plan && !clients.size && !outbox.list().length) return;
     if (polling) { forcePending ||= force; return; }
     polling = true;
+    const pending = plan;
     try {
       if (force || Date.now() < scanUntil || Date.now() - scanned > 10000) {
         const debug = await discover();
@@ -369,6 +412,23 @@ export async function serveMobile(store: MobileStore, host: string, port: number
         }
         await Promise.all([...browsers].map(([pin,b]) => refreshDevice(pin,b,target,force)));
       }));
+      if (pending && pending === plan && !closed) {
+        if (!store.authorized(pending.pin)) {
+          clearPlan();
+          state("已取消维护，设备授权已撤销。");
+        } else {
+          const available = windows.every(w => w.target === local?.info.target
+            ? browsers.get(pending.pin)?.views.has(w.target) : views.has(w.target));
+          if (!available || !canMaintain()) pending.checks = 0;
+          else if (++pending.checks >= 2) {
+            clearPlan();
+            await maintain(pending);
+          }
+        }
+      }
+    } catch (error) {
+      if (pending) pending.checks = 0;
+      throw error;
     } finally {
       polling = false;
       if (forcePending && !closed) {
@@ -431,7 +491,7 @@ export async function serveMobile(store: MobileStore, host: string, port: number
   }
   async function dispatch(socket: WebSocket, pin: string, msg: z.infer<typeof command>) {
     if (msg.type === "pair") return;
-    if (restarting && ["send", "steer", "queueSteer", "launch", "control", "switch", "file", "outbox","tracking"].includes(msg.type))
+    if (restarting && ["moveQueue","send", "steer", "queueSteer", "launch", "control", "switch", "file", "outbox","tracking"].includes(msg.type))
       throw new Error("服务正在重启，请等待电脑重新上线。");
     if (msg.type === "file") {
       if (msg.op === "preview") {
@@ -464,32 +524,36 @@ export async function serveMobile(store: MobileStore, host: string, port: number
     }
     if (msg.type === "refresh") { await refresh(true); return; }
     if (msg.type === "maintenance") {
-      if (!maintenance || maintaining) throw new Error("服务维护不可用或正在执行。");
-      if (!idle()) throw new Error("仍有任务或提问，请先处理再维护。");
-      const acknowledge = (text: string) => emit(socket, { type: "maintenanceResult", id: msg.id, text });
-      maintaining = true;
-      try {
-        if (msg.action === "restart") {
-          const text = await maintenance.restart();
-          restarting = !text.startsWith("重启失败");
-          acknowledge(text);
-          setTimeout(() => { maintaining = false; restarting = false; }, 10000).unref();
-        } else {
-          if (!maintenance.upgrade || !msg.version) throw new Error("该安装未启用远程升级。");
-          maintenanceText = "正在下载并校验 Courier " + msg.version;
-          maintenance.upgrade(msg.version, () => !closed && store.authorized(pin) && idle(), (text, committed) => {
-            restarting = maintaining = !!committed;
-            maintenanceText = text;
-            broadcast({ type: "maintenanceState", text });
-          });
-          broadcast({ type: "maintenanceState", text: maintenanceText });
-          acknowledge(maintenanceText);
-        }
-      } catch (error) {
-        maintaining = false;
-        throw error;
+      if (!maintenance || maintaining || restarting) throw new Error("服务维护不可用或正在执行。");
+      if (msg.action === "cancel") {
+        if (!plan || plan.pin !== pin) throw new Error("没有本机可取消的预约。");
+        clearPlan();
+        state("已取消预约");
+      } else {
+        if (plan) throw new Error("已有维护预约，请先取消。");
+        if (msg.action === "upgrade" && (!maintenance.upgrade || !msg.version))
+          throw new Error("该安装未启用远程升级。");
+        const job = { pin, action:msg.action, version:msg.version, checks:0 };
+        if (msg.idle) {
+          browse(pin);
+          plan = job;
+          state(msg.action === "restart" ? "空闲后重启服务" : "空闲后更新至 " + msg.version);
+        } else await maintain(job);
       }
-      return;
+      return emit(socket, { type:"maintenanceResult", id:msg.id, text:maintenanceText });
+    }
+    if (msg.type === "moveQueue") {
+      const lane = outbox.get(msg.target,msg.session);
+      const view = await native.get(msg.destination)?.view();
+      if (!lane || !view || view.target !== msg.destination || view.session !== msg.chat || view.revision !== msg.revision ||
+          lane.owner !== pin || !lane.target.startsWith("cursor:uia-") || active.has(msg.destination) ||
+          running.has(scopeOf(msg.destination,msg.chat)) || queued.has(scopeOf(msg.destination,msg.chat)) ||
+          !allowed(socket) || closed || maintaining || restarting || windows.some(w => w.target === msg.target) ||
+          !windows.some(w => w.target === msg.destination) || !movable(lane))
+        throw new Error("窗口或会话已变化，请重新核对。");
+      outbox.rebind(lane,pin,msg.version,view);
+      lanesChanged();
+      return emit(socket, { type:"outboxResult", id:msg.id });
     }
     if (msg.type === "launch") {
       if (!launch) throw new Error("此电脑不支持从手机启动客户端。");
@@ -1137,6 +1201,11 @@ export async function serveMobile(store: MobileStore, host: string, port: number
     save(original);
   }
 
+  function movable(lane:Lane) {
+    const scope = scopeOf(lane.target,lane.session);
+    return !lane.heldSteer && !active.has(lane.target) && !running.has(scope) && !queued.has(scope) &&
+      !probes.has(scope) && !steering.has(scope) && ![...cursorWatch.values()].some(t => t.target === lane.target);
+  }
   async function drain(lane: Lane) {
     const { target, session, owner, after } = lane;
     const scope = scopeOf(target, session);
@@ -1149,8 +1218,22 @@ export async function serveMobile(store: MobileStore, host: string, port: number
     const previous = after ? store.task(after) : undefined;
     if (after && previous?.status !== "done") return explain(lane, queueReason(lane,previous));
     if (running.has(scope) || queued.has(scope) || active.has(target)) return explain(lane, "等待窗口空闲");
-    if (!windows.some(w => w.target === target) && target !== local?.info.target)
-      return explain(lane, "等待原窗口上线");
+    if (!windows.some(w => w.target === target) && target !== local?.info.target) {
+      if (!target.startsWith("cursor:uia-") || !movable(lane)) return explain(lane,"等待原窗口上线");
+      // Only a stable transcript UUID AND the original completed turn can authorize automatic routing.
+      const candidates = [...native.values()].filter(agent => previous?.cursorProject &&
+        agent.project === previous.cursorProject && !agent.info.agentWindow);
+      const dest = candidates.length === 1 ? views.get(candidates[0]!.info.target) : undefined;
+      if (!polling && previous && previous.target === target && previous.session === session &&
+          /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(session) && dest && dest.session === session &&
+          !!previous.turnId && previous.turnId === dest.turnId && !dest.failed && !dest.stopped &&
+          readyForNext(lane, {...dest,target}, previous) && !outbox.get(dest.target,session)) {
+        outbox.rebind(lane,owner,lane.version,dest);
+        lanesChanged();
+        return;
+      }
+      return explain(lane, "等待原窗口上线，或手动选择新的 Cursor 会话");
+    }
     probes.add(scope);
     try {
       const source = resolve(target);
@@ -1179,11 +1262,11 @@ export async function serveMobile(store: MobileStore, host: string, port: number
       clearInterval(timer);
       clients.set(socket, pin);
       browse(pin);
-      emit(socket, { type: "ready", v: 1, version, maintenance: maintenanceText, name, pin: identity.pin, ...(host ? {} : { routes: paths.routes }),
-        features: [...(streams.has(socket) ? ["fileResume", "queueActions", "queueReceipts", "receiptBatch", "switchAck", "reading", "outbox", "parallel", "tracking", "stream", "delivery", "usage", "historyDelta", ...(local ? ["steer", "steerPosition", "queueSteer", "queueRestore"] : [])] : []), "history", "receipts", "delta", "files", "imagePreview", "codexProjects", ...(launch ? ["launchDesktop"] : []),
+      emit(socket, { type: "ready", v: 1, version, maintenance: maintenanceText, scheduled:!!plan, name, pin: identity.pin, ...(host ? {} : { routes: paths.routes }),
+        features: [...(streams.has(socket) ? ["fileSearch", "moveQueue", "fileResume", "queueActions", "queueReceipts", "receiptBatch", "switchAck", "reading", "outbox", "parallel", "tracking", "stream", "delivery", "usage", "historyDelta", ...(local ? ["steer", "steerPosition", "queueSteer", "queueRestore"] : [])] : []), "history", "receipts", "delta", "files", "imagePreview", "codexProjects", ...(launch ? ["launchDesktop"] : []),
           ...(local ? ["codexReviewSetup", ...(codexReviews.accessChange(socket,pin)?.enabled ? ["codexReview"] : [])] : []),
           ...(access?.cursor ? ["cursorReviewSetup","agentReview", ...(reviews.accessChange(socket,pin)?.enabled ? ["cursorReview"] : [])] : []),
-          ...(launch && access?.cursor ? ["launchAgents"] : []), ...(maintenance ? ["restart"] : []),
+          ...(launch && access?.cursor ? ["launchAgents"] : []), ...(maintenance ? ["restart", "idleMaintenance"] : []),
           ...(maintenance?.upgrade ? ["upgrade"] : [])] });
       if (streams.has(socket)) emit(socket, { type: "reading", rows: store.reading(pin) });
       snapshot(socket);
@@ -1192,7 +1275,7 @@ export async function serveMobile(store: MobileStore, host: string, port: number
       void replay(socket, Number.isSafeInteger(offset) && offset > 0 ? offset : 0).catch(() => socket.terminate());
     };
     socket.on("close", () => { clearInterval(timer); clients.delete(socket);
-      if (![...clients.values()].includes(pin)) browsers.delete(pin);
+      if (plan?.pin !== pin && ![...clients.values()].includes(pin)) browsers.delete(pin);
       void files.get(socket)?.close(); });
     if (store.authorized(pin)) authorize();
     else {
@@ -1276,9 +1359,9 @@ export async function serveMobile(store: MobileStore, host: string, port: number
         if (change) emit(socket,change);
       }
     }
-    void refresh().catch(() => logger.warn("手机窗口刷新失败"));
+    void refresh(!!plan && !!plan.checks).catch(() => logger.warn("手机窗口刷新失败"));
   }, 2000);
-  return { server, paths, idle: () => !maintaining && !restarting && idle(), close: () => {
+  return { server, paths, idle: () => !plan && !maintaining && !restarting && idle(), close: () => {
     closed = true;
     transfers.close();
     paths.close();

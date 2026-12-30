@@ -861,7 +861,7 @@ async function test() {
     assert.equal((await once(withoutCert, "close"))[0], 4003);
     const connect = (since = 0) => {
       const socket = new WebSocket(url + "?since=" + since, { ...tls, key: phone.private, cert: phone.cert });
-      const events: Array<{ type: string; code?: string; replay?: boolean; task?: Task; seq?: number;
+      const events: Array<{ type: string; text?: string; code?: string; replay?: boolean; task?: Task; seq?: number;
         id?: string; accepted?: boolean; data?: string; done?: boolean; path?: string; offset?: number;
         diff?: string; files?: {key:string}[]; rows?: {prompt:string; stamp?:string; reuse?:string}[]; features?: string[] }> = [];
       socket.on("message", data => events.push(JSON.parse(data.toString())));
@@ -892,7 +892,7 @@ async function test() {
     assert.equal(db.approve(token, code!), true);
     assert.equal(db.approve(token, code!), false);
     assert.deepEqual((await first.get("ready")).features,
-      ["history","receipts","delta","files","imagePreview","codexProjects","launchDesktop","restart","upgrade"]);
+      ["history","receipts","delta","files","imagePreview","codexProjects","launchDesktop","restart","idleMaintenance","upgrade"]);
     await first.get("view");
     await first.get("synced");
     await testMobileFlow(tmp, pin, { ...tls, cert: phone.cert, key: phone.private });
@@ -906,6 +906,20 @@ async function test() {
     first.send({ type: "maintenance", action: "upgrade", id: upgradeId, confirm: true, version: "0.9.0" });
     assert.equal((await first.get("maintenanceResult")).id, upgradeId);
     assert.deepEqual(maintenance, ["0.9.0"]);
+    first.send({ type:"maintenance", action:"restart", id:randomUUID(), confirm:true, idle:true });
+    assert.match((await first.get("maintenanceResult")).text ?? "", /空闲/);
+    first.send({ type:"maintenance", action:"cancel", id:randomUUID(), confirm:true });
+    assert.match((await first.get("maintenanceResult")).text ?? "", /已取消/);
+    assert.deepEqual(maintenance, ["0.9.0"]);
+    view.busy = true;
+    first.send({ type:"maintenance", action:"upgrade", version:"0.9.1", id:randomUUID(), confirm:true, idle:true });
+    assert.match((await first.get("maintenanceResult")).text ?? "", /空闲/);
+    // Two full polling periods while busy must not start maintenance.
+    await delay(4200);
+    assert.deepEqual(maintenance, ["0.9.0"]);
+    view.busy = false;
+    for (let i = 0; i < 60 && maintenance.length === 1; ++i) await delay(100);
+    assert.deepEqual(maintenance, ["0.9.0", "0.9.1"]);
     for (const client of ["cursor","codex"]) {
       const message={type:"launch",id:randomUUID(),ide:client};
       first.send(message);
@@ -1039,7 +1053,7 @@ async function test() {
     const restartId = randomUUID();
     resumed.send({ type: "maintenance", action: "restart", id: restartId, confirm: true });
     assert.equal((await resumed.get("maintenanceResult")).id, restartId);
-    assert.deepEqual(maintenance, ["0.9.0", "restart"]);
+    assert.deepEqual(maintenance, ["0.9.0", "0.9.1", "restart"]);
     const duringRestart = { ...send, id: randomUUID() };
     resumed.send(duringRestart);
     assert.equal((await resumed.get("error")).id, duringRestart.id);

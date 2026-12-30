@@ -41,9 +41,8 @@ private const val DAY_MS = 24L * 60 * 60 * 1000
 
 internal fun checkDue(last: Long, now: Long) = last <= 0 || now < last || now - last >= DAY_MS
 
-// One process-wide request covers the phone and every paired computer. Only
-// the public release endpoint is queried, without sending any device details.
-internal class ReleaseChecks(private val prefs: SharedPreferences) {
+// One process-wide request covers the phone and every paired computer.
+internal class ReleaseChecks(private val prefs: SharedPreferences, private val route: () -> RelayRoute? = { null }) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     var release by mutableStateOf(Release.decode(prefs.getString("latestRelease", null)))
         private set
@@ -62,12 +61,19 @@ internal class ReleaseChecks(private val prefs: SharedPreferences) {
         problem = ""
         scope.launch {
             try {
-                val fresh = latest()
+                val relay = route()
+                val cached = relay?.let { runCatching { it.releaseIndex() }.getOrNull() }
+                coroutineContext.ensureActive()
+                val fresh = if (cached != null && !manual && release?.let { newer(it.version, cached.version) } != true)
+                    cached else try { latest() } catch (e: Exception) {
+                        coroutineContext.ensureActive()
+                        cached?.takeIf { release?.let { old -> newer(old.version, it.version) } != true } ?: throw e
+                    }
                 prefs.edit().putString("latestRelease", fresh.encode()).apply()
                 release = fresh
             } catch (e: Exception) {
                 coroutineContext.ensureActive()
-                if (manual) problem = "暂时无法从 GitHub 获取版本，请稍后重试。"
+                if (manual) problem = "暂时无法获取版本，请稍后重试。"
             } finally {
                 checking = false
             }
@@ -164,16 +170,29 @@ private suspend fun download(app: CourierApp, release: Release, progress: (Strin
     val file = File(dir, "Courier.apk")
     val partial = File.createTempFile("incoming", ".apk", dir)
     try {
-        val digest = MessageDigest.getInstance("SHA-256")
-        val call = http.newCall(Request.Builder().url(url).build())
-        receiveUpdate(call, partial, digest) { label ->
-            withContext(Dispatchers.Main.immediate) { progress(label) }
+        val route = withContext(Dispatchers.Main.immediate) { app.updateRoute() }
+        val mirrored = if (route == null) false else try {
+            route.receiveApk(partial, checkNotNull(release.apkHash)) { label ->
+                withContext(Dispatchers.Main.immediate) { progress(label) }
+            }
+            true
+        } catch (_: Exception) {
+            ensureActive()
+            false
+        }
+        if (!mirrored) {
+            val digest = MessageDigest.getInstance("SHA-256")
+            val call = http.newCall(Request.Builder().url(url).build())
+            receiveUpdate(call, partial, digest) { label ->
+                withContext(Dispatchers.Main.immediate) { progress(label) }
+            }
+            check(digest.hexDigest() == release.apkHash) { "安装包校验失败。" }
         }
         withContext(Dispatchers.Main.immediate) { progress("正在校验安装包…") }
-        check(digest.hexDigest() == release.apkHash) { "安装包校验失败。" }
         val pm = app.packageManager
         val info = pm.getPackageArchiveInfo(partial.path, PackageManager.GET_SIGNATURES)
         check(info != null && info.packageName == app.packageName && info.versionName == version &&
+            info.applicationInfo?.flags?.and(android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) == 0 &&
             info.versionCode > BuildConfig.VERSION_CODE) { "安装包与当前版本不兼容。" }
         val current = pm.getPackageInfo(app.packageName, PackageManager.GET_SIGNATURES).signatures
         check(!current.isNullOrEmpty() && current.contentEquals(info.signatures)) {
@@ -203,7 +222,7 @@ internal fun UpdateSettings(app: CourierApp) {
             try { block() }
             catch (e: Exception) {
                 coroutineContext.ensureActive()
-                problem = if (e is IllegalStateException) e.message.orEmpty() else "无法连接 GitHub 或读取安装包，请稍后再试。"
+                problem = if (e is IllegalStateException) e.message.orEmpty() else "无法下载或读取安装包，请稍后再试。"
             } finally { busy = ""; job = null }
         }
     }
@@ -228,7 +247,7 @@ internal fun UpdateSettings(app: CourierApp) {
                     Label(busy, modifier = Modifier.weight(1f))
                     TextButton({ job?.cancel() }) { Text("取消") }
                 } else TextButton({
-                    action(if (ready == null) "正在连接 GitHub…" else "准备安装…") {
+                    action(if (ready == null) "正在连接更新源…" else "准备安装…") {
                         val cached = ready
                         val file = if (cached != null && withContext(Dispatchers.IO) { cached.exists() }) cached
                             else download(app, release) { busy = it }.also { ready = it }

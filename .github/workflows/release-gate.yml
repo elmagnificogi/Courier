@@ -87,4 +87,4 @@ jobs:
           packages: 'platform-tools'
       - run: sdkmanager "platforms;android-35" "build-tools;35.0.0"
       - name: JVM tests, lint and debug APK
-        run: bash android/gradlew -p android --no-daemon :app:testDebugUnitTest :app:lintDebug :app:assembleDebug
+        run: bash android/gradlew -p android --no-daemon :app:testReleaseUnitTest :app:lintRelease :app:assembleRelease

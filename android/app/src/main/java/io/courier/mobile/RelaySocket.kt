@@ -10,11 +10,12 @@ import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
 import javax.net.SocketFactory
 
-private fun String.bytesFromHex() = chunked(2).map { it.toInt(16).toByte() }.toByteArray()
+internal fun String.bytesFromHex() = chunked(2).map { it.toInt(16).toByte() }.toByteArray()
 
-fun RelayRoute.proof(nonce: ByteArray): ByteArray {
+fun RelayRoute.proof(nonce: ByteArray, role: Char = 'C'): ByteArray {
+    require(role == 'C' || role == 'M' || role == 'U')
     require(nonce.size == 32)
-    val header = byteArrayOf('C'.code.toByte()) + route.bytesFromHex()
+    val header = byteArrayOf(role.code.toByte()) + route.bytesFromHex()
     val mac = Mac.getInstance("HmacSHA256")
     mac.init(SecretKeySpec(phoneKey.bytesFromHex(), "HmacSHA256"))
     mac.update(header)

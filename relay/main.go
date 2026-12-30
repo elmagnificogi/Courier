@@ -69,6 +69,7 @@ type broker struct {
 	rooms   map[string]*room
 	pending map[string]int
 	invites *invitationService
+	updates *releaseCache
 }
 
 func (b *broker) authenticate(c net.Conn) (string, byte, error) {
@@ -117,9 +118,9 @@ func (b *broker) authenticate(c net.Conn) (string, byte, error) {
 	}
 	var secret string
 	switch req[0] {
-	case 'H':
+	case 'H', 'D':
 		secret = cred.PCKey
-	case 'C':
+	case 'C', 'M', 'U':
 		secret = cred.PhoneKey
 	default:
 		return "", 0, denied
@@ -133,6 +134,12 @@ func (b *broker) authenticate(c net.Conn) (string, byte, error) {
 	mac.Write(challenge)
 	if !hmac.Equal(mac.Sum(nil), req[17:]) {
 		return "", 0, denied
+	}
+	if role := req[0]; role == 'M' || role == 'U' || role == 'D' {
+		if b.updates != nil {
+			b.updates.send(c, role, key)
+		}
+		return "", 0, nil
 	}
 	return id, req[0], nil
 }
@@ -154,7 +161,7 @@ func (b *broker) handle(c net.Conn) {
 		}
 	}()
 	id, role, err := b.authenticate(c)
-	if err != nil {
+	if err != nil || role == 0 {
 		return
 	}
 	if role == 'I' {
@@ -326,6 +333,10 @@ func main() {
 		log.Fatal(err)
 	}
 	b := &broker{root: dir, rooms: make(map[string]*room), invites: invites}
+	if dir == root && os.Getenv("COURIER_RELAY_UPDATES") != "0" {
+		b.updates = newReleaseCache("/var/lib/courier-relay/releases")
+		go b.updates.run()
+	}
 	slots := make(chan struct{}, 256)
 	log.Print("Courier relay ready")
 	for {

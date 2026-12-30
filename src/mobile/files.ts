@@ -12,6 +12,7 @@ const limit = 128 * 1024 * 1024;
 export const fileCommand = z.object({
   type: z.literal("file"), id: z.string().uuid(),
   detail: z.boolean().optional(),
+  search: z.string().max(140).optional(),
   op: z.enum(["preview", "list", "upload", "download", "cancel", "diff"]),
   transfer: z.string().uuid().optional(), checksum: z.string().regex(/^[0-9a-f]{64}$/).optional(),
   name: z.string().max(160).optional(), key: z.string().max(64).optional(),
@@ -39,9 +40,8 @@ export async function shared(dir: string) {
     if (!s?.isFile() || s.nlink !== 1 || s.size > limit) continue;
     files.push({ name: item.name, size: s.size, at: Math.floor(s.mtimeMs),
       key: sha(JSON.stringify([item.name, s.size, s.mtimeMs, s.ino])) });
-    if (files.length >= 200) break;
   }
-  return files.sort((a,b) => b.at - a.at);
+  return files.sort((a,b) => b.at - a.at || a.name.localeCompare(b.name));
 }
 
 async function openShared(dir: string, key?: string) {
@@ -83,7 +83,7 @@ async function diff() {
   return safe.length > 160000 ? safe.slice(0,160000) + "\n…差异过长，已截断" : safe;
 }
 
-type Transfer = { digest: ReturnType<typeof createHash>; id: string; handle: FileHandle; offset: number; part?: string; output?: string; key?: string; size?: number };
+type Transfer = { digest: ReturnType<typeof createHash>; id: string; handle: FileHandle; offset: number; part?: string; output?: string; key?: string; name?: string; size?: number };
 
 export class MobileFiles {
   private transfer: Transfer | undefined;
@@ -112,7 +112,12 @@ export class MobileFiles {
     clearTimeout(this.idle);
     try {
       if (m.op === "cancel") { await this.reset(); return {done:true}; }
-      if (m.op === "list") return { files: await shared(this.dir), folder: resolve(this.dir, "shared"), diffEnabled: !!process.env.COURIER_MOBILE_DIFF_ROOT };
+      if (m.op === "list") {
+        const query = m.search?.trim().normalize("NFC").toLowerCase();
+        const matches = (await shared(this.dir)).filter(f => !query || f.name.normalize("NFC").toLowerCase().includes(query));
+        return { files: matches.slice(m.offset, m.offset + 200), total: matches.length,
+          folder: resolve(this.dir, "shared"), diffEnabled: !!process.env.COURIER_MOBILE_DIFF_ROOT };
+      }
       if (m.op === "diff") return { diff: await diff() };
       if (!this.transfer && !m.offset) {
         if (m.op === "upload") {
@@ -124,7 +129,7 @@ export class MobileFiles {
             handle:await open(part, "wx", 0o600), offset:0 };
         } else {
           const { entry, handle } = await openShared(this.dir, m.key);
-          this.transfer = { digest:createHash("sha256"), id:m.id, handle, key:entry.key, offset:0, size:entry.size };
+          this.transfer = { digest:createHash("sha256"), id:m.id, handle, name:entry.name, key:entry.key, offset:0, size:entry.size };
         }
       }
       const t = this.transfer;
@@ -154,8 +159,9 @@ export class MobileFiles {
       t.digest.update(bytes.subarray(0,bytesRead));
       if (done) {
         const info = await t.handle.stat();
-        const entry = (await shared(this.dir)).find(f => f.key === t.key);
-        if (!entry || info.size !== entry.size || Math.floor(info.mtimeMs) !== entry.at)
+        const pathInfo = await lstat(join(await folder(this.dir, "shared"), t.name!));
+        if (![info, pathInfo].every(s => s.isFile() && s.nlink === 1 &&
+            sha(JSON.stringify([t.name, s.size, s.mtimeMs, s.ino])) === t.key))
           throw new Error("下载期间文件已变化，请重新下载。");
         await this.reset();
       }
@@ -177,7 +183,20 @@ export class MobileFiles {
 export async function taskFiles(dir: string, text: string, since: number) {
   if (!text) return [];
   const names = text.normalize("NFC");
+  const links = new Set<string>();
+  const root = resolve(dir, "shared").replace(/\\/g, "/").normalize("NFC");
+  for (const match of names.matchAll(/\]\(\s*<?([^<>\r\n]+?)>?\s*\)(?=\s|$|[.,，。；）])|[`「"]([^`」"\r\n]+)[`」"]/g)) {
+    let link = (match[1] ?? match[2]!).trim();
+    try { link = decodeURIComponent(link); } catch { continue; }
+    link = link.replace(/\\/g, "/").replace(/^file:\/\/\/(?=[A-Za-z]:)/i, "").replace(/^\.\//, "");
+    const split = link.lastIndexOf("/");
+    const parent = link.slice(0, split);
+    if (parent === root || (process.platform === "win32" && parent.toLowerCase() === root.toLowerCase()) ||
+        parent === "shared" || parent === "artifacts/mobile/shared")
+      links.add(link.slice(split + 1));
+  }
   return (await shared(dir)).filter(f => {
+    if (links.has(f.name.normalize("NFC"))) return true;
     if (f.at + 1000 < since) return false;
     const escaped = f.name.normalize("NFC").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     return new RegExp("(?<![\\p{L}\\p{N}_.-])" + escaped + "(?![\\p{L}\\p{N}_-]|\\.\\w)", "u").test(names);

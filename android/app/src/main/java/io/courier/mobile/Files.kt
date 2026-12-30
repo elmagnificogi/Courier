@@ -107,6 +107,10 @@ fun FilePanel(app: CourierApp, pc: Pc, attach: Boolean, close: () -> Unit, inser
     val pin = pc.endpoint.pin
     val scope = rememberCoroutineScope()
     var files by remember { mutableStateOf(emptyList<Artifact>()) }
+    var search by remember(pin) { mutableStateOf("") }
+    var applied by remember(pin) { mutableStateOf("") }
+    var next by remember(pin) { mutableIntStateOf(0) }
+    var total by remember(pin) { mutableIntStateOf(0) }
     var folder by remember { mutableStateOf("") }
     var diffEnabled by remember { mutableStateOf(false) }
     var diff by remember { mutableStateOf<String?>(null) }
@@ -137,13 +141,19 @@ fun FilePanel(app: CourierApp, pc: Pc, attach: Boolean, close: () -> Unit, inser
             } finally { working = false }
         }
     }
-    fun refresh() = run { id ->
-        val result = app.request(pin, fileMessage("list", id))
+    fun refresh(append: Boolean = false) = run { id ->
+        val query = if (append) applied else search.trim()
+        val offset = if (append) next else 0
+        val result = app.request(pin, fileMessage("list", id).put("offset", offset).put("search", query))
         folder = result.optString("folder")
         diffEnabled = result.optBoolean("diffEnabled")
-        files = result.getJSONArray("files").mapRows {
+        val page = result.getJSONArray("files").mapRows {
             Artifact(it.getString("key"), it.getString("name"), it.getLong("size"), it.getLong("at"))
         }
+        files = if (append) (files + page).distinctBy { it.key } else page
+        next = offset + page.size
+        total = if (page.isEmpty()) next else result.optInt("total", next)
+        applied = query
     }
     val pick = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) run(true) { id ->
@@ -182,11 +192,21 @@ fun FilePanel(app: CourierApp, pc: Pc, attach: Boolean, close: () -> Unit, inser
                         Text("将输出目录加入草稿")
                     }
                 }
+                if ("fileSearch" in pc.features) Row(verticalAlignment = Alignment.CenterVertically) {
+                    OutlinedTextField(search, { search = it.take(140) }, Modifier.weight(1f),
+                        singleLine = true, placeholder = { Text("搜索文件名") })
+                    TextButton({ refresh() }, enabled = !working && pc.online) { Text("搜索") }
+                }
                 LazyColumn(Modifier.weight(1f).fillMaxWidth()) {
                     if (!working && files.isEmpty()) item { Label("暂无共享文件") }
                     items(files, key = { it.key }) { file ->
                         Box(Modifier.padding(vertical = 8.dp)) {
                             DownloadRow(app, pc, file, download, panel = true, enabled = !working && !channelBusy)
+                        }
+                    }
+                    if (next < total) item {
+                        TextButton({ refresh(true) }, enabled = !working && pc.online) {
+                            Text("加载更多 · 已显示 " + files.size + " / " + total)
                         }
                     }
                 }

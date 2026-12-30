@@ -99,6 +99,7 @@ async function watch(compiled, limits = defaults) {
   function launch() {
     if (stopped || fs.existsSync(stopFile)) return stop();
     const env = { ...process.env, COURIER_WATCH_WORKER: "1" };
+    if (compiled) env.NODE_ENV = "production";
     if (!checking) delete env.COURIER_CHECK_START;
     let child, port, readyVersion, healthySince, timer, lastBusy = false, misses = 0;
     let requested = false, restarting = false, done = false;
@@ -199,4 +200,9 @@ async function watch(compiled, limits = defaults) {
 }
 
 module.exports = { watch };
-if (require.main === module) watch(false).catch(error => { console.error(error); process.exitCode = 1; });
+if (require.main === module) {
+  // Keep Git checkouts live, but always use the shipped build in Windows packages.
+  const root = path.resolve(__dirname, "../..");
+  const compiled = !fs.existsSync(path.join(root, ".git")) && fs.existsSync(path.join(root, "dist/index.js"));
+  watch(compiled).catch(error => { console.error(error); process.exitCode = 1; });
+}

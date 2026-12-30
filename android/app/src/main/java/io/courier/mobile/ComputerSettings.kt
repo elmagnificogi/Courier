@@ -79,9 +79,10 @@ internal fun ComputerSettings(app: CourierApp, back: () -> Unit) {
                         if (pc.endpoint.relay == null) Label("未配置中转，直连或扫码同步")
                         if (upgrade && "upgrade" !in pc.features) Label("请在电脑端手动更新或启用远程升级。")
                         Row(Modifier.horizontalScroll(rememberScrollState())) {
-                            if (pc.online && "restart" in pc.features)
+                            if (pc.online && pc.scheduled) TextButton({ dialog = "cancel" }, enabled = !busy) { Text("取消预约") }
+                            if (pc.online && !pc.scheduled && "restart" in pc.features)
                                 TextButton({ dialog = "restart" }, enabled = !busy) { Text("重启服务") }
-                            if (pc.online && upgrade && "upgrade" in pc.features)
+                            if (pc.online && !pc.scheduled && upgrade && "upgrade" in pc.features)
                                 TextButton({ dialog = "upgrade" }, enabled = !busy) { Text("升级服务") }
                             TextButton({ dialog = "remove" }) { Text("移除配对", color = rust) }
                         }
@@ -94,13 +95,27 @@ internal fun ComputerSettings(app: CourierApp, back: () -> Unit) {
                             placeholder = { Text(pc.serverName) }, supportingText = { Text("留空恢复原名称") }) },
                         confirmButton = { TextButton({ app.rename(pin, name); dialog = "" }) { Text("保存") } },
                         dismissButton = { TextButton({ dialog = "" }) { Text("取消") } })
-                    "restart", "upgrade" -> {
+                    "cancel", "restart", "upgrade" -> {
                         val action = dialog
                         val update = action == "upgrade"
+                        val cancel = action == "cancel"
+                        var idle by remember(action) { mutableStateOf("idleMaintenance" in pc.features && !cancel) }
                         AlertDialog(onDismissRequest = { dialog = "" },
-                            title = { Text(pc.endpoint.name + if (update) " · 升级至 " + release?.version else " · 重启 Courier") },
-                            text = { Text((if (update) "将从 GitHub 下载正式版。启动检查失败时自动回滚。" else "") +
-                                "连接会短暂断开，可能中断任务跟踪。已打开的应用会保持运行。") },
+                            title = { Text(pc.endpoint.name + when {
+                                cancel -> " · 取消预约"
+                                update -> " · 更新至 " + release?.version
+                                else -> " · 重启 Courier"
+                            }) },
+                            text = { Column {
+                                if (cancel) Text(pc.maintenance) else {
+                                    if ("idleMaintenance" in pc.features) Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Checkbox(idle, { idle = it })
+                                        Text(if (update) "空闲后更新" else "空闲后重启")
+                                    }
+                                    Text(if (idle) "等任务、队列和文件传输结束后执行，手机可断开。服务退出后预约失效。"
+                                         else "连接会短暂断开，已打开的应用会保持运行。")
+                                }
+                            } },
                             confirmButton = { TextButton({
                                 dialog = ""
                                 busy = true
@@ -108,6 +123,7 @@ internal fun ComputerSettings(app: CourierApp, back: () -> Unit) {
                                     try {
                                         val cmd = obj("type" to "maintenance", "id" to UUID.randomUUID().toString(),
                                             "action" to action, "confirm" to true)
+                                        if (idle) cmd.put("idle", true)
                                         if (update) cmd.put("version", release?.version)
                                         app.note(app.request(pin, cmd).getString("text"))
                                     } catch (_: TimeoutCancellationException) {
@@ -117,8 +133,8 @@ internal fun ComputerSettings(app: CourierApp, back: () -> Unit) {
                                         app.note(e.message ?: "操作失败")
                                     } finally { busy = false }
                                 }
-                            }, enabled = pc.online && action in pc.features && (!update || upgrade)) {
-                                Text(if (update) "确认升级" else "确认重启")
+                            }, enabled = pc.online && (if (cancel) pc.scheduled else !pc.scheduled && action in pc.features && (!update || upgrade))) {
+                                Text(when { cancel -> "确认取消"; idle -> "确认预约"; update -> "确认更新"; else -> "确认重启" })
                             } }, dismissButton = { TextButton({ dialog = "" }) { Text("取消") } })
                     }
                 }

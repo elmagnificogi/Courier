@@ -17,7 +17,7 @@ import { TextStream } from "../mobile/stream";
 import { CodexUsage, codexUsage, cursorUsage } from "../mobile/usage";
 import { activityLabel } from "../mobile/steps";
 import { CursorHistory, readTranscript } from "../mobile/cursorHistory";
-import { FileTransfers, sharedImage, taskFiles } from "../mobile/files";
+import { MobileFiles, FileTransfers, sharedImage, taskFiles } from "../mobile/files";
 
 export async function testMobileFlow(root: string, pin: string, tls: { ca: string; key: string; cert: string; servername: string }) {
   const reset = Math.floor(Date.now() / 1000) + 3600;
@@ -67,6 +67,23 @@ export async function testMobileFlow(root: string, pin: string, tls: { ca: strin
     lab.save({...first,id:"latest"});
     assert.equal(lab.task(first.id), undefined);
     assert.ok(lab.accepted(first.id));
+    const old = { ...view, target:"cursor:uia-first", session:randomUUID() };
+    queue.change(pin,old,{ op:"add", version:"", text:"resume me" });
+    const prior = queue.get(old.target,old.session)!;
+    const dest = { ...old, target:"cursor:uia-second", session:randomUUID(), stop:false, choices:[], submit:false,
+      prompt:"check", text:"", revision:sha("new") };
+    assert.throws(() => queue.rebind(prior,"other",prior.version,dest));
+    assert.throws(() => queue.rebind(prior,pin,randomUUID(),dest));
+    assert.throws(() => queue.rebind(prior,pin,prior.version,{ ...dest,busy:true }));
+    queue.rebind(prior,pin,prior.version,dest);
+    assert.throws(() => queue.rebind(prior,pin,prior.version,dest));
+    const recovered = new Outbox(lab);
+    assert.equal(recovered.get(old.target,old.session),undefined);
+    const moved = recovered.get(dest.target,dest.session)!;
+    assert.deepEqual(moved.items, prior.items);
+    assert.notEqual(moved.version,prior.version);
+    assert.ok(readyForNext(moved,dest));
+    assert.ok(!readyForNext(moved,{ ...dest,revision:sha("different") }));
   } finally { lab.db.close(); }
   const store = new MobileStore(join(root, "flow"));
   const invite = store.issue();
@@ -100,6 +117,10 @@ export async function testMobileFlow(root: string, pin: string, tls: { ca: strin
   mkdirSync(join(store.dir, "shared"));
   for (const file of ["build.zip", "unrelated.pdf", "xbuild.zip"]) writeFileSync(join(store.dir, "shared", file), "fixture");
   assert.deepEqual((await taskFiles(store.dir, "见 [文件](shared/build.zip)", since)).map(f => f.name), ["build.zip"]);
+  const later = Date.now() + 5000;
+  assert.equal((await taskFiles(store.dir, "build.zip", later)).length, 0);
+  assert.equal((await taskFiles(store.dir, "[包](other/shared/build.zip)", later)).length, 0);
+  assert.equal((await taskFiles(store.dir, "[包](shared/build.zip)", later))[0]?.name, "build.zip");
   const history = new CursorHistory("sample");
   const row = { file:join(store.dir,"history.jsonl"), id:"sample", title:"history", time:since };
   const entries = Array.from({length:15}, (_,i) => [
@@ -135,6 +156,15 @@ export async function testMobileFlow(root: string, pin: string, tls: { ca: strin
   const get = {type:"file",op:"download",key:shared!.key,transfer:randomUUID(),id:randomUUID(),offset:0} as const;
   const begin = await transfers.handle(pin,get);
   assert.deepEqual(await transfers.handle(pin,{...get,id:randomUUID()}),begin);
+  for (let i=0; i<205; ++i) writeFileSync(join(store.dir,"shared","extra-"+i+".txt"),"extra");
+  const browser = new MobileFiles(store.dir);
+  const list = { type:"file", op:"list", id:randomUUID(), offset:0, search:"EXTRA-" } as const;
+  const first = await browser.handle(list);
+  const second = await browser.handle({...list,offset:200});
+  assert.equal(first.files?.length,200);
+  assert.equal(second.files?.length,5);
+  assert.equal((await browser.handle({...list,search:"fixture"})).files?.[0]?.key, shared!.key);
+  await browser.close();
   const tail = await transfers.handle(pin,{...get,id:randomUUID(),offset:begin.offset!});
   assert.ok("checksum" in tail);
   assert.equal(tail.checksum,sha(data));

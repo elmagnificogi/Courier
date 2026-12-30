@@ -46,7 +46,11 @@ function Start-TrayCommand([string]$action) {
     }
   } else {
     if ($action -cnotmatch '^(tray-list|tray-pair|revoke [a-f0-9]{64}|(?:cursor|codex)-review [a-f0-9]{64} (on|off) [0-9]{1,16})$') { throw "设备操作无效。" }
-    $info.Arguments = "--import tsx src/mobile/cli.ts " + $action
+    if (!(Test-Path -LiteralPath (Join-Path $root ".git")) -and (Test-Path -LiteralPath (Join-Path $root "dist\mobile\cli.js"))) {
+      $info.Arguments = "dist/mobile/cli.js " + $action
+    } else {
+      $info.Arguments = "--import tsx src/mobile/cli.ts " + $action
+    }
   }
   $info.UseShellExecute = $false
   $info.CreateNoWindow = $true
