@@ -29,6 +29,7 @@ export interface Task {
   prompt: string;
   steers?: string[];
   steerOffsets?: number[];
+  finalStart?: number;
   text: string;
   status: TaskStatus;
   startedAt?: number;
@@ -69,6 +70,7 @@ export class MobileStore {
     this.db.exec("PRAGMA busy_timeout=3000; PRAGMA journal_mode=WAL;" +
       "CREATE TABLE IF NOT EXISTS identity(id INTEGER PRIMARY KEY, cert TEXT, key TEXT);" +
       "CREATE TABLE IF NOT EXISTS selections(pin TEXT, target TEXT, choice TEXT, PRIMARY KEY(pin,target));" +
+      "CREATE TABLE IF NOT EXISTS reading(pin TEXT, scope TEXT, anchor TEXT, offset INTEGER, stamp INTEGER, PRIMARY KEY(pin,scope));" +
       "CREATE TABLE IF NOT EXISTS devices(pin TEXT PRIMARY KEY, label TEXT, created INTEGER);" +
       "CREATE TABLE IF NOT EXISTS cursor_review_devices(pin TEXT PRIMARY KEY, paired INTEGER NOT NULL);" +
       "CREATE TABLE IF NOT EXISTS question_receipts(id TEXT PRIMARY KEY, state TEXT, created INTEGER);" +
@@ -165,7 +167,27 @@ export class MobileStore {
     else if (this.authorized(pin)) this.db.prepare("INSERT OR REPLACE INTO selections VALUES(?,?,?)").run(pin, target, choice);
   }
 
+  reading(pin: string) {
+    return this.db.prepare("SELECT scope,anchor,offset,stamp FROM reading WHERE pin=? ORDER BY stamp DESC LIMIT 200").all(pin);
+  }
+
+  saveReading(pin: string, rows: {scope: string; anchor: string; offset: number; stamp: number}[]) {
+    if (!this.authorized(pin)) return;
+    const put = this.db.prepare("INSERT INTO reading VALUES(?,?,?,?,?) ON CONFLICT(pin,scope) DO UPDATE SET " +
+      "anchor=excluded.anchor,offset=excluded.offset,stamp=excluded.stamp WHERE excluded.stamp>reading.stamp");
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      for (const r of rows) put.run(pin, r.scope, r.anchor, r.offset, r.stamp);
+      this.db.prepare("DELETE FROM reading WHERE rowid IN (SELECT rowid FROM reading WHERE pin=? ORDER BY stamp DESC LIMIT -1 OFFSET 200)").run(pin);
+      this.db.exec("COMMIT");
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
   revoke(pin: string) {
+    this.db.prepare("DELETE FROM reading WHERE pin=?").run(pin);
     this.db.prepare("DELETE FROM cursor_review_devices WHERE pin=?").run(pin);
     this.db.prepare("DELETE FROM selections WHERE pin=?").run(pin);
     return this.db.prepare("DELETE FROM devices WHERE pin=?").run(pin).changes === 1;

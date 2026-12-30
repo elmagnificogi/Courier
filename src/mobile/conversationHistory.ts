@@ -44,7 +44,8 @@ export function taskHistory(tasks: Task[], target: string, session: string, curs
   if (cursor && !start) throw new Error("历史记录已变化，请刷新。");
   const batch = list.slice(start, start + 6);
   return { source: "tasks", rows: batch.map(t => ({
-    ...historyRow(t.id, t.startedAt ?? t.at, t.prompt, t.text, undefined, t.at), ...(t.images ? { images: t.images } : {}),
+    ...historyRow(t.id, t.startedAt ?? t.at, t.prompt, t.text.slice(t.finalStart ?? 0),
+      t.finalStart == null ? undefined : t.text.slice(0,t.finalStart).trimEnd(), t.at), ...(t.images ? { images: t.images } : {}),
     ...(t.steers?.length ? { steers: t.steers, steerOffsets: t.steerOffsets ?? [] } : {}) })),
     next: start + batch.length < list.length ? batch.at(-1)!.id : "" };
 }

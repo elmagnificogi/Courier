@@ -14,6 +14,9 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import okhttp3.*
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.delay
+import org.json.JSONArray
 import kotlinx.coroutines.withTimeout
 import java.util.UUID
 import org.json.JSONObject
@@ -63,6 +66,7 @@ class CourierApp : Application() {
     internal var incoming by mutableStateOf<Incoming?>(null)
     var destination by mutableStateOf<Destination?>(null)
     val unread = mutableStateMapOf<String, InboxItem>()
+    internal val replies by lazy { ReplyBook(this) }
     var banner by mutableStateOf<InboxItem?>(null)
     var reading: Destination? = null
     fun markRead(tag: String) {
@@ -79,6 +83,20 @@ class CourierApp : Application() {
     private val pendingAnswers = mutableMapOf<String, Pair<String, String>>()
 
     suspend fun request(pin: String, message: JSONObject): JSONObject {
+        val socket = links[pin]?.socket
+        val result = requestOnce(pin, message)
+        if (message.optString("type") !in setOf("usage", "history") ||
+            result.optString("type") != "error" || result.optLong("retryAfterMs") <= 0) return result
+        // Only read requests can be retried. Never replay a switch or a mutation.
+        delay(result.optLong("retryAfterMs").coerceIn(100, 10000) + 50)
+        if (socket !== links[pin]?.socket) throw LinkLost()
+        val retry = requestOnce(pin, message)
+        if (retry.optString("type") == "error") throw IllegalStateException(serviceNotice(retry.optString("text")))
+        return retry
+    }
+
+    private val reads = mutableSetOf<Pair<String, String>>()
+    private suspend fun requestOnce(pin: String, message: JSONObject): JSONObject {
         val key = pin to message.getString("id")
         val result = CompletableDeferred<JSONObject>()
         check(key !in requests) { "请求正在进行" }
@@ -86,11 +104,12 @@ class CourierApp : Application() {
             if (reviews.size >= 64) reviews.remove(reviews.first())
             reviews.add(key)
         }
+        if (message.optString("type") in setOf("usage", "history")) reads.add(key)
         requests[key] = result
         try {
             if (!send(pin, message)) throw LinkLost()
             return withTimeout(30000) { result.await() }
-        } finally { requests.remove(key) }
+        } finally { requests.remove(key); reads.remove(key) }
     }
 
     private fun disconnected(pin: String) {
@@ -124,10 +143,12 @@ class CourierApp : Application() {
         }
     }
 
-    var visible = false
+    var visible by mutableStateOf(false)
+        private set
     override fun onCreate() {
         super.onCreate()
         settings = AppSettings.load(preferences)
+        transferScope.launch { drafts.awaitLoaded() }
         cache.configure(settings)
         notifications.createNotificationChannel(NotificationChannel("connection", "连接状态", NotificationManager.IMPORTANCE_LOW))
         notifications.createNotificationChannel(NotificationChannel("tasks", "任务与提问", NotificationManager.IMPORTANCE_DEFAULT))
@@ -212,6 +233,7 @@ class CourierApp : Application() {
         val base = alias(Pc(pc, mode = mode, clearedIssues = clearedIssues(pc.pin),
             version = preferences.getString("version." + pc.pin, "").orEmpty(),
             lastOnline = preferences.getLong("online." + pc.pin, 0)))
+        replies.load(pc.pin)
         val link = Link(pc.pin, token)
         pcs[pc.pin] = if (link.paused) base.copy(status = PAUSED_STATUS) else base
         links[pc.pin] = link
@@ -252,6 +274,7 @@ class CourierApp : Application() {
         recentHistory.clear(id)
         usageCache.clear(id)
         drafts.forget(id)
+        replies.forget(id)
         forgetSessions(id)
         thumbnails.evictAll()
         cache.forget(id)
@@ -302,6 +325,8 @@ class CourierApp : Application() {
     fun send(id: String, data: JSONObject): Boolean {
         val target = data.optString("target")
         // Speculative reads must not show toasts if the link drops mid-refresh.
+        if (data.optString("type") == "reading") return pcs[id]?.online == true &&
+            links[id]?.socket?.send(data.toString()) == true
         if (data.optString("type") == "usage" || data.optString("type") == "history") return pcs[id]?.live(target) == true &&
             links[id]?.socket?.send(data.toString()) == true
         val turn = pcs[id]?.turns?.get(target)
@@ -313,7 +338,7 @@ class CourierApp : Application() {
                 data.optString("session") != expected.session || data.optString("turnId") != expected.turnId ||
                 data.optString("revision") != expected.revision) return false
         }
-        val draftEdit = data.optString("type") == "outbox" && data.optString("op") in setOf("cancel","edit","up","down","skip","clear")
+        val draftEdit = data.optString("type") == "outbox" && data.optString("op") in setOf("cancel","edit","up","down","skip","clear","restore")
         if (turn != null && approval != null && !draftEdit && data.optString("session", turn.session) == turn.session &&
             data.optString("type") in setOf("control", "send", "steer", "queueSteer", "outbox")) {
             note(approval.notice)
@@ -571,6 +596,10 @@ class CourierApp : Application() {
                     }
                     val ticket = msg.optString("id")
                     val kind = msg.optString("type")
+                    if (kind == "reading") {
+                        if ("reading" in previous.features) msg.optJSONArray("rows")?.let { syncReading(id, it) }
+                        return@post
+                    }
                     if (kind == "cursorReviewResult" || kind == "error" && (id to ticket) in reviews) {
                         if (reviews.remove(id to ticket)) requests[id to ticket]?.complete(msg)
                         return@post
@@ -579,16 +608,26 @@ class CourierApp : Application() {
                         requests[id to ticket]?.complete(msg)
                         return@post
                     }
-                    if (kind == "outboxResult" || kind == "trackingResult" || kind == "maintenanceResult" || kind == "file" || kind == "history" || kind == "error" || kind == "launchResult") {
+                    if (kind == "outboxResult") drafts.receipt(id, ticket, true)
+                    if (kind == "switchResult" || kind == "outboxResult" || kind == "trackingResult" || kind == "maintenanceResult" || kind == "file" || kind == "history" || kind == "error" || kind == "launchResult") {
                         val waiter = requests[id to ticket]
                         if (waiter != null) {
-                            if (kind == "error") waiter.completeExceptionally(IllegalStateException(serviceNotice(msg.optString("text"))))
+                            if (kind == "error" && msg.optLong("retryAfterMs") > 0 && (id to ticket) in reads) waiter.complete(msg)
+                            else if (kind == "error") waiter.completeExceptionally(IllegalStateException(serviceNotice(msg.optString("text"))))
                             else waiter.complete(msg)
                             return@post
                         }
                         if (kind == "launchResult") return@post
                     }
                     when (kind) {
+                        "receipts" -> {
+                            val rows = msg.optJSONArray("rows") ?: return@post
+                            for (i in 0 until rows.length()) {
+                                val row = rows.optJSONObject(i) ?: continue
+                                drafts.receipt(id, row.optString("id"), row.optBoolean("accepted"))
+                            }
+                            return@post
+                        }
                         "receipt" -> {
                             drafts.receipt(id, ticket, msg.optBoolean("accepted"))
                             return@post
@@ -634,6 +673,7 @@ class CourierApp : Application() {
                     }
                     val next = if (kind == "ready") alias(updated) else updated
                     pcs[id] = next
+                    if (kind == "sessions" && ticket.isNotEmpty()) requests[id to ticket]?.complete(msg)
                     if (settings.cacheEnabled && (kind == "view" || kind == "task" || kind == "synced" || kind == "windows" && previous.windows != next.windows)) cache.schedule(id)
                     when (msg.optString("type")) {
                         "routes" -> saved.edit().putString(id, next.endpoint.copy(name = next.serverName).saved().toString()).apply()
@@ -645,10 +685,20 @@ class CourierApp : Application() {
                             canProbe = msg.has("routes")
                             probe()
                             saved.edit().putString(id, next.endpoint.copy(name = next.serverName).saved().toString()).apply()
-                            if ("receipts" in next.features) drafts.outstanding(id).take(20).forEach {
-                                ws.send(obj("type" to "receipt", "id" to it).toString())
+                            if ("receipts" in next.features) transferScope.launch {
+                                drafts.awaitLoaded()
+                                val tickets = drafts.outstanding(id, "queueReceipts" in next.features)
+                                val batch = "receiptBatch" in next.features
+                                for ((index, ids) in tickets.chunked(if (batch) 64 else 1).withIndex()) {
+                                    if (index > 0) delay(if (batch) 400L else 650L)
+                                    if (generation != serial || socket !== ws) break
+                                    val lookup = if (batch) obj("type" to "receipts", "ids" to JSONArray(ids))
+                                        else obj("type" to "receipt", "id" to ids.first())
+                                    if (!ws.send(lookup.toString())) break
+                                }
                             }
                         }
+                        "synced" -> replies.finishReplay(next)
                         "task" -> {
                             val task = Task.read(msg.getJSONObject("task"))
                             drafts.receipt(id, task.id, true)
@@ -657,10 +707,12 @@ class CourierApp : Application() {
                             if (latest.noticeStatus != task.noticeStatus || latest.seq > msg.optLong("seq") && msg.optLong("seq") > 0) return@post
                             val newlyFinished = previous.tasks.any { it.id == task.id && it.unfinished && it.status != task.status }
                             val dest = Destination(id, task.target, task.session, task.id)
+                            val fresh = task.status != "done" || replies.receive(dest,
+                                task.turnId.ifBlank { task.id }, msg.optBoolean("replay") && !newlyFinished)
                             if (task.approval == null && unread[dest.tag]?.sameApproval(dest, task.turnId) == true) markRead(dest.tag)
                             if (task.status != "question" && unread[dest.tag]?.dest?.task == task.id &&
                                 unread[dest.tag]?.status == "question" && turn?.canAnswer != true) markRead(dest.tag)
-                            if ((!msg.optBoolean("replay") || newlyFinished) && !task.inFlight &&
+                            if (fresh && (!msg.optBoolean("replay") || newlyFinished) && !task.inFlight &&
                                 task.issueKey() !in next.clearedIssues && turn?.canAnswer != true &&
                                 !(task.approval != null && turn != null && turn.approval == task.approval && task.turnId == turn.turnId))
                                 alert(dest, next.endpoint.name, task.title, task.noticeStatus, approvalTurn = task.turnId)
@@ -688,8 +740,11 @@ class CourierApp : Application() {
                                 alert(dest, next.endpoint.name, turn.title, "question", turn)
                             else if (turn.question.isBlank() && old?.busy == true && old.session == turn.session && !turn.busy &&
                                 (turn.turnId.isBlank() || old.turnId == turn.turnId) &&
-                                task == null)
-                                alert(dest, next.endpoint.name, turn.title, "ended")
+                                task == null) {
+                                if (turn.state in setOf("stopped", "failed") ||
+                                    replies.receive(dest, turn.turnId, replay = false))
+                                    alert(dest, next.endpoint.name, turn.title, "ended")
+                            }
                         }
                     }
                 }

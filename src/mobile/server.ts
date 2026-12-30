@@ -31,7 +31,7 @@ const command = z.discriminatedUnion("type", [
   fileCommand,
   cursorReviewCommand,
   z.object({ type: z.literal("outbox"), target, session: z.string().min(1).max(2048), version: z.string().max(64),
-    op: z.enum(["add","edit","up","down","cancel","resume","skip","clear"]), item: z.string().uuid().optional(),
+    op: z.enum(["add","edit","up","down","cancel","resume","skip","clear","restore"]), item: z.string().uuid().optional(),
     text: z.string().max(16000).optional(), id: z.string().uuid(), revision: hex }).strict(),
   z.object({ type: z.literal("tracking"), id: z.string().uuid(), task: z.string().uuid(),
     action: z.enum(["resume", "detach"]) }).strict(),
@@ -39,15 +39,20 @@ const command = z.discriminatedUnion("type", [
     version: z.string().regex(/^\d{1,6}\.\d{1,6}\.\d{1,6}$/).optional(), id: z.string().uuid() }).strict(),
   z.object({ type: z.literal("pair"), token: hex, label: z.string().min(1).max(80) }),
   z.object({ type: z.literal("refresh") }),
+  z.object({ type: z.literal("reading"), rows: z.array(z.object({
+    scope: hex, anchor: z.string().max(256), offset: z.number().int().min(-10000000).max(10000000),
+    stamp: z.number().int().positive().safe()
+  }).strict()).min(1).max(24) }).strict(),
   z.object({ type: z.literal("usage"), target, id: z.string().uuid() }).strict(),
   z.object({ type: z.literal("launch"), ide: z.enum(["cursor", "codex", "cursorAgents"]), id: z.string().uuid() }).strict(),
   z.object({ type: z.literal("ping") }),
   z.object({ type: z.literal("receipt"), id: z.string().uuid() }),
+  z.object({ type: z.literal("receipts"), ids: z.array(z.string().uuid()).min(1).max(64) }).strict(),
   z.object({ type: z.literal("history"), target, session: z.string().max(2048), id: z.string().uuid(),
     cursor: z.string().max(8192).default(""), known: z.array(hex).max(6).optional() }),
   z.object({ type: z.literal("forget") }),
-  z.object({ type: z.literal("sessions"), target }),
-  z.object({ type: z.literal("switch"), target, revision: hex, key: z.string().min(1).max(2048).optional() }),
+  z.object({ type: z.literal("sessions"), target, id: z.string().uuid().optional() }),
+  z.object({ type: z.literal("switch"), target, id: z.string().uuid().optional(), revision: hex, key: z.string().min(1).max(2048).optional() }),
   z.object({ type: z.literal("control"), target, revision: hex, id: z.string().uuid().optional(),
     index: z.number().int().min(-5).max(50), reply: z.string().trim().min(1).max(16000).optional(),
     group: z.number().int().min(1).max(50).optional() }),
@@ -442,6 +447,10 @@ export async function serveMobile(store: MobileStore, host: string, port: number
     }
     if (msg.type === "forget") { store.revoke(pin); outbox.revoke(pin); socket.close(4003, "revoked"); return; }
     if (msg.type === "ping") return emit(socket, { type: "pong" });
+    if (msg.type === "reading") {
+      store.saveReading(pin, msg.rows);
+      return;
+    }
     if (msg.type === "usage") {
       const { id, target } = msg;
       // Don't assume a separate debug window is signed into the local Codex account.
@@ -496,6 +505,17 @@ export async function serveMobile(store: MobileStore, host: string, port: number
       await refresh(true);
       return;
     }
+    if (msg.type === "receipts") {
+      const rows = [...new Set(msg.ids)].map(id => {
+        const steer = store.receipt("steer:" + pin + ":" + id);
+        return { id, accepted: !!outbox.receipt(pin, id) || (steer ? steer !== "pending" : store.accepted(id)) };
+      });
+      return emit(socket, { type: "receipts", rows });
+    }
+    if (msg.type === "receipt" && outbox.receipt(pin, msg.id))
+      return emit(socket, { type: "receipt", id: msg.id, accepted: true });
+    if (msg.type === "outbox" && msg.op === "add" && outbox.replay(pin, msg))
+      return emit(socket, { type: "outboxResult", id: msg.id });
     // A steer has its own receipt, never a task or an outbox entry. Keep a
     // tombstone on ambiguous failures so reconnects cannot inject it twice.
     if (msg.type === "steer" || msg.type === "receipt" || msg.type === "send") {
@@ -583,7 +603,7 @@ export async function serveMobile(store: MobileStore, host: string, port: number
         { key:"live", title:"返回当前 Cursor 窗口", project:"Cursor", selected:false },
         ...sessions.filter(row=>row.key.startsWith("history:")).map(row=>({...row,selected:row.key==="history:"+archive}))
       ] : sessions;
-      if (allowed(socket)) emit(socket, { type: "sessions", target: msg.target, rows });
+      if (allowed(socket)) emit(socket, { type: "sessions", id: msg.id, target: msg.target, rows });
       return;
     }
     if (msg.type === "history") {
@@ -655,7 +675,7 @@ export async function serveMobile(store: MobileStore, host: string, port: number
       const beforeSend = () => {
         if (closed || restarting || !selected() || socket.readyState !== WebSocket.OPEN)
           throw new Error("连接或会话已变化，未追加。");
-        if (entry) held = outbox.holdSteer(entry.lane, entry.item);
+        if (entry) held = outbox.holdSteer(entry.lane, entry.item, { id: msg.id, turn: msg.turnId, position });
       };
       steering.add(scope);
       try {
@@ -675,15 +695,7 @@ export async function serveMobile(store: MobileStore, host: string, port: number
       }
       const current = running.get(scope) ?? queued.get(scope);
       const original = task && (current?.id === task.id ? current : store.task(task.id));
-      if (original?.turnId === msg.turnId) {
-        original.steerOffsets = [...(original.steerOffsets ?? original.steers?.map(() => 0) ?? []), position];
-        original.steers = [...(original.steers ?? []), TextSecurityGuard.sanitizeOutbound(text)];
-        while (original.steers.length > 1 && original.steers.join("").length > 48000) {
-          original.steers.shift();
-          original.steerOffsets.shift();
-        }
-        save(original);
-      }
+      if (original?.turnId === msg.turnId) recordSteer(original, text, position);
       if (entry) return emit(socket, { type: "outboxResult", id: msg.id });
       return toDevice(pin, { type: "receipt", id: msg.id, accepted: true });
     }
@@ -709,6 +721,9 @@ export async function serveMobile(store: MobileStore, host: string, port: number
       return;
     }
     if (msg.type === "switch") {
+      const switched = () => {
+        if (msg.id && allowed(socket)) emit(socket, { type: "switchResult", id: msg.id, target: msg.target });
+      };
       // Switching Codex's local reader changes only this phone. Keep a
       // per-phone lock for selection and for the initial new-thread handoff.
       const switchKey = agent instanceof LocalCodex ? selectionLock(pin,msg.target) : msg.target;
@@ -723,7 +738,7 @@ export async function serveMobile(store: MobileStore, host: string, port: number
           else browser.archive.delete(msg.target);
           store.select(pin, msg.target, archive);
           show(pin, browser, next, true);
-          return;
+          return switched();
         }
         if (browser.archive.has(msg.target)) throw new Error("请先返回当前 Cursor 窗口。");
       }
@@ -739,7 +754,7 @@ export async function serveMobile(store: MobileStore, host: string, port: number
           await refreshDevice(pin, browser, msg.target, true);
         } else await refresh(true);
       } finally { release?.(); active.delete(switchKey); }
-      return;
+      return switched();
     }
     if (outbox.get(view.target, view.session)) throw new Error("此会话有待发送任务，请先处理队列。");
     await execute(agent instanceof LocalCodex ? agent.fork() : agent, view, msg.id, msg.text, undefined, pin);
@@ -873,6 +888,10 @@ export async function serveMobile(store: MobileStore, host: string, port: number
         if (typeof turnId === "string" && turnId) task.turnId = turnId;
         task.text = final.text;
         task.status = final.status;
+        const offset = response.metadata?.finalStart;
+        if (task.status === "done" && typeof offset === "number" && Number.isInteger(offset) &&
+            offset >= 0 && offset < final.text.length && response.text.trim().slice(-160000) === final.text)
+          task.finalStart = offset;
         if (task.status === "failed") task.failure = "execution";
         if (agent instanceof LocalCodex && (final.status === "queued" || final.status === "tracking"))
           task.queue = queueBoundary(response, prompt);
@@ -1052,12 +1071,47 @@ export async function serveMobile(store: MobileStore, host: string, port: number
     void poll();
   }
 
+  const nextCheck = new WeakMap<Lane, { at: number; delay: number }>();
+  async function reconcile(lane: Lane, scope: string) {
+    const request = lane.steerRequest;
+    const item = lane.items.find(i => i.id === lane.heldSteer);
+    const prior = nextCheck.get(lane);
+    if (!local || lane.target !== local.info.target || !request || !item ||
+        (prior && prior.at > Date.now())) return;
+    const key = "steer:" + lane.owner + ":" + request.id;
+    const digest = sha(JSON.stringify([lane.session, request.turn, item.text]));
+    probes.add(scope);
+    const pause = Math.min((prior?.delay ?? 7500) * 2, 300000);
+    nextCheck.set(lane, { at: Date.now() + pause, delay: pause });
+    try {
+      const reader = writers.get(lane.session) ?? local;
+      if (store.receipt(key) !== digest && !await reader.receivedSteer(lane.session, request.turn, request.id)) return;
+      if (closed || !store.authorized(lane.owner) || lane !== outbox.get(lane.target, lane.session)) return;
+      store.markReceipt(key, digest);
+      outbox.finishSteer(lane);
+      lanesChanged();
+      const task = running.get(scope) ?? queued.get(scope);
+      if (task?.turnId === request.turn) recordSteer(task, item.text, request.position);
+    } finally { probes.delete(scope); }
+  }
+
+  function recordSteer(original: Task, text: string, position: number) {
+    original.steerOffsets = [...(original.steerOffsets ?? original.steers?.map(() => 0) ?? []), position];
+    original.steers = [...(original.steers ?? []), TextSecurityGuard.sanitizeOutbound(text)];
+    while (original.steers.length > 1 && original.steers.join("").length > 48000) {
+      original.steers.shift();
+      original.steerOffsets.shift();
+    }
+    save(original);
+  }
+
   async function drain(lane: Lane) {
     const { target, session, owner, after } = lane;
     const scope = scopeOf(target, session);
     const first = lane.items[0];
     if (!store.authorized(owner)) { outbox.revoke(owner); return; }
-    if (!first || lane.heldSteer || steering.has(scope) || probes.has(scope)) return;
+    if (!first || steering.has(scope) || probes.has(scope)) return;
+    if (lane.heldSteer) return reconcile(lane, scope);
     if ([...cursorWatch.values()].some(t => t.target === target && t.session === session && t.cursorApproval))
       return explain(lane, "等待电脑上的 Cursor 审批");
     const previous = after ? store.task(after) : undefined;
@@ -1094,10 +1148,11 @@ export async function serveMobile(store: MobileStore, host: string, port: number
       clients.set(socket, pin);
       browse(pin);
       emit(socket, { type: "ready", v: 1, version, maintenance: maintenanceText, name, pin: identity.pin, ...(host ? {} : { routes: paths.routes }),
-        features: [...(streams.has(socket) ? ["fileResume", "queueActions", "outbox", "parallel", "tracking", "stream", "delivery", "usage", "historyDelta", ...(local ? ["steer", "steerPosition", "queueSteer"] : [])] : []), "history", "receipts", "delta", "files", "imagePreview", "codexProjects", ...(launch ? ["launchDesktop"] : []),
+        features: [...(streams.has(socket) ? ["fileResume", "queueActions", "queueReceipts", "receiptBatch", "switchAck", "reading", "outbox", "parallel", "tracking", "stream", "delivery", "usage", "historyDelta", ...(local ? ["steer", "steerPosition", "queueSteer", "queueRestore"] : [])] : []), "history", "receipts", "delta", "files", "imagePreview", "codexProjects", ...(launch ? ["launchDesktop"] : []),
           ...(access?.cursor ? ["cursorReviewSetup", ...(reviews.accessChange(socket,pin)?.enabled ? ["cursorReview"] : [])] : []),
           ...(launch && access?.cursor ? ["launchAgents"] : []), ...(maintenance ? ["restart"] : []),
           ...(maintenance?.upgrade ? ["upgrade"] : [])] });
+      if (streams.has(socket)) emit(socket, { type: "reading", rows: store.reading(pin) });
       snapshot(socket);
       sendLanes(socket);
       void refresh(true);
@@ -1114,16 +1169,31 @@ export async function serveMobile(store: MobileStore, host: string, port: number
         else if (Date.now() > deadline) socket.close(4003, "expired");
       }, 750);
     }
-    let count = 0, chunks = 0, previews = 0, reset = Date.now();
+    let count = 0, reads = 0, priority = 0, chunks = 0, previews = 0, reset = Date.now();
     socket.on("message", data => {
-      if (Date.now() - reset > 10000) { count = chunks = previews = 0; reset = Date.now(); }
+      if (Date.now() - reset >= 10000) { count = reads = priority = chunks = previews = 0; reset = Date.now(); }
       let parsed;
       try { parsed = command.parse(JSON.parse(data.toString())); }
       catch { return socket.close(4002, "invalid"); }
       const chunk = parsed.type === "file" && (parsed.op === "upload" || parsed.op === "download");
       if (parsed.type === "file" && parsed.op === "preview") {
         if (++previews > 64) return emit(socket, { type: "error", id: parsed.id, text: "图片请求过多，请稍后重试。" });
-      } else if (chunk ? ++chunks > 4096 : ++count > 30) return socket.close(4008, "slow down");
+      } else if (chunk) {
+        if (++chunks > 4096) return socket.close(4008, "slow down");
+      } else {
+        // Background refreshes must not spend the budget for stop, approval or send.
+        const background = ["ping","refresh","usage","history","sessions","receipts","receipt","reading"].includes(parsed.type);
+        const urgent = ["control","cursorReview","send","steer","queueSteer"].includes(parsed.type);
+        const n = background ? ++reads : urgent ? ++priority : ++count;
+        const limit = background ? 48 : 30;
+        if (n > limit * 4) return socket.close(4008, "slow down");
+        if (n > limit) {
+          if (parsed.type === "ping") return emit(socket, { type: "pong" });
+          if (parsed.type === "control" && parsed.id) emit(socket, { type: "controlResult", id: parsed.id, ok: false });
+          return emit(socket, { type: "error", id: "id" in parsed ? parsed.id : undefined,
+            retryAfterMs: Math.max(1, reset + 10000 - Date.now()), text: "操作较多，请稍后重试。" });
+        }
+      }
       if (!allowed(socket)) {
         if (waiting || parsed.type !== "pair") return socket.close(4003, "not paired");
         const code = store.claim(parsed.token, pin, parsed.label);

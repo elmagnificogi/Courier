@@ -124,7 +124,7 @@ data class Turn(val target: String, val title: String, val session: String, val 
     val steers: List<String> = emptyList(), val freeformGroups: List<Int> = emptyList(),
     val customAnswered: List<Int> = emptyList(), val freeformGroup: Int? = null,
     val cursorApproval: Boolean = false, val codexApproval: Boolean = false,
-    val tabKey: String = "", val historyOrigin: String = "", val steerOffsets: List<Int> = emptyList()) {
+    val tabKey: String = "", val historyOrigin: String = "", val steerOffsets: List<Int> = emptyList(), val finalStart: Int = -1) {
     internal val approval get() = Approval.of(cursorApproval, codexApproval)
     val draftScope get() = session.ifEmpty { projectKey }
     val cursorWindow get() = target.startsWith("cursor:uia-")
@@ -165,7 +165,7 @@ data class Turn(val target: String, val title: String, val session: String, val 
                 o.optBoolean("readOnly"), o.optBoolean("minimized"), o.optString("turnId"),
                 o.optLong("startedAt"), o.optLong("finishedAt"), o.optString("projectKey"), o.optString("state"), o.optString("workspace"), o.imageKeys(),
                 canSteer = if (o.has("canSteer")) o.optBoolean("canSteer") else null,
-                steers = o.steerTexts(), steerOffsets = o.steerPositions(),
+                steers = o.steerTexts(), steerOffsets = o.steerPositions(), finalStart = o.optInt("finalStart", -1),
                 freeformGroups = groups("freeformGroups"), customAnswered = groups("customAnswered"),
                 freeformGroup = o.optInt("freeformGroup").takeIf { it in 1..50 }, tabKey = o.optString("tabKey"))
         }
@@ -318,7 +318,7 @@ data class Task(val id: String, val target: String, val session: String, val tit
     val turnId: String = "", val revision: String = "", val artifacts: List<Artifact> = emptyList(),
     val images: List<String> = emptyList(), val steers: List<String> = emptyList(), private val desktopWait: Boolean = false,
     val cursorApproval: Boolean = false, val codexApproval: Boolean = false, val deliveryFailed: Boolean = false,
-    val steerOffsets: List<Int> = emptyList()) {
+    val steerOffsets: List<Int> = emptyList(), val finalStart: Int = -1) {
     internal val approval get() = if (status == "question") Approval.of(cursorApproval, codexApproval) else null
     val waitingForDesktop get() = desktopWait && status == "queued" && target.startsWith("cursor:uia-") && turnId.isEmpty()
     val noticeStatus get() = approval?.status ?: status
@@ -386,7 +386,7 @@ data class Task(val id: String, val target: String, val session: String, val tit
                 // Older PCs set only awaitingReceipt while a native Cursor send is waiting for the desktop.
                 o.optBoolean("waitingForDesktop", o.optBoolean("awaitingReceipt")),
                 deliveryFailed = o.optString("failure") == "delivery" && o.optString("status") == "failed",
-                steerOffsets = o.steerPositions())
+                steerOffsets = o.steerPositions(), finalStart = o.optInt("finalStart", -1))
         }
     }
 }

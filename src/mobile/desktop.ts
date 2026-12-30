@@ -40,6 +40,7 @@ export interface View {
   canSteer?: boolean;
   steers?: string[];
   steerOffsets?: number[];
+  finalStart?: number;
   projectKey?: string;
   busy: boolean; stop: boolean; stopped?: boolean; failed?: boolean; question: string; choices: string[]; submit: boolean;
   asyncQuestion?: boolean; questionHidden?: boolean; questionHint?: string;

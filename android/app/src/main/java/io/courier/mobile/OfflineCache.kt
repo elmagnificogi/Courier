@@ -22,7 +22,7 @@ internal object SnapshotCodec {
             windows.put(obj("target" to w.target, "ide" to w.ide, "title" to w.title, "agentWindow" to w.agentWindow))
             pc.turns[w.target]?.let { t ->
                 turns.put(obj("target" to t.target, "title" to t.title, "session" to t.session, "revision" to "",
-                    "prompt" to t.prompt, "text" to (if (t.cursorApproval) "" else t.text),
+                    "prompt" to t.prompt, "finalStart" to t.finalStart, "text" to (if (t.cursorApproval) "" else t.text),
                     "question" to t.question, "choices" to JSONArray(),
                     "busy" to false, "stop" to false, "submit" to false, "readOnly" to true,
                     "cursorApproval" to t.cursorApproval, "codexApproval" to t.codexApproval,
@@ -36,7 +36,7 @@ internal object SnapshotCodec {
         if (remaining < 0) return null
         fun addTask(t: Task) {
             val row = obj("id" to t.id, "target" to t.target, "session" to t.session, "title" to t.title,
-                "prompt" to t.prompt, "text" to (t.approval?.notice ?: t.text), "status" to t.status, "startedAt" to t.startedAt,
+                "prompt" to t.prompt, "finalStart" to t.finalStart, "text" to (t.approval?.notice ?: t.text), "status" to t.status, "startedAt" to t.startedAt,
                 "at" to t.at, "seq" to t.seq, "turnId" to t.turnId, "images" to JSONArray(t.images),
                 "artifacts" to JSONArray(t.artifacts.map { obj("name" to it.name, "size" to it.size, "at" to it.at, "key" to it.key) }))
             if (t.waitingForDesktop) row.put("waitingForDesktop", true)

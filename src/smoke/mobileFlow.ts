@@ -10,7 +10,7 @@ import { testTray } from "./tray";
 import { WebSocket } from "ws";
 import { MobileStore, sha, Task } from "../mobile/store";
 import { serveMobile } from "../mobile/server";
-import { LocalCodex, CodexRpc } from "../mobile/localCodex";
+import { LocalCodex, CodexRpc, answerBoundary } from "../mobile/localCodex";
 import { View } from "../mobile/desktop";
 import { Lane, Outbox, queueReason, readyForNext } from "../mobile/outbox";
 import { TextStream } from "../mobile/stream";
@@ -147,6 +147,12 @@ export async function testMobileFlow(root: string, pin: string, tls: { ca: strin
   assert.equal(store.completedTurn(target, "other", "different"), undefined);
   assert.equal(store.completedTurn(target, "demo", ""), undefined);
 
+  const answer = "分段一\n\n› 保留原文\n\n分段二";
+  const prefix = "› 读取文件\n\n正在核对 🔎\n\n";
+  const terminalItem = { type:"agentMessage", phase:"final_answer", text:answer };
+  assert.deepEqual(answerBoundary(prefix + answer, terminalItem), {finalStart:prefix.length});
+  assert.deepEqual(answerBoundary(prefix + answer, {...terminalItem,phase:"commentary"}), {});
+  assert.deepEqual(answerBoundary("截断后的不同文本", terminalItem), {});
   const pages = new CodexRpc("unused");
   const all = Array.from({length:104},(_,id)=>({id:String(id), name:"session "+id, cwd:root}));
   pages.call = async <T>(_method: string, args: object) => ((args as {cursor?:string}).cursor ?
@@ -253,8 +259,14 @@ export async function testMobileFlow(root: string, pin: string, tls: { ca: strin
   const approvalNotices: string[] = [];
   const usageResults: object[] = [];
   const outboxResults: string[] = [];
+  const batchResults: {id:string; accepted:boolean}[] = [];
+  const switched: string[] = [];
+  const rejected: string[] = [];
   const connectPrimary = () => new WebSocket(url, config).on("message", raw => {
     const msg = JSON.parse(raw.toString());
+    if (msg.type === "receipts") batchResults.push(...msg.rows);
+    if (msg.type === "switchResult") switched.push(msg.id);
+    if (msg.type === "error" && msg.id) rejected.push(msg.id);
     if (msg.type === "usageResult") usageResults.push(msg);
     if (msg.type === "notice" && msg.text.includes("未授权")) approvalNotices.push(msg.text);
     if (msg.type === "view") current = msg.view;
@@ -380,8 +392,17 @@ export async function testMobileFlow(root: string, pin: string, tls: { ca: strin
     runs[0]!.writer.onEvent!({method:"item/completed",params:{ threadId:"a",turnId:runs[0]!.turnId,item:output }});
     await wait(() => current?.images?.[0] === imageKey);
     assert.deepEqual(store.task(first)?.images, [imageKey]);
-    change("add", {text: "later"});
+    const addTicket = randomUUID();
+    change("add", {text:"later",id:addTicket});
     await wait(() => lane?.items.length === 1);
+    const versionAfterAdd = lane!.version;
+    change("add", {text:"later",id:addTicket,version:""});
+    await wait(() => outboxResults.filter(id => id === addTicket).length === 2);
+    assert.equal(lane!.version, versionAfterAdd);
+    assert.equal(lane!.items.length,1);
+    const otherText = {target,session:"a",id:addTicket,text:"different"};
+    assert.throws(() => new Outbox(store).replay(pin,otherText),/另一条/);
+    assert.equal(new Outbox(store).replay(secondPin,otherText),false);
     change("add", {text: "second"});
     await wait(() => lane?.items.length === 2);
     change("up", {item: lane!.items[1]!.id});
@@ -391,6 +412,10 @@ export async function testMobileFlow(root: string, pin: string, tls: { ca: strin
     change("cancel", {item: lane!.items[1]!.id});
     await wait(() => lane?.items.length === 1);
     const saved = new Outbox(store).get(target, "a")!;
+    socket.send(JSON.stringify({type:"receipts",ids:[addTicket,addTicket,unknown]}));
+    await wait(() => batchResults.length === 2);
+    assert.deepEqual(batchResults,[{id:addTicket,accepted:true},{id:unknown,accepted:false}]);
+    assert.ok(new Outbox(store).replay(pin,{...otherText,text:"later"}));
     assert.equal(saved.items[0]?.text, "edited");
     runs[0]!.writer.onEvent!({method:"item/agentMessage/delta",params:{
       threadId:"a", turnId:runs[0]!.turnId, itemId:"reply", delta:"reply"
@@ -485,11 +510,28 @@ export async function testMobileFlow(root: string, pin: string, tls: { ca: strin
     assert.ok(!readyForNext(held,idle,{...predecessor,status:"done"}));
     assert.match(queueReason(held), /第 2 项追加结果未确认/);
     assert.throws(() => new Outbox(store).change(pin,idle,{op:"resume",version:held.version}),/未确认/);
-    change("cancel",{item:uncertain});
+    change("restore",{item:uncertain});
+    await wait(() => lane?.items.length === 2 && !lane.heldSteer);
+    assert.equal(lane!.items[1]!.id,uncertain);
+    const recoverId = randomUUID();
+    send("queueSteer",{...promote,id:recoverId,version:lane!.version,item:uncertain});
+    await wait(() => errors.length === 1 && lane?.heldSteer === uncertain);
+    assert.match(errors.pop()!, /未确认/);
+    // The writer reported a different turn, but the matching user message
+    // subsequently arrived in the requested thread. No second steer is issued.
+    runs[0]!.writer.onEvent!({method:"item/completed",params:{
+      threadId:"a",turnId:steer.turnId,item:{type:"userMessage",id:"native",clientUserMessageId:recoverId}
+    }});
     await wait(() => lane?.items.length === 1 && !lane.heldSteer);
     assert.deepEqual(lane!.items,saved.items);
-    send("switch", {key: "b"});
-    await wait(() => current?.session === "b");
+    assert.equal(steers.length,5);
+    const failedSwitch = randomUUID();
+    send("switch",{key:"b",id:failedSwitch,revision:"f".repeat(64)});
+    await wait(() => rejected.includes(failedSwitch));
+    assert.match(errors.pop()!, /更新/);
+    const switchId = randomUUID();
+    send("switch", {key: "b",id:switchId});
+    await wait(() => current?.session === "b" && switched.includes(switchId));
     const second = randomUUID();
     send("send", {id: second, text: "B"});
     await wait(() => !!current?.stop);
@@ -498,7 +540,7 @@ export async function testMobileFlow(root: string, pin: string, tls: { ca: strin
     send("steer",{...steer,id:randomUUID()});
     await wait(() => errors.length === 1);
     assert.match(errors.pop()!,/无法追加/);
-    assert.equal(steers.length,4);
+    assert.equal(steers.length,5);
     send("control", {index: -1});
     await wait(() => interrupted.length === 1);
     assert.deepEqual(interrupted, ["b"]);
@@ -508,8 +550,9 @@ export async function testMobileFlow(root: string, pin: string, tls: { ca: strin
     assert.equal(runs[2]?.session, "a");
     assert.equal(runs[2]?.prompt, "edited");
     assert.equal(store.task(first)?.text, "reply0");
-    assert.deepEqual(store.task(first)?.steerOffsets, [3,4]);
-    assert.deepEqual(store.task(first)?.steers, [steer.text,"先补充这一条"]);
+    assert.equal(store.task(first)?.finalStart,0);
+    assert.deepEqual(store.task(first)?.steerOffsets, [3,4,4]);
+    assert.deepEqual(store.task(first)?.steers, [steer.text,"先补充这一条","mismatch"]);
     assert.deepEqual(store.task(first)?.images, [imageKey]);
     assert.equal(current!.images, undefined);
     assert.equal(store.task(saved.items[0]!.id)?.images, undefined);
@@ -634,6 +677,20 @@ export async function testMobileFlow(root: string, pin: string, tls: { ca: strin
     assert.match(errors.pop()!,/无法追加/);
     assert.equal(sharedCalls,1);
     turns.set("b",empty);
+    const point = {scope:sha("session-a"),anchor:"row",offset:123,stamp:55};
+    socket.send(JSON.stringify({type:"reading",rows:[point,{...point,stamp:54,offset:0}]}));
+    await wait(() => store.reading(pin).length === 1);
+    assert.equal(store.reading(pin)[0]?.offset,123);
+    assert.equal(store.reading(secondPin).length,0);
+    // A burst of stale reads can be throttled without losing the connection
+    // or spending the separate budget reserved for interactive writes.
+    for (let i=0; i<52; i++) socket.send(JSON.stringify({type:"receipt",id:randomUUID()}));
+    const priority = randomUUID();
+    send("control",{id:priority,index:-1,revision:"0".repeat(64)});
+    await wait(() => errors.some(e => /操作较多/.test(e)) && rejected.includes(priority));
+    assert.equal(socket.readyState,WebSocket.OPEN);
+    assert.ok(errors.some(e=>/更新/.test(e)));
+    errors.length = 0;
     // The first entry has a durable receipt. Replaying the database state
     // between receipt commit and outbox advance must never execute it twice.
     store.db.prepare("INSERT OR REPLACE INTO outbox VALUES(?,?)").run(JSON.stringify([target,"a"]), JSON.stringify(saved));
@@ -650,6 +707,7 @@ export async function testMobileFlow(root: string, pin: string, tls: { ca: strin
   for (const chosen of ["b","project:" + sha(root)]) {
     const reopened = new MobileStore(store.dir);
     assert.equal(reopened.selection(pin,target),chosen);
+    assert.equal(reopened.reading(pin)[0]?.anchor,"row");
     assert.ok(await reopened.images.preview(imageKey, false, async () => {throw new Error("cache miss");}));
     const nextReader = new CodexRpc("unused");
     nextReader.call = reader.call;

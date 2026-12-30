@@ -91,8 +91,8 @@ internal fun ImportShare(app: CourierApp, pc: Pc, turn: Turn, share: Incoming, d
                         if (pin !in app.pcs) return@launch
                         val prior = app.drafts[draftId]
                         val result = (listOf(prior.text) + pieces).filter { it.isNotBlank() }.joinToString("\n")
-                        check(prior.ticket.isEmpty() && result.length <= 16000)
-                        check(app.drafts.put(draftId, Draft(result, if (prior.text.isBlank()) turn.revision else prior.revision), true))
+                        check(!prior.locked && result.length <= 16000)
+                        check(app.drafts.persist(draftId, Draft(result, if (prior.text.isBlank()) turn.revision else prior.revision)))
                         if (app.incoming == share) app.incoming = null
                         if (share.files.isNotEmpty()) app.note("附件已加入原会话草稿。")
                     } catch (e: Exception) {

@@ -40,7 +40,8 @@ internal fun CommandBar(app: CourierApp, pin: String, turn: Turn, insert: (Strin
     }
     fun save(list: List<Shortcut>) {
         val updated = JSONArray(list.map { obj("name" to it.name,"text" to it.text) }).toString()
-        if (app.drafts.put(id, Draft(updated), true)) editing = null
+        app.drafts.put(id, Draft(updated), true)
+        editing = null
     }
     Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp).horizontalScroll(rememberScrollState()),
         horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -80,7 +81,8 @@ internal fun MessageShelf(app: CourierApp, pin: String, close: () -> Unit) {
                 SelectionContainer { Text(item, Modifier.padding(vertical = 12.dp)) }
                 TextButton({
                     val key = pin + ".star." + pinOf(item.toByteArray())
-                    if (app.drafts.put(key, Draft(), true) && items.size == 1) close()
+                    app.drafts.put(key, Draft(), true)
+                    if (items.size == 1) close()
                 }) { Text("取消收藏") }
                 HorizontalDivider()
             }

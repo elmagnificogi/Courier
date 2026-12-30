@@ -16,7 +16,7 @@ import java.util.UUID
 
 data class PastTurn(val id: String, val at: Long, val prompt: String, val steps: String, val text: String, val finishedAt: Long,
     val images: List<String> = emptyList(), val steers: List<String> = emptyList(), val steerOffsets: List<Int> = emptyList(),
-    val provisionalTurnId: String = "")
+    val provisionalTurnId: String = "", val structured: Boolean = false)
 
 // Cursor can publish the UIA tab hash while its transcript still describes
 // the previous prompt. Keep only the display history under the original ID.
@@ -65,7 +65,9 @@ internal fun splitAtSteers(text: String, offsets: List<Int>): List<String> {
 
 internal fun joinAnswer(steps: String, text: String) = listOf(steps, text).filter { it.isNotEmpty() }.joinToString("\n\n")
 
-internal fun splitAnswer(answer: String): Pair<String, String> {
+internal fun splitAnswer(answer: String, finalStart: Int = -1): Pair<String, String> {
+    if (finalStart in answer.indices && !answer[finalStart].isLowSurrogate())
+        return answer.substring(0, finalStart).trimEnd() to answer.substring(finalStart)
     val parts = answer.split("\n\n")
     val index = parts.indexOfLast { it.startsWith("› ") } + 1
     return parts.take(index).joinToString("\n\n") to parts.drop(index).joinToString("\n\n")
@@ -79,7 +81,8 @@ internal fun Turn.finishedRow(task: Task?): PastTurn? {
     val confirmed = task?.takeIf { it.turnId == turnId && it.matches(this) }
     val answer = text.ifBlank { savedCodexReply(confirmed).orEmpty() }
     if (answer.isBlank() && images.isEmpty()) return null
-    val (steps, body) = splitAnswer(answer)
+    val offset = if (text.isBlank()) confirmed?.finalStart ?: -1 else finalStart
+    val (steps, body) = splitAnswer(answer, offset)
     return PastTurn(turnId, startedAt, prompt.ifBlank { confirmed?.prompt.orEmpty() }, steps, body,
         finishedAt, images, additions(confirmed), additionOffsets(steers, steerOffsets, confirmed))
 }
@@ -92,7 +95,7 @@ internal fun Turn.beforeSend(draft: Draft, task: Task?): SentHistory? {
     if (draft.steer || session.isBlank() || historyScope(prompt) == null || busy || readOnly ||
         question.isNotBlank() || questionHidden || (text.isBlank() && images.isEmpty())) return null
     val saved = task?.takeIf { !it.unfinished && it.matches(this) }
-    val (steps, body) = splitAnswer(text)
+    val (steps, body) = splitAnswer(text, finalStart)
     return SentHistory(draft, PastTurn(saved?.id ?: "visible:${draft.ticket}", startedAt, prompt, steps, body,
         finishedAt, images, additions(saved), additionOffsets(steers, steerOffsets, saved)))
 }
@@ -191,7 +194,7 @@ internal data class HistoryCheck(val reply: PastTurn?, val archived: Boolean, va
 // and a multi-paragraph final answer. Only defer that provisional body
 // during the first native read. Cached pages and offline content render immediately.
 internal fun PastTurn.awaitingSplit(target: String, readingFirstPage: Boolean) =
-    readingFirstPage && target == "codex:local" && provisionalTurnId.isNotEmpty() &&
+    !structured && readingFirstPage && target == "codex:local" && provisionalTurnId.isNotEmpty() &&
         steers.isEmpty() && images.isEmpty() && steps.isNotBlank() && text.contains("\n\n")
 
 // A synced task can be available before the first history response, including
@@ -207,8 +210,8 @@ internal fun Turn.initialHistory(page: HistoryPage?, tasks: List<Task>): History
             !t.codexApproval && !t.cursorApproval && t.turnId.isNotBlank() && t.turnId != turnId &&
             t.at in 1L..startedAt && (t.text.isNotBlank() || t.images.isNotEmpty())
     }.distinctBy { it.turnId }.take(6).map { t ->
-        val (steps, body) = splitAnswer(t.text)
-        PastTurn(t.id, t.startedAt, t.prompt, steps, body, t.at, t.images, t.steers, t.steerOffsets, t.turnId)
+        val (steps, body) = splitAnswer(t.text, t.finalStart)
+        PastTurn(t.id, t.startedAt, t.prompt, steps, body, t.at, t.images, t.steers, t.steerOffsets, t.turnId, t.finalStart in t.text.indices)
     }.toList()
     return if (previous.isEmpty()) page else HistoryPage("tasks", previous, "")
 }
@@ -369,7 +372,7 @@ internal fun conversationHistory(app: CourierApp, pc: Pc, turn: Turn, task: Task
     }
     LaunchedEffect(reading?.restoreId, loading, cursor, live) {
         val saved = reading?.restoreId ?: return@LaunchedEffect
-        if (live && !loading && rows.isNotEmpty() && saved != turn.turnId && rows.none { it.id == saved }) {
+        if (live && !loading && rows.isNotEmpty() && saved != turn.turnId && rows.none { it.id == saved || it.provisionalTurnId == saved }) {
             if (more && error.isBlank()) { delay(450); loadPage() } else reading.restoreId = null
         }
     }
@@ -456,7 +459,7 @@ internal fun conversationHistory(app: CourierApp, pc: Pc, turn: Turn, task: Task
     val readingFirstPage = live && seeded && (requestedHead == null || loading)
     for (row in filtered) key(row.provisionalTurnId.ifEmpty { row.id }) {
         val focus = row.id == match?.id
-        Column(Modifier.fillMaxWidth().readingMark(row.id).then(if (focus) Modifier.bringIntoViewRequester(jump) else Modifier),
+        Column(Modifier.fillMaxWidth().readingMark(row.provisionalTurnId.ifEmpty { row.id }).then(if (focus) Modifier.bringIntoViewRequester(jump) else Modifier),
             verticalArrangement = Arrangement.spacedBy(6.dp)) {
             if (row.prompt.isNotBlank()) OutgoingMessage(row.prompt, row.at)
             val attachment = attachments[row.id]
@@ -478,7 +481,11 @@ internal fun conversationHistory(app: CourierApp, pc: Pc, turn: Turn, task: Task
             }
             if (!collapsed) {
                 val (steps, tail) = if (additions.isEmpty()) row.steps to row.text
-                    else splitAnswer(parts.last().removePrefix("\n\n"))
+                    else {
+                        val remaining = parts.last().removePrefix("\n\n")
+                        val start = if (row.structured || source == "codex") remaining.length - row.text.length else -1
+                        splitAnswer(remaining, start)
+                    }
                 Steps(steps)
                 if (pictures.isNotEmpty() || tail.isNotBlank() && !row.awaitingSplit(turn.target, readingFirstPage)) Column(
                     Modifier.fillMaxWidth().background(Color.White, rounded).padding(16.dp)) {

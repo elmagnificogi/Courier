@@ -42,7 +42,7 @@ function projectsOf(threads: Thread[]) {
   }
   return projects;
 }
-type Item = QuestionItem & StepDetails & { result?: unknown; status?: string; phase?: string; text?: string; completedAtMs?: number | null };
+type Item = QuestionItem & StepDetails & { clientUserMessageId?: string; result?: unknown; status?: string; phase?: string; text?: string; completedAtMs?: number | null };
 type Turn = { id: string; status: string; items: Item[]; startedAt?: number | null; completedAt?: number | null;
   error?: { codexErrorInfo?: unknown } | null };
 type Question = { id: string; question: string; isSecret?: boolean; options?: Array<{ label: string }> };
@@ -204,6 +204,18 @@ function itemText(item: Item) {
     case "mcpToolCall": case "dynamicToolCall": return "› 调用工具";
     default: return "";
   }
+}
+
+// Offsets address the sanitized UTF-16 text sent over the wire, never raw
+// tool payloads. If redaction or truncation changed the boundary, omit it.
+export function answerBoundary(display: string, last?: Pick<Item, "type" | "phase" | "text">) {
+  if (last?.type !== "agentMessage" || last.phase === "commentary" || !last.text?.trim()) return {};
+  const final = sanitize(last.text).trim();
+  const body = display.trimEnd();
+  if (!final || !body.endsWith(final)) return {};
+  const index = body.length - final.length;
+  return index === 0 || body.slice(0, index).trimEnd().length === 0 ||
+    /\n\n\s*$/.test(body.slice(0, index)) ? { finalStart: index } : {};
 }
 
 function isReply(item: Item) {
@@ -469,7 +481,8 @@ export class LocalCodex {
     const project = !thread ? this.newProject : undefined;
     const workspace = project?.key ?? (!thread ? "project:" + sha(process.cwd()) :
       thread.cwd && isAbsolute(thread.cwd) ? "project:" + sha(thread.cwd) : "");
-    const view = { target, ...turnSteers(turn?.items ?? [], visible, display.length), ...this.store?.images.collect(session, turn?.items ?? []), turnId: turn?.id ?? "", startedAt: timestamp(turn?.startedAt), finishedAt: timestamp(turn?.completedAt),
+    const view = { target, ...(!pending ? answerBoundary(display, visible.filter(itemText).at(-1)) : {}),
+      ...turnSteers(turn?.items ?? [], visible, display.length), ...this.store?.images.collect(session, turn?.items ?? []), turnId: turn?.id ?? "", startedAt: timestamp(turn?.startedAt), finishedAt: timestamp(turn?.completedAt),
       ...(project ? { projectKey: project.key } : {}), ...(workspace ? { workspace } : {}),
       title: thread ? sanitize((thread.name || thread.preview || "本机会话").slice(0, 160)) :
       "新任务 · " + (project?.label ?? basename(process.cwd())), session, prompt: sanitize(displayPrompt(prompt)).slice(0, 16000), text: display,
@@ -592,6 +605,7 @@ export class LocalCodex {
     const done: Task = { ...task, ...pictures, turnId: turn.id, status,
       text: status === "failed" ? codexFailure(turn, text) : text || (status === "stopped" ? "任务已停止。" :
         waiting ? "Codex 正在等待回答。" : "图片已生成") };
+    if (status === "done") Object.assign(done, answerBoundary(done.text, turn.items.filter(itemText).at(-1)));
     if (status === "failed") done.failure = "execution";
     delete done.queue;
     return done;
@@ -624,6 +638,19 @@ export class LocalCodex {
         (ask!.questions.length > 1 ? "最后一题答完后一起提交。" : ""),
       revision: sha(JSON.stringify([this.turnId, ask?.id, q?.id, q?.question, q?.options])) };
     this.onView?.(this.activeView());
+  }
+
+  // A missing item (or a matching text) proves nothing. Never resume a
+  // thread or issue a second write in order to check a lost acknowledgement.
+  async receivedSteer(session: string, turn: string, id: string) {
+    const matches = (item: Item) => item?.type === "userMessage" &&
+      (item.clientUserMessageId === id || item.id === id);
+    if (this.active?.session === session && this.turnId === turn && this.liveItems.some(matches)) return true;
+    const page = await this.rpc.call<{data: {turnId: string; item: Item}[]}>("thread/items/list", {
+      threadId: session, turnId: turn, limit: 100, sortDirection: "desc",
+      deferOutput: { commandExecution: true, mcpToolCall: true }
+    }, 3000).catch(() => undefined);
+    return !!page?.data?.some(row => row.turnId === turn && matches(row.item));
   }
 
   private steering = false;
@@ -731,6 +758,7 @@ export class LocalCodex {
         revision: sha(JSON.stringify([thread.id, before.revision, prompt, Date.now()])),
         prompt: sanitize(prompt), turnId: "", stopped: false, failed: false, startedAt: Date.now(), finishedAt: 0, text: "", busy: true, stop: false };
       if (thread.cwd && isAbsolute(thread.cwd)) this.active.workspace = "project:" + sha(thread.cwd);
+      delete this.active.finalStart;
       delete this.active.images;
       delete this.active.steers;
       delete this.active.steerOffsets;
@@ -739,6 +767,7 @@ export class LocalCodex {
       this.turnId = "";
       this.onView?.(this.activeView());
       const entries = new Map<string, string>();
+      const phases = new Map<string, Item>();
       const cards = new Set<string>();
       let lastUpdate = 0, retries = 0, hasReply = false;
       return await new Promise<BridgeResponse>((done, fail) => {
@@ -824,6 +853,8 @@ export class LocalCodex {
             if (existing < 0) this.liveItems.push(p.item);
             else this.liveItems[existing] = p.item;
           }
+          if (p.item?.type === "agentMessage" && (method === "item/started" || method === "item/completed"))
+            phases.set(p.item.id, p.item);
           if (method === "item/agentMessage/delta" && p.itemId) {
             if (cards.has(p.itemId)) return;
             if (p.delta?.trim()) hasReply = true;
@@ -832,8 +863,13 @@ export class LocalCodex {
             if (!cards.has(p.item.id) && isReply(p.item)) hasReply = true;
             entries.set(p.item.id, itemText(p.item));
           } else if (method === "turn/completed" && p.turn) {
-            for (const item of p.turn.items ?? []) if (itemText(item)) entries.set(item.id, itemText(item));
+            for (const item of p.turn.items ?? []) if (itemText(item)) {
+              entries.set(item.id, itemText(item));
+              phases.set(item.id, item);
+            }
             const result = sanitize([...entries.values()].join("\n\n"));
+            const last = [...entries.keys()].at(-1);
+            const split = answerBoundary(result.trim().slice(-160000), last ? phases.get(last) : undefined);
             const stopped = p.turn.status === "interrupted";
             const turnId = this.turnId;
             const waiting = this.forms.pending(thread.id, turnId, openQuestions(p.turn.items ?? this.liveItems));
@@ -847,7 +883,7 @@ export class LocalCodex {
             }
             finish({ text: stopped ? result + "\n任务已停止。" : failed ? codexFailure(p.turn, result) :
                 result || (waiting ? "Codex 正在等待回答。" : "图片已生成"),
-              metadata: { turnId, stopped, status: failed ? "failed" : waiting ? "question" : "delivered" } });
+              metadata: { ...split, turnId, stopped, status: failed ? "failed" : waiting ? "question" : "delivered" } });
             return;
           } else return;
           const text = sanitize([...entries].filter(([id]) => !cards.has(id)).map(([, value]) => value).join("\n\n")).slice(-120000);

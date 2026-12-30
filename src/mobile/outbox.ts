@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import type { MobileStore, Task } from "./store";
+import { sha, type MobileStore, type Task } from "./store";
 import type { View } from "./desktop";
 import { TextSecurityGuard } from "../security/TextSecurityGuard";
 
@@ -9,9 +9,11 @@ export interface Lane {
   after: string; turn: string; revision: string; items: Pending[];
   // Persisted before dispatch. A lost reply or crash must not turn a steer into a new task.
   heldSteer?: string;
+  steerRequest?: { id: string; turn: string; position: number };
 }
 export interface Edit {
-  op: "add" | "edit" | "up" | "down" | "cancel" | "resume" | "clear" | "skip";
+  op: "add" | "edit" | "up" | "down" | "cancel" | "resume" | "clear" | "skip" | "restore";
+  id?: string;
   version: string; item?: string | undefined; text?: string | undefined;
 }
 
@@ -33,14 +35,42 @@ export class Outbox {
   }
   list() { return [...this.lanes.values()]; }
   get(target: string, session: string) { return this.lanes.get(scopeOf(target, session)); }
-  private put(lane: Lane) {
+  // Keep only the fingerprint and resulting item ID. A receipt survives drain,
+  // cancellation, history pruning and a service restart.
+  receipt(owner: string, id: string) {
+    return this.store.receipt("queue:" + owner + ":" + id);
+  }
+  private fingerprint(target: string, session: string, text?: string) {
+    return sha(JSON.stringify([target, session, text?.trim()]));
+  }
+  replay(owner: string, request: { id: string; target: string; session: string; text?: string | undefined }) {
+    const previous = this.receipt(owner, request.id);
+    if (!previous) return false;
+    if (!previous.startsWith(this.fingerprint(request.target, request.session, request.text) + ":"))
+      throw new Error("排队编号已用于另一条消息。");
+    return true;
+  }
+  private put(lane: Lane, ticket?: string) {
     const scope = scopeOf(lane.target, lane.session);
     if (!lane.items.length) {
       this.store.db.prepare("DELETE FROM outbox WHERE scope=?").run(scope);
       this.lanes.delete(scope);
     } else {
       lane.version = randomUUID();
-      this.store.db.prepare("INSERT OR REPLACE INTO outbox VALUES(?,?)").run(scope, JSON.stringify(lane));
+      const db = this.store.db;
+      if (ticket) db.exec("BEGIN IMMEDIATE");
+      try {
+        db.prepare("INSERT OR REPLACE INTO outbox VALUES(?,?)").run(scope, JSON.stringify(lane));
+        if (ticket) {
+          const item = lane.items.at(-1)!;
+          this.store.markReceipt("queue:" + lane.owner + ":" + ticket,
+            this.fingerprint(lane.target, lane.session, item.text) + ":" + item.id);
+          db.exec("COMMIT");
+        }
+      } catch (error) {
+        if (ticket) db.exec("ROLLBACK");
+        throw error;
+      }
       this.lanes.set(scope, lane);
     }
   }
@@ -59,25 +89,34 @@ export class Outbox {
     if (!item) throw new Error("任务已开始或已移除。");
     return { lane, item };
   }
-  holdSteer(lane: Lane, item: Pending) {
+  holdSteer(lane: Lane, item: Pending, request: NonNullable<Lane["steerRequest"]>) {
     if (lane !== this.get(lane.target, lane.session) || lane.heldSteer || !lane.items.includes(item))
       throw new Error("队列已变化，未追加。");
-    const held = { ...lane, heldSteer: item.id };
+    const held = { ...lane, heldSteer: item.id, steerRequest: request };
     this.put(held);
     return held;
   }
   finishSteer(held: Lane) {
     if (!held.heldSteer || this.get(held.target, held.session) !== held) return;
     const { heldSteer, ...lane } = held;
+    delete lane.steerRequest;
     // Do not advance the anchor: the remaining jobs still follow the same running turn.
     this.put({ ...lane, items: held.items.filter(item => item.id !== heldSteer) });
   }
   change(owner: string, view: Pick<View, "target" | "session" | "title" | "revision" | "turnId" | "readOnly" | "busy" | "question">, edit: Edit, active?: Task) {
     const { target, session } = view;
     if (!session || view.readOnly) throw new Error("请先打开可操作的原会话。");
+    if (edit.op === "add" && edit.id && this.replay(owner, {target, session, id:edit.id, text:edit.text})) return;
     const previous = this.get(target, session);
     if ((previous && previous.owner !== owner) || (previous?.version ?? "") !== edit.version)
       throw new Error("队列已变化或属于另一台手机，请刷新。");
+    if (edit.op === "restore") {
+      if (!previous?.heldSteer || previous.heldSteer !== edit.item) throw new Error("待核对项已变化。");
+      const restored = { ...previous };
+      delete restored.heldSteer;
+      delete restored.steerRequest;
+      return this.put(restored);
+    }
     if (previous?.heldSteer && edit.op !== "clear" &&
         !(edit.op === "cancel" && edit.item === previous.heldSteer)) throw new Error(steerHoldReason(previous));
     const items = previous?.items.slice() ?? [];
@@ -107,13 +146,13 @@ export class Outbox {
       after: active?.id ?? "", turn: view.turnId ?? "", revision: view.busy || view.question ? "" : view.revision
     };
     this.put({ target, session, owner, title: previous?.title ?? view.title, version: "", items,
-      after: anchor.after, turn: anchor.turn, revision: anchor.revision });
+      after: anchor.after, turn: anchor.turn, revision: anchor.revision }, edit.op === "add" ? edit.id : undefined);
   }
 }
 
 export function steerHoldReason(lane: Lane) {
   const index = lane.items.findIndex(item => item.id === lane.heldSteer);
-  return `第 ${index + 1} 项追加结果未确认，队列已暂停。请核对原会话，移除该项后其余任务才会继续。`;
+  return `第 ${index + 1} 项追加结果未确认，队列已暂停。请核对原会话，已收到可移除该项，确定未收到可恢复排队。`;
 }
 
 export function readyForNext(lane: Lane, view: View, previous?: Task) {

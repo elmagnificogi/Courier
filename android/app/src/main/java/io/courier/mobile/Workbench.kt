@@ -16,6 +16,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import java.util.UUID
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withTimeoutOrNull
@@ -193,12 +196,16 @@ fun LazyListScope.workbench(app: CourierApp, pcs: List<Pc>, now: Long, query: St
     items(rows, key = { it.dest.tag }) { row ->
         val pc = app.pcs[row.dest.pin] ?: return@items
         Column(Modifier.fillMaxWidth().background(Color.White, rounded).clickable {
-            if (row.dest.target.isEmpty()) devices(row.dest.pin) else app.destination = row.dest
+            if (row.dest.target.isEmpty()) devices(row.dest.pin)
+            else app.destination = if (row.problem || row.rank == 0 || query.isNotBlank()) row.dest
+                else row.dest.copy(task = "")
         }.padding(16.dp), verticalArrangement = Arrangement.spacedBy(7.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 val ide = row.dest.target.substringBefore(':').replaceFirstChar { it.uppercase() }
                 Label(listOf(pc.endpoint.name, ide, pc.via).filter(String::isNotBlank).joinToString("  /  "), pine, Modifier.weight(1f))
-                if (app.unread.containsKey(row.dest.tag)) Text("●  ", color = Color(0xFFBD322A))
+                val count = app.replies.count(row.dest)
+                if (count > 0) Text("$count 条未读  ", color = Color(0xFFBD322A), fontSize = 13.sp)
+                else if (app.unread.containsKey(row.dest.tag)) Text("●  ", color = Color(0xFFBD322A))
                 Badge(row.status, row.rank == 0 || row.problem)
             }
             Text(row.title, fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
@@ -259,32 +266,59 @@ internal fun OpenSession(app: CourierApp, pc: Pc, d: Destination, back: () -> Un
             error = "暂时无法读取原窗口。"
             return@LaunchedEffect
         }
-        if (!sent) {
-            val from = app.pcs[d.pin] ?: return@LaunchedEffect
-            if (attempt > 0 || d.switchKey(from.sessions[d.target].orEmpty()) == null) {
-                // A cached list can predate the task. Wait for a fresh response
-                // even when the replacement list has exactly the same contents.
-                app.pcs[d.pin] = from.copy(sessions = from.sessions - d.target)
-                val loaded = app.send(d.pin, obj("type" to "sessions", "target" to d.target)) &&
-                    withTimeoutOrNull(12000) {
-                        snapshotFlow { app.pcs[d.pin]?.sessions?.get(d.target) }.filterNotNull().first()
-                    } != null
-                if (!loaded) {
-                    error = "暂时无法读取会话列表。"
+        try {
+            val ack = "switchAck" in pc.features
+            if (!sent) {
+                val from = app.pcs[d.pin] ?: return@LaunchedEffect
+                if (attempt > 0 || d.switchKey(from.sessions[d.target].orEmpty()) == null) {
+                    val list = obj("type" to "sessions", "target" to d.target)
+                    val loaded = withTimeoutOrNull(12000) {
+                        if (ack) {
+                            app.request(d.pin, list.put("id", UUID.randomUUID().toString()))
+                            true
+                        } else {
+                            app.pcs[d.pin] = from.copy(sessions = from.sessions - d.target)
+                            if (!app.send(d.pin, list)) false else {
+                                snapshotFlow { app.pcs[d.pin]?.sessions?.get(d.target) }.filterNotNull().first()
+                                true
+                            }
+                        }
+                    }
+                    if (loaded != true) {
+                        error = "暂时无法读取会话列表。"
+                        return@LaunchedEffect
+                    }
+                }
+                val current = app.pcs[d.pin] ?: return@LaunchedEffect
+                if (d.matches(current)) return@LaunchedEffect
+                val command = d.switchCommand(from, current)
+                if (command == null) {
+                    error = "无法打开原会话，请重试或在电脑上查看。"
+                    return@LaunchedEffect
+                }
+                sent = true
+                if (ack) {
+                    // Another refresh may be in flight when the switch succeeds.
+                    // Reject immediately on error, but allow the matching view to follow its ack.
+                    val matched = withTimeoutOrNull(12000) {
+                        app.request(d.pin, command.put("id", UUID.randomUUID().toString()))
+                        snapshotFlow { app.pcs[d.pin]?.let(d::matches) == true }.first { it }
+                    }
+                    if (matched == true) return@LaunchedEffect
+                    error = "尚未收到原会话的内容。"
+                    return@LaunchedEffect
+                }
+                if (!app.send(d.pin, command)) {
+                    error = "无法打开原会话，请重试。"
                     return@LaunchedEffect
                 }
             }
-            val current = app.pcs[d.pin] ?: return@LaunchedEffect
-            if (d.matches(current)) return@LaunchedEffect
-            val command = d.switchCommand(from, current)
-            if (command == null || !app.send(d.pin, command)) {
-                error = "无法打开原会话，请重试或在电脑上查看。"
-                return@LaunchedEffect
-            }
-            sent = true
+            delay(12000)
+            error = "尚未收到原会话的内容。"
+        } catch (failure: Exception) {
+            currentCoroutineContext().ensureActive()
+            error = (failure as? IllegalStateException)?.message.orEmpty().ifBlank { "连接中断，请重试。" }
         }
-        delay(12000)
-        error = "尚未收到原会话的内容。"
     }
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(18.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)) {
