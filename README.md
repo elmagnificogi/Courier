@@ -230,13 +230,15 @@ npm run dev
 
 ### 5. Windows 开机（登录后）自动启动
 
-如需托盘菜单，在项目目录运行 `npm run tray`。托盘会检查服务是否在线，未运行时调用现有启动脚本。右键图标可查看状态、配对二维码、管理手机、打开日志、重启或停止服务。「仅退出托盘」会保留服务。配对仍需在电脑输入手机显示的六位确认码。
-
-要让托盘随用户登录启动，在项目目录执行以下命令。它会更新同名的 Courier 计划任务。去掉 `-Tray` 再注册一次即可恢复原来的后台启动方式。
+在项目目录执行以下命令，注册或更新当前用户的 Courier 登录计划任务。默认启动托盘，托盘会检查后台服务并在需要时启动它。旧版计划任务需重新执行一次命令才会切换到新默认值。
 
 ```powershell
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\windows\install-autostart.ps1 -Tray
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\windows\install-autostart.ps1
 ```
+
+只需后台服务时，在命令末尾加 `-BackgroundOnly` 重新注册。旧命令中的 `-Tray` 仍然有效。要立即显示托盘，无需重新登录，运行 `npm run tray` 即可。
+
+右键任务栏通知区域的 Courier 图标可查看状态、配对二维码、管理手机、打开日志、重启或停止服务。「仅退出托盘」会保留服务。配对仍需在电脑输入手机显示的六位确认码。
 
 托盘只会停止或重启经核对属于本目录的新版 Courier 进程。存在未结束的手机任务、正在传输的文件或无法验证进程时，先处理任务或检查服务日志。首次从旧版升级需要按原方式重启一次。
 
@@ -251,15 +253,11 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\windows\instal
 
 托盘「停止服务」和 `stop-courier.ps1` 会一并停止看护。要查重启过程，先看 `tmp/courier-watch.log`，再按时间查 `tmp/courier-autostart.log` 中的启动错误。端口已被占用时启动脚本会跳过，不会接管其他程序。
 
-#### 登录后启动
+#### 启动配置和卸载
 
-Courier 需要在当前用户的 Windows 会话中连接本机 Cursor，因此使用「登录时」计划任务启动。
+Courier 需要在当前用户的 Windows 会话中连接本机 Cursor，因此在登录后启动。Node.js 从当前 PATH、用户/系统环境变量和常见安装位置查找，不写死盘符。也可以用 `COURIER_NODE` 指定 `node.exe` 的完整路径。配置文件优先使用 `DOTENV_CONFIG_PATH` 指定的文件，否则用 `.env`。没有 `.env` 时按 `.env.cursor`、`.env.codex`、`.env.windsurf`、`.env.vscode` 的顺序用第一份。同时有多份时仍只加载这一份，对话里用 `/targets` 选择要发往的 IDE 窗口。若 8787 已经在听则跳过，避免重复实例。日志在 `tmp/courier-autostart.log`。
 
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts/windows/install-autostart.ps1
-```
-
-之后每次登录会后台拉起 Courier。Node.js 从当前 PATH、用户/系统环境变量和常见安装位置查找，不写死盘符；也可以用 `COURIER_NODE` 指定 `node.exe` 的完整路径。配置文件优先用已设置的 `DOTENV_CONFIG_PATH`，否则用 `.env`；没有 `.env` 时按 `.env.cursor`、`.env.codex`、`.env.windsurf`、`.env.vscode` 的顺序用第一份。同时有多份时仍只加载这一份，对话里用 `/targets` 选择要发往的 IDE 窗口。若 8787 已经在听则跳过，避免重复实例。日志在 `tmp/courier-autostart.log`。停掉当前这次运行（不会取消登录自启）：
+以下命令只停止本次服务，不会取消登录自启。
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/windows/stop-courier.ps1
