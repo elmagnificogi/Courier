@@ -113,6 +113,23 @@ internal enum class Approval(val ide: String, val status: String, val notice: St
     }
 }
 
+// A live projection owned by Cursor. Never convert these labels to PendingJob,
+// delivery receipts, or saved conversation history.
+data class AgentQueue(val count: Int, val items: List<String>) {
+    companion object {
+        fun read(o: JSONObject): AgentQueue? {
+            val target = o.optString("target")
+            if ((!target.startsWith("cursor:") && !target.startsWith("codex:")) || o.optString("session").isBlank() ||
+                o.optBoolean("readOnly") || o.optBoolean("minimized")) return null
+            val q = o.optJSONObject("agentQueue") ?: return null
+            val count = q.optInt("count").takeIf { it in 1..9999 } ?: return null
+            val rows = q.optJSONArray("items")
+            return AgentQueue(count, if (rows == null) emptyList() else
+                List(minOf(rows.length(), count, 50)) { (rows.opt(it) as? String).orEmpty().take(1000) })
+        }
+    }
+}
+
 data class Turn(val target: String, val title: String, val session: String, val revision: String, val prompt: String,
     val text: String, val busy: Boolean, val stop: Boolean, val question: String, val choices: List<String>, val submit: Boolean,
     val asyncQuestion: Boolean = false, val questionHint: String = "", val questionHidden: Boolean = false,
@@ -125,7 +142,7 @@ data class Turn(val target: String, val title: String, val session: String, val 
     val customAnswered: List<Int> = emptyList(), val freeformGroup: Int? = null,
     val cursorApproval: Boolean = false, val codexApproval: Boolean = false,
     val tabKey: String = "", val historyOrigin: String = "", val steerOffsets: List<Int> = emptyList(), val finalStart: Int = -1,
-    val commandReview: Boolean = false, val agentPhase: String = "") {
+    val commandReview: Boolean = false, val agentPhase: String = "", val agentQueue: AgentQueue? = null) {
     internal val approval get() = Approval.of(cursorApproval, codexApproval)
     val draftScope get() = session.ifEmpty { projectKey }
     val cursorWindow get() = target.startsWith("cursor:uia-")
@@ -152,7 +169,8 @@ data class Turn(val target: String, val title: String, val session: String, val 
                     startedAt = o.optLong("startedAt"), finishedAt = o.optLong("finishedAt"),
                     projectKey = o.optString("projectKey"), state = o.optString("state"), workspace = o.optString("workspace"),
                     cursorApproval = approval == Approval.Cursor, codexApproval = approval == Approval.Codex,
-                    tabKey = o.optString("tabKey"), commandReview = o.opt("commandReview") == true)
+                    tabKey = o.optString("tabKey"), commandReview = o.opt("commandReview") == true,
+                    agentQueue = AgentQueue.read(o)?.copy(items = emptyList()))
             }
             val choices = o.getJSONArray("choices")
             fun groups(name: String) = o.optJSONArray(name)?.let { a ->
@@ -169,7 +187,7 @@ data class Turn(val target: String, val title: String, val session: String, val 
                 steers = o.steerTexts(), steerOffsets = o.steerPositions(), finalStart = o.optInt("finalStart", -1),
                 freeformGroups = groups("freeformGroups"), customAnswered = groups("customAnswered"),
                 freeformGroup = o.optInt("freeformGroup").takeIf { it in 1..50 }, tabKey = o.optString("tabKey"),
-                agentPhase = o.optString("agentPhase"))
+                agentPhase = o.optString("agentPhase"), agentQueue = AgentQueue.read(o))
         }
     }
 }
@@ -290,6 +308,23 @@ private fun String.isReplyPlaceholder() =
 
 internal fun Turn.showHint(task: Task?) = questionHint.isNotBlank() && !questionHint.isReplyPlaceholder() &&
     !(task?.waitingForDesktop == true && task.text == questionHint)
+
+internal data class QueueGroup(val turn: Turn?, val lane: JobLane?) {
+    val target get() = turn?.target ?: requireNotNull(lane).target
+    val session get() = turn?.session ?: requireNotNull(lane).session
+    val title get() = turn?.title ?: lane?.title.orEmpty()
+    val count get() = (turn?.agentQueue?.count ?: 0) + (lane?.items?.size ?: 0)
+    fun matches(query: String) = title.contains(query, true) ||
+        turn?.agentQueue?.items.orEmpty().any { it.contains(query, true) } ||
+        lane?.items.orEmpty().any { it.text.contains(query, true) }
+}
+
+internal fun Pc.queueGroups(): List<QueueGroup> {
+    val native = turns.values.filter { it.agentQueue != null && live(it.target) }
+        .associateBy { it.target to it.session }.toMutableMap()
+    return lanes.map { QueueGroup(native.remove(it.target to it.session), it) } +
+        native.values.map { QueueGroup(it, null) }
+}
 
 data class PendingJob(val id: String, val text: String)
 data class JobLane(val target: String, val session: String, val version: String, val items: List<PendingJob>,

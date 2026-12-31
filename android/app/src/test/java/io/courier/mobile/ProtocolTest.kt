@@ -7,6 +7,67 @@ import org.json.JSONObject
 class ProtocolTest {
     private val pin = "a".repeat(64)
     private val endpoint = Endpoint("10.1.2.3", 8790, pin, "work")
+    @Test fun nativeQueueIsLiveReadOnlyAndScopedToTheSelectedAgentsChat() {
+        val target = "cursor:uia-agents"
+        val q = obj("count" to 2, "items" to org.json.JSONArray(listOf("重复", "重复")))
+        val frame = obj("target" to target, "session" to "one", "revision" to pin, "title" to "chat",
+            "prompt" to "current", "text" to "", "busy" to true, "stop" to true, "submit" to false,
+            "question" to "", "choices" to org.json.JSONArray(), "agentQueue" to q)
+        val update = obj("type" to "view", "view" to frame)
+        val first = Pc(endpoint, online = true, windows = listOf(Window(target,"cursor","Agents",true))).update(update)
+        assertEquals(2, first.queueGroups().single().count)
+        assertTrue(first.lanes.isEmpty() && first.tasks.isEmpty())
+        val lane = JobLane(target,"one","version",listOf(PendingJob("id","重复")))
+        val mixed = first.copy(lanes=listOf(lane))
+        val group = mixed.queueGroups().single()
+        assertEquals(3, group.count)
+        assertEquals(listOf("重复","重复"), group.turn?.agentQueue?.items)
+        assertTrue(group.matches("重复"))
+        q.remove("items")
+        q.put("count",1)
+        val collapsed = mixed.update(update)
+        assertEquals(2, collapsed.queueGroups().single().count)
+        assertEquals(emptyList<String>(), collapsed.turns[target]?.agentQueue?.items)
+        assertTrue(first.disconnected("offline").queueGroups().isEmpty())
+        frame.put("session","two")
+        val switched = collapsed.update(update)
+        assertEquals(2, switched.queueGroups().size)
+        assertNull(switched.queueGroups().first().turn)
+        frame.remove("agentQueue")
+        val done = switched.update(update)
+        assertNull(done.turns[target]?.agentQueue)
+        assertEquals(lane, done.queueGroups().single().lane)
+        assertTrue(first.update(update).queueGroups().isEmpty())
+        assertNull(AgentQueue.read(frame.put("target","unsupported").put("agentQueue",q)))
+        assertNull(AgentQueue.read(frame.put("target",target).put("readOnly",true)))
+    }
+
+    @Test fun nativeQueueChangesWithoutNewTurnAndClearsOnSwitchOrDequeue() {
+        for (target in listOf("codex:local", "codex:window", "cursor:uia-ide", "cursor:debug")) {
+            val q = obj("count" to 2, "items" to org.json.JSONArray(listOf("同一条", "同一条")))
+            val frame = obj("target" to target, "session" to "a", "revision" to pin, "title" to "chat",
+                "prompt" to "current", "text" to "", "busy" to true, "stop" to true, "submit" to false,
+                "question" to "", "choices" to org.json.JSONArray(), "agentQueue" to q)
+            val update = obj("type" to "view", "view" to frame)
+            val ide = target.substringBefore(':')
+            val pc = Pc(endpoint, online = true, windows = listOf(Window(target,ide,"work",true))).update(update)
+            assertEquals(listOf("同一条", "同一条"), pc.queueGroups().single().turn?.agentQueue?.items)
+            assertTrue(pc.lanes.isEmpty() && pc.tasks.isEmpty())
+            q.put("count", 1).put("items", org.json.JSONArray(listOf("新内容")))
+            val changed = pc.update(update)
+            assertEquals(listOf("新内容"), changed.queueGroups().single().turn?.agentQueue?.items)
+            q.remove("items")
+            val folded = changed.update(update)
+            assertEquals(1, folded.queueGroups().single().count)
+            assertTrue(folded.queueGroups().single().turn?.agentQueue?.items?.isEmpty() == true)
+            assertTrue(changed.disconnected("offline").queueGroups().isEmpty())
+            frame.remove("agentQueue")
+            assertTrue(changed.update(update).queueGroups().isEmpty())
+            frame.put("session", "b")
+            assertTrue(changed.update(update).queueGroups().isEmpty())
+        }
+    }
+
     @Test fun agentsAndLaunchArePerComputer() {
         val ready = obj("type" to "ready", "pin" to pin, "v" to 1, "name" to "work")
         val old = Pc(endpoint).update(ready)

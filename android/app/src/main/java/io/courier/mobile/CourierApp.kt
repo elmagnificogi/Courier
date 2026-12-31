@@ -725,7 +725,7 @@ class CourierApp : Application() {
                         if (reviews.remove(id to ticket)) requests[id to ticket]?.complete(msg)
                         return@post
                     }
-                    if (kind == "usageResult") {
+                    if (kind == "usageResult" || kind == "agentQueueResult") {
                         requests[id to ticket]?.complete(msg)
                         return@post
                     }

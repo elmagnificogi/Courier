@@ -38,7 +38,7 @@ public static class CursorFormTest {
     static readonly JavaScriptSerializer Json = new JavaScriptSerializer();
     static string Hash(params object[] values) {return Json.Serialize(values);}
     static string Id(E e) {return e==null?"":e.id.ToString();}
-    enum ControlType { Group, Text, Button, Edit, ListItem }
+    enum ControlType { Group, Text, Button, Edit, ListItem, List }
     class ElementNotAvailableException : Exception {}
     class E {
         static int nextId;
@@ -128,6 +128,62 @@ public static class CursorFormTest {
         return frame;
     }
     static void Check(bool ok,string message) { if(!ok)throw new Exception(message); }
+    static void TestAgentQueue() {
+        var pill=new E("ui-pill"){ControlType=ControlType.Button,Name="Queued 2"};
+        var action=new E("ui-button",Text("Remove")){ControlType=ControlType.Button};
+        var row=new E("row",Text("same"),action){ControlType=ControlType.ListItem,Name="same"};
+        var second=new E("row",Text("same")){ControlType=ControlType.ListItem,Name="same"};
+        var list=new E("rows",row,second){ControlType=ControlType.List,Name="Queued messages"};
+        var f=new Frame();
+        AgentQueue(f,Shown(new E("root",Text("Queued 11"),pill,list)).ToList());
+        Check(f.queueCount==2&&f.queueLabels.SequenceEqual(new[]{"same","same"}),"queue order and identical items");
+        Check(!Json.Serialize(f).Contains("Remove"),"never include actions");
+        f=new Frame();
+        AgentQueue(f,new List<E>{pill,Text("Queued 3")});
+        Check(f.queueCount==2&&f.queueLabels.Length==0,"collapsed queue");
+        pill.Name="Queued 1";f=new Frame();
+        AgentQueue(f,new List<E>{pill,list});
+        Check(f.queueCount==1&&f.queueLabels.Length==0,"partial redraw");
+        f=new Frame{sidebarRoot=new E("ui-sidebar",pill)};
+        AgentQueue(f,new List<E>{pill,list},new E("transcript",list));
+        Check(f.queueCount==0,"ignore same-name sidebar and transcript controls");
+        list.Name="Other";f=new Frame();
+        AgentQueue(f,new List<E>{list,Text("Queued 2"),action});
+        Check(f.queueCount==0,"ignore unrelated list and chat text");
+        var legacy=new E("composer-toolbar-queue-item-list",new E("composer-toolbar-queue-item",Text("first"),action),
+            new E("composer-toolbar-queue-item",new E("draft"){ControlType=ControlType.Edit,Name="private"}));
+        AgentQueue(f,new List<E>{legacy});
+        Check(f.queueLabels.SequenceEqual(new[]{"first",""}),"legacy queue and private draft");
+        Console.WriteLine("PASS: Agents queue pill, options, repeated items, stale counts and draft isolation");
+        var header=new E("composer-toolbar-section-header",new E("composer-toolbar-section-header-label",Text("2 Queued Messages")));
+        var unrelated=new E("virtualized-composer-messages-row",header,legacy);
+        var draft=new E("aislash-editor-input",header,legacy);
+        f=new Frame();
+        IdeQueue(f,new E("composer-bar",unrelated,draft,Text("4 Queued")));
+        Check(f.queueCount==0,"ignore IDE transcript and draft");
+        f=new Frame();
+        IdeQueue(f,new E("composer-bar",header));
+        Check(f.queueCount==2&&f.queueLabels.Length==0&&f.queueButton==header,"IDE folded header");
+        var firstList=new E("composer-toolbar-queue-item-list",
+            new E("composer-toolbar-queue-item",new E("composer-toolbar-queue-item-indicator",Text("1")),Text("first"),Text("part"),action));
+        var secondList=new E("composer-toolbar-queue-item-list",new E("composer-toolbar-queue-item editing",Text("private")));
+        f=new Frame();
+        IdeQueue(f,new E("composer-bar",unrelated,draft,header,firstList,secondList));
+        Check(f.queueCount==2&&f.queueLabels.SequenceEqual(new[]{"first part",""}),"IDE split queues, actions, editing");
+        f=new Frame();
+        IdeQueue(f,new E("composer-bar",header,firstList));
+        Check(f.queueCount==2&&f.queueLabels.Length==0,"IDE partial redraw");
+        foreach(var title in new[]{"1 Queued Message","1 Queued","\u5df2\u6392\u961f 1 \u6761\u6d88\u606f","1 \u6761\u6d88\u606f\u5df2\u6392\u961f"}) {
+            f=new Frame();
+            IdeQueue(f,new E("composer-bar",new E("composer-toolbar-section-header-label",Text(title))));
+            Check(f.queueCount==1,"IDE title "+title);
+        }
+        var option=new E("option"){ControlType=ControlType.ListItem,Name="accessible"};
+        f=new Frame();
+        IdeQueue(f,new E("composer-bar",new E("list",option){ControlType=ControlType.List,Name="Queued messages"}));
+        Check(f.queueCount==1&&f.queueLabels.SequenceEqual(new[]{"accessible"}),"IDE accessible labels without CSS");
+        Console.WriteLine("PASS: Cursor IDE expanded, collapsed, split sections, accessible labels, editing and isolation");
+    }
     static void TestProjectChats() {
         var headerButton=new E("ui-sidebar-menu-button-trigger"){Name="Project",ControlType=ControlType.Button};
         var header=new E("ui-sidebar-section-head",headerButton);
@@ -150,6 +206,7 @@ public static class CursorFormTest {
     }
     public static void Run() {
         TestProjectChats();
+        TestAgentQueue();
         TestSubmit();
         Check(ThinkingStatus(new E("composer-thinking", Text("\u6b63\u5728\u601d\u8003\u2026"))),"Chinese thinking state");
         Check(ThinkingStatus(new E("agent-status"){Name="Thinking..."}),"English thinking state");

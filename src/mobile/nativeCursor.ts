@@ -5,7 +5,7 @@ import { TextSecurityGuard } from "../security/TextSecurityGuard";
 import { logger } from "../logger";
 import type { View, WindowInfo } from "./desktop";
 import { sha, type Task } from "./store";
-import { CursorDesktopRequired, CursorNotSubmitted, type AgentChat, type CursorCall, type CursorFrame } from "./cursorUIA";
+import { cursorQueue, CursorDesktopRequired, CursorNotSubmitted, type AgentChat, type CursorCall, type CursorFrame, type SidebarPreview } from "./cursorUIA";
 import { CursorHistory, type CursorRecord, type Transcript } from "./cursorHistory";
 import { draftNotices, receiptCandidates, recoverAgentsTask } from "./agentsHistory";
 import { AgentsCatalog } from "./agentsCatalog";
@@ -67,6 +67,7 @@ export class NativeCursor {
   private readonly aliases = new Map<string,string>();
   private readonly sidebar = new Map<string,AgentChat>();
   private sidebarUntil = 0;
+  private recentTabs?: { tabs:CursorFrame["tabs"]; at:number };
   private listing: Promise<CursorFrame> | undefined;
 
   private sessionKey(key: string) { return this.aliases.get(key) ?? key; }
@@ -198,7 +199,38 @@ export class NativeCursor {
     if (turn?.prompt && (!f.prompt || same(clean(f.prompt),turn.prompt))) return {record,turn};
   }
 
+  private rememberTabs(f:CursorFrame) {
+    if (!this.info.agentWindow) return;
+    if (!f.available || f.minimized) delete this.recentTabs;
+    else this.recentTabs={tabs:f.tabs,at:Date.now()};
+  }
+
+  private nativeQueue(f:CursorFrame):View["agentQueue"] {
+    if (f.available && !f.minimized && activeTab(f)) return cursorQueue(f);
+  }
+
+  async queueDetails(view:View) {
+    if (this.closed || this.pending || this.archive || view.target!==this.info.target ||
+        !view.agentQueue || view.readOnly || !view.tabKey) throw new Error(stale);
+    const matches=async (f:CursorFrame)=>{
+      if (activeTab(f)!==view.tabKey || this.nativeQueue(f)?.count!==view.agentQueue?.count) return false;
+      // An IDE session may use the transcript UUID instead of the tab key.
+      if (!this.info.agentWindow) {
+        const current=(await this.snapshot(f)).view;
+        return current.session===view.session && current.revision===view.revision;
+      }
+      const tab=f.tabs.find(t=>t.selected);
+      return !!tab && this.sessionKey(tab.key)===view.session;
+    };
+    const frame=await this.inspect();
+    if (!await matches(frame) || this.closed || this.pending || this.archive) throw new Error(stale);
+    const next=await this.call("queue",frame.stamp,view.agentQueue.count);
+    if (!await matches(next) || this.closed || this.pending || this.archive) throw new Error(stale);
+    return this.nativeQueue(next)!;
+  }
+
   private async snapshot(f:CursorFrame):Promise<{view:View; turn?:Transcript}> {
+    this.rememberTabs(f);
     const target=this.info.target;
     const base:View={target,session:"",title:clean(f.tab||this.info.title),revision:f.stamp,prompt:"",text:"",
       question:"",choices:[],stop:false,busy:false,submit:false};
@@ -214,6 +246,8 @@ export class NativeCursor {
     }
     if (f.minimized || !f.available) return {view:{ ...base,readOnly:true,minimized:f.minimized,
       questionHint:f.minimized?"Cursor 已最小化，还原窗口后即可继续同步。":f.hint }};
+    const queue=this.nativeQueue(f);
+    if (queue) base.agentQueue=queue;
     const match=await this.match(f);
     const tab=f.tabs.find(t=>t.selected);
     // Preserve the live Agents tab key used by paired phones and persisted queues.
@@ -397,16 +431,30 @@ export class NativeCursor {
       busy:false,stop:false,submit:false,question:"",choices:[]};
   }
 
-  private async sessionFrame() {
-    if (!this.info.agentWindow || this.tracking || this.pending || this.closed || Date.now()<this.sidebarUntil)
+  private async sessionFrame(preview?:SidebarPreview):Promise<Pick<CursorFrame,"tabs"|"minimized"|"sidebar">> {
+    if (!this.info.agentWindow || this.closed) return this.inspect();
+    // A recent poll already knows which tab is selected. The cache is for
+    // the picker only. Every click still uses a fresh stamp and native row.
+    if (Date.now()<this.sidebarUntil) {
+      if (this.recentTabs && Date.now()-this.recentTabs.at<4000)
+        return {tabs:this.recentTabs.tabs,minimized:false};
       return this.inspect();
+    }
+    if (this.tracking || this.pending) return this.inspect();
     // Only an explicit picker request may enumerate folded projects.
-    this.listing ??= this.call("sessions").finally(()=>{this.listing=undefined;});
-    return this.listing;
+    this.listing ??= this.call("sessions",undefined,undefined,undefined,undefined,undefined,undefined,preview)
+      .finally(()=>{this.listing=undefined;});
+    const frame=await this.listing;
+    this.rememberTabs(frame);
+    if (frame.sidebar) {
+      const complete=frame.available && !frame.busy && !frame.question && !frame.formState &&
+        !frame.reviewKey && !frame.sidebarIncomplete && frame.sidebar.length>0;
+      this.sidebarUntil=complete ? Date.now()+120000 : 0;
+    }
+    return frame;
   }
 
-  async sessions() {
-    const f=await this.sessionFrame();
+  private pickerRows(f:Pick<CursorFrame,"tabs"|"minimized"|"sidebar">) {
     const project=this.info.agentWindow ? "Cursor Agents" : this.history.project;
     const tabs=f.tabs.map(t=>({key:this.sessionKey(t.key),selected:!this.archive&&t.selected,title:clean(t.title),project:"已打开 · "+project}));
     if (this.info.agentWindow && !f.minimized) {
@@ -422,7 +470,6 @@ export class NativeCursor {
         const key=unique ? this.sessionKey(opened[0]!.key) : prior.get(row.key) ?? sha(row.key);
         this.sidebar.set(key,row);
       }
-      if (f.sidebar) this.sidebarUntil=f.available && !f.busy && f.sidebar.length ? Date.now()+30000 : 0;
       for (const [key,row] of this.sidebar) {
         const opened=tabs.find(t=>t.key===key);
         if (opened) opened.project="已打开 · "+clean(row.project);
@@ -430,6 +477,19 @@ export class NativeCursor {
       }
     }
     if (!tabs.some(t=>t.selected)) tabs.unshift({key:"live",title:"返回当前 Cursor 窗口",project,selected:!this.archive});
+    return tabs;
+  }
+
+  async sessions(preview?:(rows:(AgentChat & {selected:boolean})[])=>void) {
+    const first:SidebarPreview | undefined = preview && !this.sidebar.size ? ({tabs,sidebar})=>{
+      // A later project might have a chat with the same title as an open
+      // tab. Defer title-based associations until all projects are known.
+      const rows=sidebar.filter(r=>!tabs.some(t=>t.title===r.title));
+      if (!this.closed && rows.length) preview(this.pickerRows({tabs,minimized:false,sidebar:rows}));
+    } : undefined;
+    const tabs=this.pickerRows(await this.sessionFrame(first));
+    if (this.info.agentWindow) return tabs;
+    const project=this.history.project;
     const history=await this.history.list(true).catch(()=>[]);
     return tabs.concat(history.map(r=>({key:"history:"+r.id,title:r.title,project:"历史记录 · "+project,selected:this.archive===r.id})));
   }
@@ -445,7 +505,7 @@ export class NativeCursor {
     } finally { this.pending=false; }
   }
 
-  async switch(revision:string,key?:string) {
+  async switch(revision:string,key?:string, publish?:(view:View)=>void) {
     return this.exclusive(revision,async (f)=>{
       if (key?.startsWith("history:")) {
         const record=(await this.history.list()).find(r=>"history:"+r.id===key);
@@ -455,8 +515,10 @@ export class NativeCursor {
       }
       if(key==="live"){this.archive="";return "已返回当前窗口。";}
       if(f.busy||f.minimized)throw new Error("请先完成当前任务。");
+      let after=f;
       if(!key){
-        const after=await this.call("new",f.stamp);
+        after=await this.call("new",f.stamp);
+        this.sidebarUntil=0;
         if(after.stamp===f.stamp)throw new Error("未确认新对话已打开，请检查 Cursor。");
       }else{
         const index=f.tabs.findIndex(t=>this.sessionKey(t.key)===key);
@@ -466,7 +528,7 @@ export class NativeCursor {
           // The phone can choose only a key from the enumerated window. The
           // helper rechecks the project and unique trigger before clicking.
           try {
-            const after=await this.call("switch",f.stamp,-1,row.key);
+            after=await this.call("switch",f.stamp,-1,row.key);
             const selected=after.tabs.filter(t=>t.selected);
             if(!after.available || after.minimized || selected.length!==1 || selected[0]!.title!==row.title ||
                after.tab!==row.title || after.stamp===f.stamp || activeTab(after)===activeTab(f))
@@ -479,11 +541,19 @@ export class NativeCursor {
             throw error;
           }
         }else if(!f.tabs[index]!.selected) {
-          const after=await this.call("switch",f.stamp,index,f.tabs[index]!.key);
+          after=await this.call("switch",f.stamp,index,f.tabs[index]!.key);
           if(!after.tabs.some(t=>t.selected&&this.sessionKey(t.key)===key))throw new Error("无法确认标签是否已切换，请检查 Cursor 窗口。");
         }
       }
       this.archive="";
+      if (!publish) this.rememberTabs(after);
+      // Reuse the verified post-click frame without waiting for another UIA
+      // read or the next poll. Bind the tab alias before reading its history.
+      if (publish) {
+        const {view}=await this.snapshot(after);
+        if (this.closed || view.session!==key) throw new Error(stale);
+        publish(view);
+      }
       return key?"已切换 Cursor 标签。":"已请求 Cursor 新建对话。";
     });
   }

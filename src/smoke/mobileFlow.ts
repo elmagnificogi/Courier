@@ -233,9 +233,20 @@ export async function testMobileFlow(root: string, pin: string, tls: { ca: strin
   const steers: Array<{threadId: string; expectedTurnId: string; clientUserMessageId: string; input: {text: string}[]}> = [];
   const receipts: string[] = [];
   let awaitingApproval = false;
+  let nativeQueue: object[] = [];
+  let queueReadFailed = false;
   reader.call = async <T>(method: string, args: object) => {
     if (method === "account/rateLimits/read") return quota as T;
     if (method === "thread/list") return { data: threads } as T;
+    if (method === "thread/queue/list") {
+      if (queueReadFailed) throw new Error("temporary");
+      const { threadId, cursor } = args as {threadId: string; cursor?: string};
+      if (threadId !== "a") return {data: []} as T;
+      if (!cursor && nativeQueue.length > 1) return {data: nativeQueue.slice(0,2), nextCursor: "next"} as T;
+      // A concurrent change can cause a page overlap, but identical prompts
+      // with different submission IDs must not collapse into one.
+      return {data: cursor ? nativeQueue.slice(1) : nativeQueue} as T;
+    }
     if (method === "thread/read") return { thread: { id:(args as {threadId:string}).threadId,
       status:{type:"active",activeFlags:awaitingApproval ? ["waitingOnApproval"] : []} } } as T;
     assert.equal(method, "thread/turns/list");
@@ -354,6 +365,27 @@ export async function testMobileFlow(root: string, pin: string, tls: { ca: strin
   let otherSocket: WebSocket | undefined;
   try {
     await wait(() => current?.session === "a");
+    const rev = current!.revision;
+    nativeQueue = ["first", "second"].map(id => ({id, input:[{type:"text",text:"重复"}]}));
+    nativeQueue.push({id:"third",input:[{type:"image",url:"private"},{type:"localAudio",path:"private"}]});
+    send("refresh", {});
+    await wait(() => current?.agentQueue?.count === 3);
+    assert.deepEqual(current!.agentQueue?.items, ["重复", "重复", "[图片][音频]"]);
+    assert.equal(current!.revision, rev);
+    assert.equal(Boolean(lane), false);
+    assert.equal((await local.fork("b").view(true)).agentQueue, undefined);
+    const cdp = {...current!,target:"codex:test"};
+    delete cdp.agentQueue;
+    assert.deepEqual((await local.desktopQueue({...cdp,session:'["local","a"]'}, true)).agentQueue, current!.agentQueue);
+    assert.equal((await local.desktopQueue({...cdp,session:'["remote","a"]'}, true)).agentQueue, undefined);
+    queueReadFailed = true;
+    assert.equal((await local.view(true)).agentQueue?.count, 3);
+    queueReadFailed = false;
+    nativeQueue = [];
+    send("refresh", {});
+    await wait(() => !!current && !current.agentQueue);
+    assert.equal(current!.revision, rev);
+    assert.equal(runs.length, 0);
     const usageId = randomUUID(), unknown = randomUUID();
     socket.send(JSON.stringify({type:"usage",target,id:usageId}));
     await wait(() => usageResults.length === 1);

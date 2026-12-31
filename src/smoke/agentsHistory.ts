@@ -25,7 +25,7 @@ export async function testAgentsPhone(root:string, pin:string, tls:{key:string;c
   const dir = join(root,"agents-phone");
   const target = "cursor:uia-test", session = "tab-a", title = "Duplicate title";
   const info = {target,title:"Cursor Agents",ide:"cursor" as const,agentWindow:true};
-  const frame: CursorFrame = {stamp:sha("ui"),tab:title,tabId:"tab",tabs:[{key:session,title,selected:true}],
+  let frame: CursorFrame = {stamp:sha("ui"),tab:title,tabId:"tab",tabs:[{key:session,title,selected:true}],
     prompt:"",text:"",busy:false,stop:false,submit:false,freeform:false,question:"",choices:[],selected:[],
     hint:"",available:true,minimized:false};
   const file = join(dir,"selected.jsonl"), other = join(dir,"other.jsonl");
@@ -37,10 +37,28 @@ export async function testAgentsPhone(root:string, pin:string, tls:{key:string;c
     {type:"turn_ended",status:"done"}
   ].map(r=>JSON.stringify(r)+"\n").join("");
   const inputs:string[] = [];
+  const sidebar=[{key:"agent:p:current",title,project:"p"},{key:"agent:p:next",title:"Another",project:"p"}];
+  let scans=0;
   const access = {
-    cursor:{windows:async()=>[info],openAgents:async()=>{throw Error("unexpected launch");}},
+    cursor:{windows:async()=>{scans++;return [info];},openAgents:async()=>{throw Error("unexpected launch");}},
     codex:()=>undefined, close:()=>{},
-    window:()=>new NativeCursor(info,async(op,_stamp,_index,prompt)=>{
+    window:()=>new NativeCursor(info,async(op,_stamp,_index,prompt,_stopped,_review,_before,preview)=>{
+      if (op==="queue") {
+        assert.equal(_stamp,frame.stamp);
+        assert.equal(_index,2);
+        return {...frame,queueLabels:["repeat","repeat"]};
+      }
+      if (op==="sessions") {
+        preview?.({tabs:frame.tabs,sidebar});
+        return {...frame,sidebar};
+      }
+      if (op==="switch") {
+        const next=sidebar.find(s=>s.key===prompt)!;
+        const key=next.title===title ? session : sha(next.key);
+        frame={...frame,tab:next.title,tabId:key,stamp:key,tabs:[{title:next.title,key,selected:true}],
+          text:next.title===title ? "" : "new chat body"};
+        return frame;
+      }
       if (op==="send") {
         inputs.push(prompt!);
         await delay(20);
@@ -64,7 +82,10 @@ export async function testAgentsPhone(root:string, pin:string, tls:{key:string;c
     const url = "wss://127.0.0.1:"+(service.server.address() as AddressInfo).port+"/mobile/v1?stream=1";
     const socket = new WebSocket(url,{...tls,ca:pc.cert});
     let view:View|undefined, result:Task|undefined, failure="";
-    let syncing = false;
+    let syncing = false, listed=false;
+    const lists:string[][]=[];
+    const confirmed=new Map<string,string | undefined>();
+    let details:View["agentQueue"];
     const wait = async (ok:()=>boolean) => {
       for(let i=0;i<350 && !failure && !ok();i++) await delay(20);
       assert.equal(failure,"");
@@ -78,6 +99,12 @@ export async function testAgentsPhone(root:string, pin:string, tls:{key:string;c
         view=msg.view;
         if (lastTurn && !view?.turnId) failure="previously verified transcript disappeared";
       }
+      if (msg.type==="sessions") {
+        lists.push(msg.rows.map((r:{key:string})=>r.key));
+        if (!msg.partial) listed=true;
+      }
+      if (msg.type==="switchResult") confirmed.set(msg.id,view?.session);
+      if (msg.type==="agentQueueResult") details=msg.agentQueue;
       if (msg.type==="resyncResult") syncing=false;
       if (msg.type==="task" && !msg.replay && msg.task.status!=="running") result=msg.task;
     });
@@ -85,6 +112,42 @@ export async function testAgentsPhone(root:string, pin:string, tls:{key:string;c
       await wait(()=>!!view);
       assert.equal(view!.session,session);
       if (reopen) assert.equal(view!.turnId,lastTurn);
+      else {
+        socket.send(JSON.stringify({type:"sessions",target}));
+        await wait(()=>listed);
+        const keys=[session,sha(sidebar[1]!.key)];
+        assert.deepEqual(lists,[keys,keys],"picker preview and full response retain the same keys");
+        listed=false;
+        socket.send(JSON.stringify({type:"sessions",target,id:randomUUID()}));
+        await wait(()=>listed);
+        assert.equal(lists.length,3,"a ticketed request gets a single full response");
+        const prior=scans;
+        for (const key of [sha(sidebar[1]!.key),session]) {
+          const id=randomUUID();
+          socket.send(JSON.stringify({type:"switch",target,revision:view!.revision,key,id}));
+          await wait(()=>confirmed.has(id));
+          assert.equal(confirmed.get(id),key,"publish the verified view before acknowledging the switch");
+          assert.equal(view!.text,key===session?"":"new chat body");
+        }
+        assert.equal(scans,prior,"switching an Agents chat must not rediscover all windows");
+        const revision=view!.revision;
+        frame={...frame,queueCount:2,queueLabels:[]};
+        socket.send(JSON.stringify({type:"refresh"}));
+        await wait(()=>view?.agentQueue?.count===2);
+        assert.deepEqual(view!.agentQueue?.items,[]);
+        socket.send(JSON.stringify({type:"agentQueue",target,id:randomUUID(),session,revision,count:2}));
+        await wait(()=>!!details);
+        assert.deepEqual(details,{count:2,items:["repeat","repeat"]});
+        frame={...frame,queueCount:1,queueLabels:["remaining"]};
+        socket.send(JSON.stringify({type:"refresh"}));
+        await wait(()=>view?.agentQueue?.count===1);
+        assert.deepEqual(view!.agentQueue?.items,["remaining"]);
+        frame={...frame,queueCount:0,queueLabels:[]};
+        socket.send(JSON.stringify({type:"refresh"}));
+        await wait(()=>!view?.agentQueue);
+        assert.equal(view!.revision,revision,"the queue does not become a new turn");
+        assert.equal(inputs.length,0,"never resubmit a queued message");
+      }
       for (const text of reopen ? prompts.slice(4) : prompts.slice(0,4)) {
         const id=randomUUID();
         socket.send(JSON.stringify({type:"send",target,revision:view!.revision,id,text}));
@@ -411,6 +474,13 @@ export async function testAgentsHistory() {
     assert.ok(!readyForNext(lane,view,fixed));
     assert.match(queueReason(lane,fixed,view),/继续执行/);
     assert.ok(readyForNext({...lane,after:"",revision:view.revision},view));
+    const waiting={...view,agentQueue:{count:1,items:[]}};
+    const nextLane={...lane,after:"",revision:view.revision};
+    assert.equal(readyForNext(nextLane,waiting),false);
+    assert.match(queueReason(nextLane,undefined,waiting),/Cursor 队列/);
+    const codex = {...waiting,target:"codex:local"};
+    assert.equal(readyForNext({...nextLane,target:codex.target},codex),false);
+    assert.match(queueReason({...nextLane,target:codex.target},undefined,codex),/Codex 队列/);
     for (const overrides of [{session:"other"},{target:"other"},{title:"other"},{startedAt:minute+60000},
       {failure:"delivery" as const},{turnId:"other"},{prompt:"different"}])
       assert.equal(recoverAgentsTask({...task,...overrides},view,receipts),undefined);

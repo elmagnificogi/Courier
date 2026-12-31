@@ -20,11 +20,34 @@ import { WebSocket } from "ws";
 import { generate } from "selfsigned";
 import { mobileAddress, MobileStore, sha, Task } from "../mobile/store";
 import { serveMobile } from "../mobile/server";
-import { controlsExpression, mergeMobileWindows, type View } from "../mobile/desktop";
+import { controlsExpression, cursorQueueExpression, mergeMobileWindows, type View } from "../mobile/desktop";
 import { ActiveWriterError, CodexRpc, LocalCodex, promptDigest } from "../mobile/localCodex";
 import { displayPrompt, encodeAnswers, openQuestions, readAnswers, type QuestionItem } from "../mobile/codexQuestions";
 import { DesktopSessions } from "../cdp/desktopSessions";
 import { BaseCdpClient } from "../cdp/BaseCdpClient";
+
+function testDebugQueue() {
+  const visible = {getClientRects:()=>[1],closest:()=>null};
+  const row = (query:string, editing=false) => ({...visible,
+    classList:{contains:(key:string)=>editing && key==="editing"},
+    getAttribute:(key:string)=>key==="data-queue-item-query"?query:null, querySelector:()=>null});
+  let rows = [row("same"),row("same"),row("private",true)];
+  let header = "3 Queued Messages";
+  const list = {...visible,querySelectorAll:()=>rows};
+  const bar = {...visible, querySelectorAll:(s:string)=>s.includes("header") ? [{...visible, innerText:header}] : [list]};
+  const read = (bars=[bar]) => JSON.parse(JSON.stringify(runInNewContext(cursorQueueExpression(),
+    {document:{querySelectorAll:()=>bars}})));
+  assert.deepEqual(read(),{queueCount:3,queueLabels:["same","same",""]});
+  assert.equal(read([bar,bar]),null);
+  rows = [];
+  assert.deepEqual(read(),{queueCount:3});
+  header = "已排队 1 条消息";
+  assert.deepEqual(read(),{queueCount:1});
+  header = "1 File edited";
+  assert.equal(read(),null);
+  rows = [row("next")];
+  assert.deepEqual(read(),{queueCount:1,queueLabels:["next"]});
+}
 
 async function testDebugQuestion() {
   let approval=false, secret=false, count=1, replaced=false, clicks=0, reads=0;
@@ -232,6 +255,7 @@ async function testCodexApproval() {
   const methods: string[] = [];
   Object.assign(rpc, { call: async (method: string, args: {threadId: string; itemsView?: string}) => {
     methods.push(method);
+    if (method === "thread/queue/list") return { data: [] };
     if (method === "thread/list") return { data: [thread] };
     if (method === "thread/read") {
       assert.deepEqual(args, { threadId: thread.id, includeTurns: false });
@@ -281,7 +305,7 @@ async function testCodexApproval() {
   const done = await local.follow(asking);
   assert.ok(!done?.codexApproval && !done?.queue && done?.text === "done" && done.status === "done");
   assert.ok(!(await local.view(true)).codexApproval);
-  assert.ok(methods.every(m => ["thread/list", "thread/read", "thread/turns/list"].includes(m)));
+  assert.ok(methods.every(m => ["thread/list", "thread/read", "thread/turns/list", "thread/queue/list"].includes(m)));
   console.log("mobile: Codex approval identity, read-only display, head race and cleanup passed");
 }
 
@@ -717,6 +741,7 @@ async function testQueuedHistory() {
   const pages: number[] = [];
   Object.assign(rpc, { call: async (method: string, params: { limit: number; cursor?: string }) => {
     if (method === "thread/list") return { data: [thread] };
+    if (method === "thread/queue/list") return { data: [] };
     assert.equal(method, "thread/turns/list");
     const from = Number(params.cursor ?? 0), end = from + params.limit;
     pages.push(from);
@@ -852,6 +877,7 @@ async function testTimeline(dir: string) {
 async function test() {
   await testImLocal();
   await testNativeCursor();
+  testDebugQueue();
   await testDebugQuestion();
   await testQuestionSnapshot();
   await testLocalCodex();

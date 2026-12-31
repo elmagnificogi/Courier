@@ -52,6 +52,7 @@ partial class CursorWindow {
         public string text {get;set;}
         public string stoppedPrompt {get;set;}
         public int index {get;set;}
+        public bool preview {get;set;}
         [ScriptIgnore] public bool submitAttempted;
     }
     public class Review {
@@ -180,6 +181,10 @@ partial class CursorWindow {
         public string[] choices=new string[0];
         public int[] selected=new int[0];
         public object[] tabs=new object[0],sidebar;
+        public bool sidebarIncomplete;
+        public int queueCount;
+        public string[] queueLabels=new string[0];
+        [ScriptIgnore] public E queueButton;
         [ScriptIgnore] public E sidebarRoot;
         [ScriptIgnore] public E[] options=new E[0],tabNodes=new E[0];
         public int[] freeformGroups,customAnswered=new int[0];
@@ -303,6 +308,80 @@ partial class CursorWindow {
         var labels=bars.Select(Read).Where(s=>s.Length>0&&s.Length<=200&&s.Contains("%")).Take(2).ToArray();
         return labels.Length==1?labels[0]:"";
     }
+    // Glass exposes a "Queued N" pill even when the list is collapsed.
+    // Only accept the queue listbox/options or the older toolbar classes.
+    // Never flatten the transcript, editable draft or action controls.
+    static void AgentQueue(Frame f,List<E> all,E transcript=null) {
+        var button=Only(all.Where(x=>x.Cached.ControlType==ControlType.Button &&
+            Regex.IsMatch(Name(x),@"^(?:Queued|已排队|排队中|队列)\s*([1-9]\d{0,3})$",RegexOptions.IgnoreCase)));
+        if(button!=null&&!Walk(f.sidebarRoot).Contains(button)&&!Walk(transcript).Contains(button)) {
+            f.queueButton=button;
+            f.queueCount=int.Parse(Regex.Match(Name(button),@"\d+$").Value);
+        }
+        var list=Only(all.Where(IsQueueList));
+        if(list==null||Walk(f.sidebarRoot).Contains(list)||Walk(transcript).Contains(list))return;
+        var legacy=Has(list,"composer-toolbar-queue-item-list");
+        var rows=Walk(list).Where(x=>legacy?Has(x,"composer-toolbar-queue-item"):
+            x.Cached.ControlType==ControlType.ListItem).Take(9999).ToArray();
+        QueueRows(f,rows,legacy);
+    }
+    static bool IsQueueList(E x) {
+        return Has(x,"composer-toolbar-queue-item-list") ||
+            (x.Cached.ControlType==ControlType.List && Regex.IsMatch(Name(x),
+                @"^(?:Queued messages|排队中的消息|排队消息|已排队的消息|消息队列)$",RegexOptions.IgnoreCase));
+    }
+    static void QueueRows(Frame f,E[] rows,bool legacy) {
+        if(f.queueCount==0)f.queueCount=rows.Length;
+        // During an animation the header and list can belong to different renders.
+        if(f.queueCount!=rows.Length)return;
+        f.queueLabels=rows.Take(50).Select(row=>{
+            if(Has(row,"editing")||Walk(row).Any(n=>n.Cached.ControlType==ControlType.Edit))return "";
+            var label=legacy?string.Join(" ",QueueText(row)).Trim():Name(row);
+            if(label.Length==0&&row.Cached.ControlType==ControlType.ListItem&&
+                !Walk(row).Any(n=>n.Cached.ControlType==ControlType.Button))label=Name(row);
+            return label.Length>1000?label.Substring(0,999)+"…":label;
+        }).ToArray();
+    }
+    static IEnumerable<string> QueueText(E node) {
+        if(node.Cached.IsPassword||node.Cached.ControlType==ControlType.Button||
+            Has(node,"composer-toolbar-queue-item-actions")||Has(node,"composer-toolbar-queue-item-indicator"))yield break;
+        if(node.Cached.ControlType==ControlType.Text) {
+            var label=Name(node);
+            if(label.Length>0)yield return label;
+            yield break;
+        }
+        if(node.CachedChildren!=null)foreach(E child in node.CachedChildren)
+            foreach(var part in QueueText(child))yield return part;
+    }
+    // The IDE uses a toolbar section inside the active composer, not the
+    // standalone Agents pill. Never search the transcript or the editable body.
+    static IEnumerable<E> ToolbarNodes(E node) {
+        if(node==null||node.Cached.IsPassword||node.Cached.ControlType==ControlType.Edit||
+            Has(node,"virtualized-composer-messages-row")||Has(node,"aislash-editor-input")||
+            Has(node,Form)||Has(node,"composer-human-message"))yield break;
+        if(!node.Cached.IsOffscreen)yield return node;
+        if(node.CachedChildren!=null)foreach(E child in node.CachedChildren)
+            foreach(var part in ToolbarNodes(child))yield return part;
+    }
+    static readonly Regex IdeQueueTitle=new Regex(
+        @"^(?:([1-9]\d{0,3})\s*(?:Queued(?:\s+Messages?)?|条(?:消息)?已排队|条排队消息|已排队)|(?:已排队|排队中|队列)\s*([1-9]\d{0,3})(?:\s*条(?:消息)?)?)$",RegexOptions.IgnoreCase);
+    static void IdeQueue(Frame f,E bar) {
+        var nodes=ToolbarNodes(bar).ToList();
+        var headers=nodes.Where(x=>Has(x,"composer-toolbar-section-header")||Has(x,"composer-toolbar-section-header-label"))
+            .Select(x=>new{node=x,match=IdeQueueTitle.Match(Caption(x))}).Where(x=>x.match.Success).ToArray();
+        foreach(var header in headers) {
+            var count=int.Parse(header.match.Groups[1].Value+header.match.Groups[2].Value);
+            if(f.queueCount!=0&&f.queueCount!=count){f.queueCount=0;f.queueButton=null;return;}
+            f.queueCount=count;
+            if(Has(header.node,"composer-toolbar-section-header"))f.queueButton=header.node;
+        }
+        // Text submissions and queued question responses can have separate lists.
+        // Chromium can expose just the listbox and accessible option names.
+        var rows=nodes.Where(IsQueueList).SelectMany(Walk)
+            .Where(x=>Has(x,"composer-toolbar-queue-item")||x.Cached.ControlType==ControlType.ListItem)
+            .Take(9999).ToArray();
+        QueueRows(f,rows,true);
+    }
     static Frame InspectAgents(Host host,List<E> all) {
         var f=new Frame();
         f.usageLabel=UsageLabel(all);
@@ -335,6 +414,7 @@ partial class CursorWindow {
             f.stamp=Hash(host.target,f.tabId,f.hint);return f;
         }
         f.available=true;
+        if(active!=null)AgentQueue(f,all,log);
         f.editorKey=Hash(host.target,Id(editor));
         f.create=Only(all.Where(x=>x.Cached.ControlType==ControlType.Button&&
             Regex.IsMatch(Name(x),@"^(New Chat|新建聊天|新对话)(\s*\(.*\))?$",RegexOptions.IgnoreCase)));
@@ -510,6 +590,7 @@ partial class CursorWindow {
             f.hint=bars.Count>1?"请在电脑上只展开一个 Cursor 对话。":"请在电脑上打开 Cursor 聊天面板。";
             f.stamp=Hash(host.target,"unavailable",f.tab);return f;
         }
+        if(f.tabId!="")IdeQueue(f,bar);
         f.editor=Only(scope.Where(x=>x.Cached.ControlType==ControlType.Edit&&Has(x,"aislash-editor-input")));
         var forms=scope.Where(x=>Has(x,Form)).ToArray();
         if(forms.Length==1)Questionnaire(f,forms[0]);
@@ -879,27 +960,30 @@ partial class CursorWindow {
     }
     // The UIA nodes of a collapsed project's children are destroyed. Read
     // them only on explicit list requests, and restore the original state.
-    static void WithProject(Host host,E section,E head,bool expand,Action<E> visit) {
+    static ExpandCollapsePattern ExpandProject(Host host,E head) {
         var pattern=Pattern<ExpandCollapsePattern>(head,ExpandCollapsePattern.Pattern);
-        if(!expand || pattern==null || pattern.Current.ExpandCollapseState!=ExpandCollapseState.Collapsed) {
-            visit(section);return;
-        }
+        if(pattern==null || pattern.Current.ExpandCollapseState!=ExpandCollapseState.Collapsed)return null;
         Require(Valid(host.handle,host.pid)&&!IsIconic(host.handle)&&head.Current.Name==head.Cached.Name,
             "项目列表已变化，请重新打开会话列表。");
+        pattern.Expand();
+        return pattern;
+    }
+    static void RestoreCollapsed(ExpandCollapsePattern pattern) {
+        if(pattern==null)return;
         try {
-            pattern.Expand();
-            for(int n=0;n<4;n++) {
-                Thread.Sleep(65);
-                var current=CachedTree(section);
-                var header=ProjectHeader(current);
-                Require(header!=null&&Id(header)==Id(head)&&Name(header)==Name(head),"项目已变化，请重新打开会话列表。");
-                if(n==3 || Walk(current).Any(x=>Has(x,"ui-sidebar-section-content-clip")&&Walk(x).Any(y=>Has(y,"ui-sidebar-menu-item")))) {
-                    visit(current);return;
-                }
-            }
-        } finally {
+            // Expand is asynchronous in Chromium. A slow render can still be
+            // pending when the read budget expires.
+            for(int i=0;i<8&&pattern.Current.ExpandCollapseState==ExpandCollapseState.Collapsed;i++)
+                Thread.Sleep(25);
             if(pattern.Current.ExpandCollapseState==ExpandCollapseState.Expanded)pattern.Collapse();
-        }
+        } catch(ElementNotAvailableException) { /* Project removed. */ }
+          catch(InvalidOperationException) { /* Continue restoring the rest. */ }
+    }
+    static E ReloadProject(E section,E head) {
+        var current=CachedTree(section);
+        var header=ProjectHeader(current);
+        Require(header!=null&&Id(header)==Id(head)&&Name(header)==Name(head),"项目已变化，请重新打开会话列表。");
+        return current;
     }
     static ExpandCollapsePattern SidebarToggle(Host host,bool show) {
         string label=show?@"^(Show Sidebar|显示侧栏|显示侧边栏|展开侧边栏)$":@"^(Hide Sidebar|隐藏侧栏|隐藏侧边栏|收起侧边栏)$";
@@ -932,22 +1016,63 @@ partial class CursorWindow {
             }
         }
     }
-    static object[] AgentSessions(Host host,Frame f) {
-        var rows=new List<AgentChat>();
-        var clock=Stopwatch.StartNew();
-        foreach(var section in Walk(f.sidebarRoot).Where(x=>Has(x,"ui-sidebar-section"))) {
-            try {
-                var head=ProjectHeader(section);
-                if(Name(head)=="")continue;
-                string prefix=ProjectPrefix(host,head);
-                // Leave time for restoration before the UIA worker's 9s deadline.
-                bool expand=CanBrowse(f)&&clock.ElapsedMilliseconds<4500;
-                WithProject(host,section,head,expand,node=>rows.AddRange(ProjectChats(node,prefix,Name(head))));
-            } catch (ElementNotAvailableException) { /* Project closed while listing. */ }
-              catch (InvalidOperationException) { /* Inaccessible project. */ }
-        }
+    static object[] UniqueChats(AgentChat[][] pages) {
+        // Keep sidebar order even if some sections take longer to render.
         // Don't guess between same-title siblings. Do not serialize UIA nodes.
-        return rows.GroupBy(row=>row.key).Where(g=>g.Count()==1).Take(500).Select(g=>(object)g.First()).ToArray();
+        return pages.Where(p=>p!=null).SelectMany(p=>p).GroupBy(row=>row.key)
+            .Where(g=>g.Count()==1).Take(500).Select(g=>(object)g.First()).ToArray();
+    }
+    static object[] AgentSessions(Host host,Frame f,bool preview=false) {
+        var clock=Stopwatch.StartNew();
+        var sections=Walk(f.sidebarRoot).Where(x=>Has(x,"ui-sidebar-section")).ToArray();
+        var pages=new AgentChat[sections.Length][];
+        // Share the render wait across a small batch. UIA calls remain on the
+        // worker thread. Restore only projects expanded by this request.
+        const int batch=6;
+        for(int start=0;start<sections.Length;start+=batch) {
+            var opened=new ExpandCollapsePattern[Math.Min(batch,sections.Length-start)];
+            var pending=new bool[opened.Length];
+            try {
+                for(int i=0;i<opened.Length;i++) {
+                    var section=sections[start+i];
+                    var head=ProjectHeader(section);
+                    if(Name(head)=="")continue;
+                    try {
+                        if(CanBrowse(f)&&clock.ElapsedMilliseconds<4500)opened[i]=ExpandProject(host,head);
+                        else f.sidebarIncomplete=true;
+                        if(opened[i]!=null)pending[i]=true;
+                        else pages[start+i]=ProjectChats(section,ProjectPrefix(host,head),Name(head)).ToArray();
+                    } catch(ElementNotAvailableException) { f.sidebarIncomplete=true; }
+                      catch(InvalidOperationException) { f.sidebarIncomplete=true; }
+                }
+                var wait=Stopwatch.StartNew();
+                while(pending.Any(x=>x)) {
+                    Thread.Sleep(wait.ElapsedMilliseconds<60?35:45);
+                    for(int i=0;i<opened.Length;i++) {
+                        if(!pending[i])continue;
+                        var section=sections[start+i];
+                        var head=ProjectHeader(section);
+                        try {
+                            var node=ReloadProject(section,head);
+                            bool ready=opened[i].Current.ExpandCollapseState==ExpandCollapseState.Expanded &&
+                                Walk(node).Any(x=>Has(x,"ui-sidebar-section-content-clip")&&Walk(x).Any(y=>Has(y,"ui-sidebar-menu-item")));
+                            if(!ready && wait.ElapsedMilliseconds<1050 && clock.ElapsedMilliseconds<5300)continue;
+                            if(!ready)f.sidebarIncomplete=true;
+                            pages[start+i]=ProjectChats(node,ProjectPrefix(host,head),Name(head)).ToArray();
+                        } catch(ElementNotAvailableException) { f.sidebarIncomplete=true; }
+                          catch(InvalidOperationException) { f.sidebarIncomplete=true; }
+                        pending[i]=false;
+                    }
+                }
+            } finally {
+                for(int i=opened.Length-1;i>=0;i--)RestoreCollapsed(opened[i]);
+            }
+            if(preview && start==0 && sections.Length>batch) {
+                var first=UniqueChats(pages);
+                if(first.Length>1)Console.WriteLine(Json.Serialize(new{preview=new{tabs=f.tabs,sidebar=first}}));
+            }
+        }
+        return UniqueChats(pages);
     }
     static Frame OpenAgentChat(Host h,Frame before,string key) {
         const string changed="会话列表已变化，请重新打开会话列表。";
@@ -957,48 +1082,85 @@ partial class CursorWindow {
         var head=ProjectHeader(section);
         Require(head!=null,changed);
         string prefix=ProjectPrefix(h,head);
-        Frame opened=null;
-        WithProject(h,section,head,true,node=>{
-            Require(ProjectPrefix(h,ProjectHeader(node))==prefix,changed);
+        var expanded=ExpandProject(h,head);
+        try {
             bool scrolled=false;
-            for(int i=0;i<12;i++){
-                var current=Inspect(h);
-                Require(CanBrowse(current)&&current.stamp==before.stamp,changed);
-                var project=Only(Walk(current.sidebarRoot).Where(x=>Has(x,"ui-sidebar-section")&&
-                    ProjectPrefix(h,ProjectHeader(x))==prefix));
-                var candidates=ProjectChats(project,prefix,Name(head)).Where(x=>x.key==key).Take(2).ToArray();
+            var wait=Stopwatch.StartNew();
+            var node=section;
+            // While the project is animating, poll its subtree, not the entire
+            // conversation. Recheck the live window before acting on a new tree.
+            for(int i=0;wait.ElapsedMilliseconds<1500;i++){
+                if(expanded!=null||i>0) {
+                    Thread.Sleep(i<4?20:55);
+                    node=ReloadProject(section,head);
+                }
+                var candidates=ProjectChats(node,prefix,Name(head)).Where(x=>x.key==key).Take(2).ToArray();
                 Require(candidates.Length<2,changed);
-                if(candidates.Length==0){Thread.Sleep(60);continue;}
+                if(candidates.Length==0)continue;
                 var chat=candidates[0];
                 var trigger=chat.trigger;
                 if(trigger.Current.IsOffscreen){
-                    if(i>=3&&!scrolled){
+                    if(!scrolled){
                         var scroll=Pattern<ScrollItemPattern>(trigger,ScrollItemPattern.Pattern);
                         if(scroll!=null)scroll.ScrollIntoView();
                         scrolled=true;
                     }
-                    Thread.Sleep(60);continue;
+                    continue;
                 }
-                Require(trigger.Current.IsEnabled&&trigger.Current.Name==trigger.Cached.Name&&
+                if(node!=section){
+                    var current=Inspect(h);
+                    Require(CanBrowse(current)&&current.stamp==before.stamp,changed);
+                    var project=Only(Walk(current.sidebarRoot).Where(x=>Has(x,"ui-sidebar-section")&&
+                        ProjectPrefix(h,ProjectHeader(x))==prefix));
+                    var fresh=ProjectChats(project,prefix,Name(head)).Where(x=>x.key==key).Take(2).ToArray();
+                    Require(fresh.Length==1&&Id(fresh[0].trigger)==Id(trigger),changed);
+                    trigger=fresh[0].trigger;
+                }
+                Require(!trigger.Current.IsOffscreen&&trigger.Current.IsEnabled&&trigger.Current.Name==trigger.Cached.Name&&
                     trigger.Current.ClassName==trigger.Cached.ClassName&&Valid(h.handle,h.pid)&&!IsIconic(h.handle),changed);
                 var toggle=Pattern<TogglePattern>(trigger,TogglePattern.Pattern);
                 Require(toggle!=null,"此版本的 Cursor Agents 未提供可识别的会话切换控件。");
                 toggle.Toggle();
                 // Never toggle twice, even if the workbench is slow to load.
-                for(int j=0;j<22;j++){
-                    Thread.Sleep(100);
+                for(int j=0;j<24;j++){
+                    Thread.Sleep(j<2?30:100);
                     var after=Inspect(h);
-                    if(after.available&&after.tab==chat.title&&after.stamp!=before.stamp&&after.tabId!=before.tabId){
-                        opened=after;return;
-                    }
+                    if(after.available&&after.tab==chat.title&&after.stamp!=before.stamp&&after.tabId!=before.tabId&&
+                        (before.messageKey==""||after.messageKey!=before.messageKey))return after;
                 }
                 throw new Fault("未能确认 Cursor Agents 已切换到所选会话，请刷新会话列表。");
             }
             throw new Fault(changed);
-        });
-        return opened;
+        } finally {
+            RestoreCollapsed(expanded);
+        }
     }
 
+    // Only an explicit request for queue details may expand the native list.
+    // Never invoke any queue action, even when expansion is unavailable.
+    static Frame QueueDetails(Host h,Frame before,int count) {
+        const string stale="Cursor 队列已变化，请重新查看。";
+        Require(before.tabId!=""&&before.available&&before.queueCount==count&&count>0,stale);
+        var button=before.queueButton;
+        if(before.queueLabels.Length!=0 || button==null || before.question!="" ||
+            before.formState!="" || !string.IsNullOrEmpty(before.reviewKey))return before;
+        var pattern=Pattern<ExpandCollapsePattern>(button,ExpandCollapsePattern.Pattern);
+        if(pattern==null || pattern.Current.ExpandCollapseState!=ExpandCollapseState.Collapsed)return before;
+        Require(Valid(h.handle,h.pid)&&!IsIconic(h.handle)&&!button.Current.IsOffscreen&&
+            button.Current.IsEnabled&&button.Current.Name==button.Cached.Name,stale);
+        try {
+            pattern.Expand();
+            for(int i=0;i<6;i++) {
+                Thread.Sleep(60);
+                var next=Inspect(h);
+                Require(next.available&&next.tabId==before.tabId&&next.stamp==before.stamp&&next.queueCount==count,stale);
+                if(next.queueLabels.Length>0)return next;
+            }
+            return before;
+        } finally {
+            RestoreCollapsed(pattern);
+        }
+    }
     static object Dispatch(Request r) {
         var windows=Windows();
         if(r.op=="list")return windows;
@@ -1028,11 +1190,12 @@ partial class CursorWindow {
         Require(h!=null,"Cursor 窗口已关闭。");
         var f=Inspect(h,r.op=="review"&&r.review!=null?r.review.commandHash:null);
         if(r.op=="sessions"){
-            if(h.agentWindow)return WithSidebar(h,f,frame=>{frame.sidebar=AgentSessions(h,frame);return frame;});
+            if(h.agentWindow)return WithSidebar(h,f,frame=>{frame.sidebar=AgentSessions(h,frame,r.preview);return frame;});
             return f;
         }
         if(r.op=="read"){f.keyboardAvailable=KeyboardAvailable();return f;}
         Require(f.stamp==r.expected,"窗口、会话或选项已变化，请重新核对。");
+        if(r.op=="queue")return QueueDetails(h,f,r.index);
         if(r.op=="switch"&&h.agentWindow&&r.text!=null&&r.text.StartsWith("agent:",StringComparison.Ordinal))
             return WithSidebar(h,f,frame=>OpenAgentChat(h,frame,r.text));
         if(r.op=="review"){

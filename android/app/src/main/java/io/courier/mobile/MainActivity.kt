@@ -278,12 +278,13 @@ fun Home(app: CourierApp) {
             }
             if (page == HomeTab.Computers) items(pcs, key = { it.endpoint.pin }) { pc -> computerCard(pc) }
             if (page == HomeTab.Tasks) {
-                val lanes = pcs.flatMap { pc -> pc.lanes.map { pc to it } }.filter { (pc, lane) ->
-                    filter.isEmpty() || pc.endpoint.name.contains(filter, true) ||
-                        lane.title.contains(filter, true) || lane.items.any { it.text.contains(filter, true) }
+                val lanes = pcs.flatMap { pc -> pc.queueGroups().map { pc to it } }.filter { (pc, group) ->
+                    filter.isEmpty() || pc.endpoint.name.contains(filter, true) || group.matches(filter)
                 }
-                items(lanes, key = { (pc, lane) -> "queue:" + draftKey(pc.endpoint.pin, lane.target, lane.session) }) { (pc, lane) ->
-                    Surface(color = Color.White, shape = rounded) { QueueControls(app, pc, null, lane) }
+                items(lanes, key = { (pc, group) -> "queue:" + draftKey(pc.endpoint.pin, group.target, group.session) }) { (pc, group) ->
+                    Surface(color = Color.White, shape = rounded) {
+                        QueueControls(app, pc, group.turn, group.lane, fromTasks = true)
+                    }
                 }
                 if (records == null) item { Label("正在搜索任务记录…") }
                 else if (records.isEmpty() && pcs.isNotEmpty() && lanes.isEmpty()) item {

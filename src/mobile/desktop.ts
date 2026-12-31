@@ -1,5 +1,6 @@
 import { BaseCdpClient, ClientDomains } from "../cdp/BaseCdpClient";
 import { cursorUsage } from "./usage";
+import { cursorQueue, type CursorFrame } from "./cursorUIA";
 import { setTimeout as delay } from "node:timers/promises";
 import { conflictingIde, usablePage } from "../cdp/AutoIde";
 import { DesktopSessions, sessionExpression, SessionRow } from "../cdp/desktopSessions";
@@ -35,6 +36,7 @@ export function mergeMobileWindows(debug: WindowInfo[], native: WindowInfo[]) {
 export interface View {
   // Transient, display-only. Never participates in delivery, revision or history.
   agentPhase?: "thinking" | "thought" | "tool" | "responding";
+  agentQueue?: { count:number; items:string[] };
   images?: string[];
   target: string; session: string; title: string; revision: string; prompt: string; text: string;
   tabKey?: string; turnId?: string; startedAt?: number; finishedAt?: number;
@@ -128,6 +130,34 @@ export function controlsExpression(action?: { index: number; question: string; c
   })()`;
 }
 
+export function cursorQueueExpression() {
+  return String.raw`(() => {
+    const shown = el => el.getClientRects().length && !el.closest('[hidden],[inert],[aria-hidden="true"],.virtualized-composer-messages-row,.aislash-editor-input');
+    const all = (root, selector) => Array.from(root.querySelectorAll(selector)).filter(shown);
+    const bars = all(document, '.composer-bar');
+    if (bars.length !== 1) return null;
+    const headers = all(bars[0], '.composer-toolbar-section-header-label');
+    const counts = headers.map(h => /^(?:([1-9]\d{0,3})\s*(?:Queued(?:\s+Messages?)?|条(?:消息)?已排队|条排队消息|已排队)|(?:已排队|排队中|队列)\s*([1-9]\d{0,3})(?:\s*条(?:消息)?)?)$/i.exec(h.innerText.trim()))
+      .filter(Boolean).map(m => Number(m[1] || m[2]));
+    if (counts.length > 1) return null;
+    const lists = all(bars[0], '.composer-toolbar-queue-item-list');
+    const rows = lists.flatMap(list => all(list, '.composer-toolbar-queue-item'));
+    const queueCount = counts[0] || rows.length;
+    if (!queueCount) return null;
+    if (queueCount !== rows.length) return {queueCount};
+    const queueLabels = rows.slice(0, 50).map(row => {
+      if (row.classList.contains('editing') || row.querySelector('textarea,input,[contenteditable="true"],[data-is-secret="true"]')) return '';
+      const query = row.getAttribute('data-queue-item-query');
+      if (query != null) return query.slice(0, 1000);
+      // Question responses and older IDE builds may have no query attribute.
+      const copy = row.cloneNode(true);
+      copy.querySelectorAll('button,[role="button"],[data-queue-action],.composer-toolbar-queue-item-indicator,.composer-toolbar-queue-item-actions').forEach(el => el.remove());
+      return (copy.textContent || '').trim().slice(0, 1000);
+    });
+    return {queueCount,queueLabels};
+  })()`;
+}
+
 export class Desktop {
   readonly ide: Ide;
   readonly id: string;
@@ -152,20 +182,26 @@ export class Desktop {
 
   private async inspect(client: ClientDomains): Promise<View> {
     const selector = this.ide === "codex" ? config.codexResponseSelector : config.cursorResponseSelector;
-    const [turn, sessions, controls] = await Promise.all([
+    // Sample the selected tab and its queue together without another round trip.
+    const navigation = sessionExpression(this.ide, undefined, false);
+    const queue = this.ide === "cursor" ? cursorQueueExpression() : "null";
+    const [turn, nav, controls] = await Promise.all([
       this.cdp.evaluateJson<DesktopTurn>(client, turnExpression(this.ide, selector)),
-      this.cdp.evaluateJson<SessionRow[]>(client, sessionExpression(this.ide, undefined, false)),
+      this.cdp.evaluateJson<{rows: SessionRow[]; queue: Pick<CursorFrame, "queueCount" | "queueLabels"> | null}>(client,
+        `(async () => ({rows: await ${navigation}, queue: ${queue}}))()`),
       this.cdp.evaluateJson<Pick<View, "choices" | "question" | "stop" | "submit" | "selected" | "freeform" | "customAnswered">>(client, controlsExpression())
     ]);
+    const sessions = nav?.rows;
     if (!turn || !sessions || !controls) throw new Error("当前窗口暂时无法读取。");
     const active = sessions.filter(row => row.selected);
     if (active.length > 1) throw new Error("无法确定当前会话，请在电脑上选定一个对话。");
     const session = active[0]?.key ?? "";
+    const agentQueue = session && nav?.queue ? cursorQueue(nav.queue) : undefined;
     const text = turn.rows.map(r => (r.kind === "activity" ? "› " : "") + r.text).join("\n\n");
     const busy = !!(turn.busy || turn.stop || controls.stop);
     const revision = sha(JSON.stringify([this.target, session, turn.key, turn.prompt, busy, controls, busy ? "" : text]));
     return { target: this.target, session, title: clean(active[0]?.title ?? "当前会话").slice(0, 180),
-      revision, prompt: clean(turn.prompt), text: clean(text), busy, stopped: turn.stopped, ...controls,
+      revision, ...(agentQueue ? { agentQueue } : {}), prompt: clean(turn.prompt), text: clean(text), busy, stopped: turn.stopped, ...controls,
       turnId: clean(turn.key || "").slice(0, 256),
       question: clean(controls.question), choices: controls.choices.map(clean) };
   }

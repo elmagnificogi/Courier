@@ -155,8 +155,38 @@ private fun QueueMenu(description: String, enabled: Boolean, version: String?,
 }
 
 @Composable
+private fun agentQueuePreview(app: CourierApp, pc: Pc, turn: Turn, queue: AgentQueue): AgentQueue {
+    // Count-only pills expose their labels when the user opens the queue.
+    // Keep the snapshot local to this dialog. A new turn or count invalidates it.
+    val pin = pc.endpoint.pin
+    var preview by remember(pin, turn.target, turn.session, turn.revision, queue) { mutableStateOf(queue) }
+    if (!turn.cursorWindow || queue.items.isNotEmpty() || turn.approval != null || turn.question.isNotBlank() ||
+        "agentQueue" !in pc.features) return queue
+    var reload by remember { mutableIntStateOf(0) }
+    var loading by remember { mutableStateOf(false) }
+    LaunchedEffect(pin, turn.target, turn.session, turn.revision, queue, reload) {
+        loading = true
+        try {
+            val response = app.request(pin, obj("type" to "agentQueue", "id" to UUID.randomUUID().toString(),
+                "target" to turn.target, "session" to turn.session, "revision" to turn.revision, "count" to queue.count))
+            if (response.optString("target") == turn.target && response.optString("session") == turn.session &&
+                response.optString("revision") == turn.revision)
+                preview = AgentQueue.read(response)?.takeIf { it.count == queue.count } ?: queue
+        } catch (_: Exception) {
+            currentCoroutineContext().ensureActive()
+            preview = queue
+        } finally { loading = false }
+    }
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Label(if (loading) "正在读取 Cursor 队列…" else "Cursor 队列快照", pine)
+        TextButton({ reload++ }, enabled = !loading) { Text("刷新") }
+    }
+    return preview
+}
+
+@Composable
 internal fun QueueControls(app: CourierApp, pc: Pc, turn: Turn?, lane: JobLane?, draftId: String = "",
-                          idle: Boolean = false, request: SendChoice? = null,
+                          idle: Boolean = false, request: SendChoice? = null, fromTasks: Boolean = false,
                           steer: (() -> Unit)? = null, closeRequest: () -> Unit = {}) {
     val target = turn?.target ?: lane?.target ?: return
     val session = turn?.session ?: lane?.session ?: return
@@ -170,8 +200,11 @@ internal fun QueueControls(app: CourierApp, pc: Pc, turn: Turn?, lane: JobLane?,
     var value by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
     val jobs = lane?.items.orEmpty()
+    val nativeName = if (target.startsWith("codex:")) "Codex" else "Cursor"
+    val native = turn?.agentQueue
+    val count = QueueGroup(turn, lane).count
     val held = lane?.heldSteer.orEmpty()
-    val canAdd = app.drafts.ready && turn != null && turn.approval == null && held.isEmpty()
+    val canAdd = !fromTasks && app.drafts.ready && turn != null && turn.approval == null && held.isEmpty()
     fun change(op: String, item: String? = null, source: Draft? = null, promote: QueueConfirmation? = null) {
         if (busy) return
         val command = if (promote != null) {
@@ -251,6 +284,7 @@ internal fun QueueControls(app: CourierApp, pc: Pc, turn: Turn?, lane: JobLane?,
                         request.offerSteer && !steerReady -> Label("当前任务暂时无法追加，排队后将在本轮结束后发送。", rust)
                         request.offerSteer -> Label("立即追加会补充当前任务。排队后将在本轮结束后发送，排在第 ${jobs.size + 1} 位。")
                         turn.target == "codex:local" && turn.busy -> Label("本轮仅可排队，加入后排在第 ${jobs.size + 1} 位。")
+                        native != null -> Label("$nativeName 已排队 ${native.count} 条，本条将加入 Courier 待发送队列。")
                         else -> Label("加入后排在第 ${jobs.size + 1} 位。")
                     }
                 }
@@ -270,15 +304,21 @@ internal fun QueueControls(app: CourierApp, pc: Pc, turn: Turn?, lane: JobLane?,
             },
             dismissButton = { TextButton(closeRequest, enabled = !busy) { Text("返回") } })
     }
-    if (!open && jobs.isEmpty() && extra.text.isBlank() && (!canAdd || turn?.question.isNullOrBlank() && turn?.questionHidden != true)) return
+    if (!open && count == 0 && extra.text.isBlank() && (!canAdd || turn?.question.isNullOrBlank() && turn?.questionHidden != true)) return
     Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-        if (turn == null) Column(Modifier.weight(1f)) {
+        if (fromTasks || turn == null) Column(Modifier.weight(1f)) {
             Label(pc.endpoint.name + " · " + title, pine)
-            Text(jobs.firstOrNull()?.text.orEmpty(), maxLines = 1, overflow = TextOverflow.Ellipsis)
+            (native?.items?.firstOrNull()?.takeIf { it.isNotBlank() } ?: jobs.firstOrNull()?.text)?.let {
+                Text(it, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
         }
-        TextButton({ open = true }, enabled = pc.online) { Text("队列 · " + jobs.size) }
-        if (turn != null) Spacer(Modifier.weight(1f))
-        if (idle && jobs.isNotEmpty()) Text(lane?.reason.orEmpty().ifBlank { "核对后可继续" }, Modifier.weight(2f), color = muted, maxLines = 2)
+        TextButton({ open = true }, enabled = pc.online) {
+            Text(if (native != null && jobs.isEmpty()) "$nativeName 队列 · $count" else "队列 · $count")
+        }
+        if (!fromTasks && native != null && jobs.isNotEmpty())
+            Label("$nativeName ${native.count} · Courier ${jobs.size}", pine)
+        if (!fromTasks && turn != null) Spacer(Modifier.weight(1f))
+        if (native == null && idle && jobs.isNotEmpty()) Text(lane?.reason.orEmpty().ifBlank { "核对后可继续" }, Modifier.weight(2f), color = muted, maxLines = 2)
     }
     if (!open) return
     val steerTurn = pc.queueSteerTurn(lane)
@@ -300,7 +340,7 @@ internal fun QueueControls(app: CourierApp, pc: Pc, turn: Turn?, lane: JobLane?,
         Surface(color = fog, modifier = Modifier.fillMaxSize()) {
             Column(Modifier.safeDrawingPadding().imePadding().padding(16.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("待发送 · " + jobs.size, Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
+                    Text("队列 · " + count, Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
                     if (jobs.isNotEmpty() && "queueActions" in pc.features) {
                         QueueMenu("队列操作", !busy && editing == null, lane?.version,
                             if (held.isEmpty()) listOf(QueueAction.Skip, QueueAction.Clear) else listOf(QueueAction.Clear)) { ask(it, jobs.first()) }
@@ -308,7 +348,8 @@ internal fun QueueControls(app: CourierApp, pc: Pc, turn: Turn?, lane: JobLane?,
                     TextButton({ close() }, enabled = !busy) { Text("返回") }
                 }
                 Label(pc.endpoint.name + " · " + title, pine)
-                Label(lane?.reason.orEmpty().ifBlank { "电脑按顺序执行。前一项失败、停止或会话变化后暂停。" })
+                val snapshot = if (native != null) agentQueuePreview(app, pc, turn, native) else null
+                if (jobs.isNotEmpty()) Label(lane?.reason.orEmpty().ifBlank { "电脑按顺序执行。前一项失败、停止或会话变化后暂停。" })
                 if (turn == null && lane != null && held.isEmpty() && lane.target.startsWith("cursor:uia-") &&
                     "moveQueue" in pc.features && pc.online && pc.windows.none { it.target == lane.target }) {
                     MoveQueue(app, pc, lane, !busy && editing == null)
@@ -337,11 +378,24 @@ internal fun QueueControls(app: CourierApp, pc: Pc, turn: Turn?, lane: JobLane?,
                             enabled = !busy && !extra.locked && jobs.size < 20) {
                             Text(if (extra.text.isNotBlank()) "恢复草稿" else "新增任务")
                         }
-                        if (canAdd && jobs.isNotEmpty() && idle) TextButton({ ask(QueueAction.Resume, jobs.first()) }, enabled = !busy) { Text("继续执行") }
+                        if (native == null && canAdd && jobs.isNotEmpty() && idle) TextButton({ ask(QueueAction.Resume, jobs.first()) }, enabled = !busy) { Text("继续执行") }
                     }
                 }
                 LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    if (jobs.isEmpty()) item { Label("此会话没有待发送任务") }
+                    if (count == 0) item { Label("此会话没有待发送任务") }
+                    if (snapshot != null) {
+                        item { Label("$nativeName 已排队 · ${snapshot.count}（只读）", pine) }
+                        itemsIndexed(snapshot.items) { index, text ->
+                            Text("${index + 1}. " + text.ifBlank { "未提供文字预览" },
+                                Modifier.fillMaxWidth().background(Color.White, rounded).padding(14.dp),
+                                maxLines = 5, overflow = TextOverflow.Ellipsis)
+                        }
+                        if (snapshot.items.size < snapshot.count) item {
+                            Label(if (snapshot.items.isEmpty()) "$nativeName 当前仅显示排队数量"
+                                else "另有 ${snapshot.count - snapshot.items.size} 条未显示")
+                        }
+                    }
+                    if (jobs.isNotEmpty()) item { Label("Courier 待发送 · ${jobs.size}", pine) }
                     itemsIndexed(jobs, key = { _, job -> job.id }) { index, job ->
                         Column(Modifier.fillMaxWidth().background(Color.White, rounded).padding(14.dp)) {
                             val enabled = !busy && editing == null && held.isEmpty()
@@ -370,7 +424,7 @@ internal fun QueueControls(app: CourierApp, pc: Pc, turn: Turn?, lane: JobLane?,
     AlertDialog(onDismissRequest = { confirm = null },
         title = { Text(when (selected.action) {
             QueueAction.Steer -> "追加到当前任务？"
-            QueueAction.Clear -> "清空全部 ${jobs.size} 条待发送任务？"
+            QueueAction.Clear -> "清空 Courier 的 ${jobs.size} 条待发送任务？"
             QueueAction.Skip -> "跳过首项并保留其余任务？"
             QueueAction.Resume -> "在当前会话继续执行队列？"
             QueueAction.Restore -> "确定 Codex 未收到这条追加？恢复后会按原顺序发送。"

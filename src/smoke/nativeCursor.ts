@@ -12,6 +12,51 @@ import { CursorHistory, readTranscript } from "../mobile/cursorHistory";
 import { CursorDesktopRequired, CursorNotSubmitted, type CursorCall, type CursorFrame } from "../mobile/cursorUIA";
 import { MobileStore, recoveryTask, sha, type Task } from "../mobile/store";
 
+async function testIdeQueue() {
+  const info = {target:"cursor:uia-ide", title:"demo - Cursor", ide:"cursor" as const};
+  const history = new CursorHistory(info.title);
+  let record = "history-A", expanded = 0;
+  let frame: CursorFrame = {
+    stamp:sha("stable"), tab:"Chat", tabId:"A", tabs:[{key:"tab-A",title:"Chat",selected:true}],
+    prompt:"current", text:"", question:"", choices:[], selected:[], busy:true, stop:true,
+    submit:false, freeform:false, hint:"", available:true, minimized:false, queueCount:2
+  };
+  history.list = async () => [{id:record,title:"Chat",file:"",time:1}];
+  history.read = async () => ({turnId:"turn",prompt:"current",text:"",at:1,ended:false,failed:false});
+  const agent = new NativeCursor(info, async (op,stamp,count) => {
+    if (op === "read") return frame;
+    assert.equal(op, "queue");
+    assert.equal(stamp,frame.stamp);
+    assert.equal(count,2);
+    expanded++;
+    return {...frame, queueLabels:["same","same"]};
+  }, history);
+  try {
+    const initial = await agent.view();
+    assert.equal(initial.session,record);
+    assert.deepEqual(initial.agentQueue,{count:2,items:[]});
+    assert.deepEqual(await agent.queueDetails(initial),{count:2,items:["same","same"]});
+    record="history-B";
+    await assert.rejects(agent.queueDetails(initial), /会话/);
+    assert.equal(expanded,1);
+    record="history-A";
+    frame={...frame,queueCount:1,queueLabels:["last"]};
+    const last = await agent.view();
+    assert.equal(last.revision,initial.revision);
+    assert.deepEqual(last.agentQueue,{count:1,items:["last"]});
+    await assert.rejects(agent.queueDetails(initial), /会话/);
+    frame={...frame,queueCount:0};
+    assert.equal((await agent.view()).agentQueue,undefined);
+    frame={...frame,queueCount:1,tabs:[],tab:"",tabId:"single-composer"};
+    assert.deepEqual((await agent.view()).agentQueue,{count:1,items:["last"]});
+    frame={...frame,tabs:["a","b"].map(key=>({key,title:"Chat",selected:false}))};
+    assert.equal((await agent.view()).agentQueue,undefined);
+    frame={...frame,tabs:[],minimized:true};
+    assert.equal((await agent.view()).agentQueue,undefined);
+  } finally {agent.close();}
+  console.log("mobile: IDE queue preview, matching transcript, duplicate messages, stale session and clearing passed");
+}
+
 async function testCursorBinding() {
   // One transcript per tab, both containing the same command. Neither progress
   // nor the final message may be taken from a later tab or same-text turn.
@@ -642,10 +687,10 @@ async function testAgentsSidebar() {
     question:"",choices:[],selected:[],busy:false,stop:false,submit:false,freeform:false,
     available:true,minimized:false,hint:""
   });
-  let current=frame("original","Active"), lists=0, switched=0, wrong=false;
+  let current=frame("original","Active"), lists=0, reads=0, switched=0, wrong=false;
   const agent=new NativeCursor(info,async(op,stamp,index,key)=>{
     if(op==="sessions"){lists++;return {...current,sidebar:rows};}
-    if(op==="read")return current;
+    if(op==="read"){reads++;return current;}
     assert.equal(op,"switch");
     assert.equal(index,-1);
     assert.equal(stamp,current.stamp);
@@ -654,8 +699,13 @@ async function testAgentsSidebar() {
     return current=frame("rebuilt-"+switched,wrong?"Unexpected":chosen.title);
   },undefined,undefined,{find:async()=>undefined});
   const before=await agent.view();
-  const list=await agent.sessions();
+  const [list,concurrent]=await Promise.all([agent.sessions(),agent.sessions()]);
+  assert.deepEqual(concurrent,list);
+  assert.equal(lists,1);
   assert.equal(list.length,3);
+  const initialReads=reads;
+  assert.deepEqual(await agent.sessions(),list);
+  assert.equal(reads,initialReads,"a warm picker does not enqueue a full window read");
   assert.equal(list[0]?.key,before.session);
   assert.ok(list[0]?.selected);
   assert.equal(new Set(list.map(s=>s.key)).size,3);
@@ -663,7 +713,12 @@ async function testAgentsSidebar() {
   await assert.rejects(agent.switch(before.revision,rows[2]!.key));
   await assert.rejects(agent.switch(sha("outdated"),other.key));
   assert.equal(switched,0);
-  await agent.switch(before.revision,other.key);
+  const published:string[]=[];
+  const priorReads=reads;
+  await agent.switch(before.revision,other.key,v=>published.push(v.session));
+  assert.deepEqual(published,[other.key]);
+  assert.equal((await agent.sessions()).find(r=>r.selected)?.key,other.key);
+  assert.equal(reads,priorReads+1,"only the pre-click revision check needs a separate read");
   const opened=await agent.view();
   assert.equal(opened.session,other.key);
   assert.equal(opened.title,"Other");
@@ -678,14 +733,19 @@ async function testAgentsSidebar() {
   assert.equal(switched,2);
   current={...current,busy:false};
   wrong=true;
-  await assert.rejects(agent.switch(back.revision,other.key),/未能确认/);
+  await assert.rejects(agent.switch(back.revision,other.key,v=>published.push(v.session)),/未能确认/);
+  assert.deepEqual(published,[other.key],"no optimistic view after an ambiguous click");
   assert.notEqual((await agent.view()).session,other.key);
   await agent.sessions();
   assert.equal(lists,2);
+  await agent.resync();
+  await agent.sessions();
+  assert.equal(lists,3,"manual resync invalidates the picker");
   agent.close();
 }
 
 export async function testNativeCursor() {
+  await testIdeQueue();
   await testAgentsSidebar();
   await testStalledCursorTurn();
   await testPendingQuestion();

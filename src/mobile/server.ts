@@ -51,6 +51,8 @@ const command = z.discriminatedUnion("type", [
     stamp: z.number().int().positive().safe()
   }).strict()).min(1).max(24) }).strict(),
   z.object({ type: z.literal("usage"), target, id: z.string().uuid() }).strict(),
+  z.object({ type:z.literal("agentQueue"), target, id:z.string().uuid(), revision:hex,
+    session:z.string().min(1).max(2048), count:z.number().int().min(1).max(9999) }).strict(),
   z.object({ type: z.literal("launch"), ide: z.enum(["cursor", "codex", "cursorAgents"]), id: z.string().uuid() }).strict(),
   z.object({ type: z.literal("ping") }),
   z.object({ type: z.literal("receipt"), id: z.string().uuid() }),
@@ -121,6 +123,7 @@ export async function serveMobile(store: MobileStore, host: string, port: number
   const transfers = new FileTransfers(store.dir);
   const files = new WeakMap<WebSocket, MobileFiles>();
   const active = new Set<string>();
+  const switchingAgents = new Set<string>();
   const views = new Map<string, View>();
   const queued = new Map<string, Task>();
   const reservations = new Map<string, () => void>();
@@ -445,10 +448,13 @@ export async function serveMobile(store: MobileStore, host: string, port: number
         broadcast({ type: "windows", windows });
       }
       await Promise.all(windows.map(async ({ target }) => {
+        if (switchingAgents.has(target)) return;
         if (target !== local?.info.target) {
           const prior = views.get(target);
           try {
-            const view = await resolve(target).view(force);
+            const snapshot = await resolve(target).view(force);
+            const view = local ? await local.desktopQueue(snapshot, force) : snapshot;
+            if (switchingAgents.has(target)) return;
             if (views.get(target) === prior) {
               views.set(target, view);
               const agent = native.get(target);
@@ -457,6 +463,7 @@ export async function serveMobile(store: MobileStore, host: string, port: number
                 void checkReceipts(agent,view).catch(()=>undefined);
             }
           } catch {
+            if (switchingAgents.has(target)) return;
             if (views.get(target) === prior) {
               views.delete(target);
               for (const [pin,b] of browsers) if (!b.archive.has(target)) {
@@ -749,6 +756,22 @@ export async function serveMobile(store: MobileStore, host: string, port: number
     if (!windows.some(w => w.target === msg.target)) throw new Error("窗口已关闭，请刷新。");
     const browser = browse(pin);
     const agent = msg.target === local?.info.target ? browser.codex! : resolve(msg.target);
+    if (msg.type === "agentQueue") {
+      const {target,session,id,revision,count}=msg;
+      const current=()=>{
+        const v=browser.views.get(target);
+        if (!closed && allowed(socket) && native.get(target)===agent && !browser.archive.has(target) &&
+            v?.session===session && v.revision===revision && v.agentQueue?.count===count) return v;
+      };
+      const view=current();
+      if (!(agent instanceof NativeCursor) || !view || switchingAgents.has(target))
+        throw new Error("会话已变化，请重新查看队列。");
+      const agentQueue=await agent.queueDetails(view);
+      if (current()?.tabKey===view.tabKey && view.tabKey)
+        emit(socket,{type:"agentQueueResult",id,target,session,revision,agentQueue});
+      else throw new Error("队列已变化，请重新查看。");
+      return;
+    }
     if (msg.type === "resync") {
       const {target,session,id} = msg;
       const current = () => !closed && allowed(socket) && browsers.get(pin) === browser &&
@@ -819,7 +842,14 @@ export async function serveMobile(store: MobileStore, host: string, port: number
       return;
     }
     if (msg.type === "sessions") {
-      const sessions = await agent.sessions();
+      // The Android picker accepts incremental lists. Ticketed requests
+      // (search, IM-style lookups) must receive only one complete result.
+      const sessions = agent instanceof NativeCursor && agent.info.agentWindow && !msg.id
+        ? await agent.sessions(rows=>{
+            if (allowed(socket) && native.get(msg.target)===agent && !browser.archive.has(msg.target))
+              emit(socket,{type:"sessions",target:msg.target,rows,partial:true});
+          })
+        : await agent.sessions();
       const archive = browser.archive.get(msg.target);
       const rows = archive ? [
         { key:"live", title:"返回当前 Cursor 窗口", project:"Cursor", selected:false },
@@ -973,6 +1003,18 @@ export async function serveMobile(store: MobileStore, host: string, port: number
       const release = agent instanceof NativeCursor ? claimLocalTask(view) : undefined;
       active.add(switchKey);
       try {
+        // Switching an Agents chat changes one known window. Publish that
+        // verified view before the acknowledgement, even during discovery.
+        if (agent instanceof NativeCursor && agent.info.agentWindow && msg.key) {
+          switchingAgents.add(msg.target);
+          try {
+            await agent.switch(msg.revision,msg.key,next=>{
+              if (native.get(msg.target)!==agent) throw new Error("窗口已变化，请重新选择。");
+              publishView(next,true);
+            });
+          } finally { switchingAgents.delete(msg.target); }
+          return switched();
+        }
         const text = agent instanceof LocalCodex ? await agent.select(msg.key) : await agent.switch(msg.revision, msg.key);
         if (text) emit(socket, { type: "notice", text });
         if (agent instanceof LocalCodex) {
@@ -1436,7 +1478,8 @@ export async function serveMobile(store: MobileStore, host: string, port: number
       const source = resolve(target);
       if (source instanceof LocalCodex && !source.knows(session)) await source.sessions();
       const agent = source instanceof LocalCodex ? source.fork(session) : source;
-      const view = await agent.view(true);
+      const snapshot = await agent.view(true);
+      const view = local ? await local.desktopQueue(snapshot, true) : snapshot;
       if (closed || maintaining || restarting || steering.has(scope) || lane !== outbox.get(target, session) || !store.authorized(owner)) return;
       const reason = queueReason(lane, previous, view);
       if (reason) return explain(lane, reason);
@@ -1464,7 +1507,7 @@ export async function serveMobile(store: MobileStore, host: string, port: number
       emit(socket, { type: "ready", v: 1, version, maintenance: maintenanceText, scheduled:!!plan, name, pin: identity.pin, ...(host ? {} : { routes: paths.routes }),
         features: [...(streams.has(socket) ? ["fileSearch", "moveQueue", "fileResume", "queueActions", "queueReceipts", "receiptBatch", "switchAck", "reading", "outbox", "parallel", "tracking", "stream", "delivery", "usage", "historyDelta", "historyVersion", "pageAudit", "streamResume", "sessionResync", ...(local ? ["steer", "steerPosition", "queueSteer", "queueRestore"] : [])] : []), "history", "receipts", "delta", "files", "imagePreview", "codexProjects", ...(launch ? ["launchDesktop"] : []),
           ...(local ? ["codexReview"] : []),
-          ...(access?.cursor ? ["cursorReview","agentReview"] : []),
+          ...(access?.cursor ? ["cursorReview","agentReview","agentQueue"] : []),
           ...(launch && access?.cursor ? ["launchAgents"] : []), ...(maintenance ? ["restart", "idleMaintenance"] : []),
           ...(maintenance?.upgrade ? ["upgrade"] : [])] });
       if (streams.has(socket)) emit(socket, { type: "reading", rows: store.reading(pin) });
@@ -1496,7 +1539,7 @@ export async function serveMobile(store: MobileStore, host: string, port: number
         if (++chunks > 4096) return socket.close(4008, "slow down");
       } else {
         // Background refreshes must not spend the budget for stop, approval or send.
-        const background = ["ping","resync","refresh","usage","history","sessions","receipts","receipt","reading"].includes(parsed.type);
+        const background = ["ping","resync","refresh","usage","agentQueue","history","sessions","receipts","receipt","reading"].includes(parsed.type);
         const urgent = ["control","cursorReview","codexReview","send","steer","queueSteer"].includes(parsed.type);
         const n = background ? ++reads : urgent ? ++priority : ++count;
         const limit = background ? 48 : 30;

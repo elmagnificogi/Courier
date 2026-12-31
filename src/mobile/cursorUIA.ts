@@ -18,6 +18,8 @@ export interface NativeTab { key: string; title: string; selected: boolean }
 export interface AgentChat { key: string; title: string; project: string }
 export interface CursorFrame {
   sidebar?: AgentChat[] | null;
+  sidebarIncomplete?: boolean;
+  queueCount?: number; queueLabels?: string[];
   thinking?: boolean;
   usageLabel?: string;
   pendingDraft?: boolean;
@@ -32,10 +34,26 @@ export interface CursorFrame {
   busy: boolean; stop: boolean; submit: boolean; freeform: boolean; selected: number[];
   available: boolean; minimized: boolean; hint: string; tabs: NativeTab[];
 }
+// Shared by native Windows and debug-window snapshots. Identical labels
+// represent separate submissions. Never turn them into delivery receipts.
+export function cursorQueue({queueCount: count = 0, queueLabels = []}: Pick<CursorFrame,"queueCount"|"queueLabels">) {
+  if (!Number.isInteger(count) || count < 1 || count > 9999) return;
+  let remaining = 12000;
+  const items: string[] = [];
+  for (const label of queueLabels.slice(0, Math.min(count, 50))) {
+    if (remaining <= 0) break;
+    const safe = TextSecurityGuard.sanitizeOutbound(label).slice(0, 1000);
+    items.push(safe.length > remaining ? safe.slice(0, remaining - 1) + "…" : safe);
+    remaining -= items[items.length - 1]!.length;
+  }
+  return { count, items };
+}
+
 export interface ReviewControl { action: "inspect" | "allowOnce" | "deny"; commandHash: string; key: string }
-export type Operation = "read" | "sessions" | "choose" | "reply" | "submit" | "switch" | "new" | "stop" | "restore" | "send" | "review";
+export type Operation = "read" | "queue" | "sessions" | "choose" | "reply" | "submit" | "switch" | "new" | "stop" | "restore" | "send" | "review";
+export type SidebarPreview = (rows:{tabs:NativeTab[];sidebar:AgentChat[]})=>void;
 export type CursorCall = (op: Operation, expected?: string, index?: number, text?: string, stoppedPrompt?: string,
-  review?: ReviewControl, beforeWrite?: () => void) => Promise<CursorFrame>;
+  review?: ReviewControl, beforeWrite?: () => void, preview?: SidebarPreview) => Promise<CursorFrame>;
 
 async function compile() {
   const source = resolve("scripts/windows/CursorWindow.cs");
@@ -81,7 +99,7 @@ export class CursorUIA {
     return { child, responses };
   }
 
-  private request<T>(command: object, beforeWrite?: () => void): Promise<T> {
+  private request<T>(command: object, beforeWrite?: () => void, preview?: SidebarPreview): Promise<T> {
     const run = async () => {
       this.executable ??= compile().catch(error => { this.executable = undefined; throw error; });
       const exe = await this.executable;
@@ -93,9 +111,17 @@ export class CursorUIA {
       try {
         beforeWrite?.();
         worker.child.stdin.write(JSON.stringify(command) + "\n");
-        const response = await worker.responses.next();
-        if (response.done) throw new Error("Cursor 无障碍服务未响应，请检查电脑是否已解锁、Cursor 窗口是否可用。");
-        const row = JSON.parse(response.value);
+        const read = async () => {
+          const response = await worker.responses.next();
+          if (response.done) throw new Error("Cursor 无障碍服务未响应，请检查电脑是否已解锁、Cursor 窗口是否可用。");
+          return JSON.parse(response.value);
+        };
+        let row = await read();
+        if (row.preview) {
+          // Always drain the terminal response, even if the picker disconnected.
+          try { preview?.(row.preview); } catch { /* best effort */ }
+          row = await read();
+        }
         if (!row.ok && row.notSubmitted === true && row.needsDesktop === true)
           throw new CursorDesktopRequired(row.error);
         if (!row.ok) throw row.notSubmitted === true ? new CursorNotSubmitted(row.error) : new Error(row.error);
@@ -136,8 +162,8 @@ export class CursorUIA {
   }
 
   forWindow(target: string): CursorCall {
-    return (op, expected, index, text, stoppedPrompt, review, beforeWrite) =>
-      this.request<CursorFrame>({ op, target, expected, index, text, stoppedPrompt, review }, beforeWrite);
+    return (op, expected, index, text, stoppedPrompt, review, beforeWrite, preview) =>
+      this.request<CursorFrame>({ op, target, expected, index, text, stoppedPrompt, review, preview:!!preview }, beforeWrite, preview);
   }
 
   close() { this.closed = true; this.worker?.child.kill(); }

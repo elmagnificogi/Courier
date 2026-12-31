@@ -88,6 +88,85 @@ function codexEnvironment() {
     !/^(QQ|WECHAT|WECOM|FEISHU|TELEGRAM|DISCORD|SMTP|IMAP|COURIER|BRIDGE|HTTP_API|BOT)_/i.test(key)));
 }
 
+type QueuedSubmission = { id: string; input: Array<{ type: string; text?: string }> };
+type QueuePage = { data: QueuedSubmission[]; nextCursor?: string | null };
+type QueueSnapshot = { at: number; queue?: View["agentQueue"] };
+
+function queuePreview(input: QueuedSubmission["input"]) {
+  // Never serialize attachment URLs, inline data, local paths or client metadata.
+  const text = input.map(part => {
+    switch (part.type) {
+      case "text": return part.text ?? "";
+      case "image": case "localImage": return "[图片]";
+      case "audio": case "localAudio": return "[音频]";
+      case "skill": return "[技能]";
+      case "mention": return "[引用]";
+      default: return "";
+    }
+  }).join("").trim();
+  return sanitize(displayPrompt(text)).slice(0, 1000);
+}
+
+// The shared reader may not get queue/changed events from a different writer.
+// Refresh alongside the visible turn, coalescing multiple phones on one thread.
+class CodexQueues {
+  private readonly cache = new Map<string, QueueSnapshot>();
+  private readonly pending = new Map<string, Promise<void>>();
+  private unsupported = false;
+  constructor(private readonly rpc: CodexRpc) {}
+
+  private async list(threadId: string): Promise<View["agentQueue"]> {
+    const ids = new Set<string>(), cursors = new Set<string>(), items: string[] = [];
+    let cursor: string | undefined, budget = 12000;
+    const deadline = Date.now() + 1500;
+    do {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0 || cursors.size >= 100) throw new Error("Codex 队列分页超限。");
+      const page: QueuePage = await this.rpc.call("thread/queue/list",
+        { threadId, limit: 100, ...(cursor ? { cursor } : {}) }, remaining);
+      for (const row of page.data) {
+        if (!row.id || ids.has(row.id)) continue;
+        ids.add(row.id);
+        if (items.length < 50 && budget > 0) {
+          const preview = queuePreview(row.input).slice(0, budget);
+          items.push(preview);
+          budget -= preview.length;
+        }
+      }
+      cursor = page.nextCursor ?? undefined;
+      if (cursor && cursors.has(cursor)) throw new Error("Codex 队列分页游标重复。");
+      if (cursor) cursors.add(cursor);
+    } while (cursor);
+    return ids.size ? { count: ids.size, items } : undefined;
+  }
+
+  refresh(id: string, force: boolean) {
+    const active = this.pending.get(id);
+    if (active || this.unsupported || (!force && Date.now() - (this.cache.get(id)?.at ?? 0) < 800)) return active;
+    const job = this.list(id).then(queue => {
+      this.cache.delete(id);
+      this.cache.set(id, { at: Date.now(), queue });
+      if (this.cache.size > 64) this.cache.delete(this.cache.keys().next().value!);
+    }).catch(error => {
+      // Older CLIs do not support this optional RPC. A transient failure is
+      // not evidence of an empty queue; keep the last good result briefly.
+      if (/-3260[01]/.test(String(error))) this.unsupported = true;
+    }).finally(() => this.pending.delete(id));
+    this.pending.set(id, job);
+    return job;
+  }
+
+  attach(view: View, id = view.session): View {
+    const snapshot = this.cache.get(id);
+    if (snapshot?.queue && Date.now() - snapshot.at < 15000)
+      return { ...view, agentQueue: snapshot.queue };
+    if (!view.agentQueue) return view;
+    const next = { ...view };
+    delete next.agentQueue;
+    return next;
+  }
+}
+
 export class ActiveWriterError extends Error {
   constructor() { super("该会话由另一个 Codex 进程管理。"); }
 }
@@ -99,6 +178,7 @@ export class CodexRpc {
   private ready: Promise<unknown> | undefined;
   onEvent?: (event: Event) => void;
   onExit?: () => void;
+  readonly queues = new CodexQueues(this);
   readonly shared: SharedCodex;
   constructor(private readonly exe: string) { this.shared = new SharedCodex(exe, codexEnvironment); }
 
@@ -389,7 +469,9 @@ export class LocalCodex {
     this.rpc.close();
   }
 
-  private activeView() {
+  private activeView() { return this.rpc.queues.attach(this.activeSnapshot()); }
+
+  private activeSnapshot() {
     const view = { ...this.active!, turnId: this.turnId };
     if (this.command) return { ...approvalView(view), revision:this.command.revision, commandReview:true, questionHint:"Codex 终端命令待审批。" };
     if (this.approval && !view.question) return approvalView(view);
@@ -436,13 +518,26 @@ export class LocalCodex {
 
   // A CDP window may show a different thread than the local mobile selection.
   // Resolve only local, current-account IDs without switching either window.
-  async desktopHistory(key: string, cursor: string) {
+  private async desktopThread(key: string) {
     let parsed: unknown;
     try { parsed = JSON.parse(key); } catch { return; }
     if (!Array.isArray(parsed) || parsed.length !== 2 || parsed[0] !== "local" || typeof parsed[1] !== "string") return;
     const id = parsed[1];
     if (!this.threads.has(id)) await this.sessions();
-    if (this.threads.has(id)) return this.readHistory(id, cursor);
+    if (this.threads.has(id)) return id;
+  }
+
+  async desktopHistory(key: string, cursor: string) {
+    const id = await this.desktopThread(key);
+    if (id) return this.readHistory(id, cursor);
+  }
+
+  async desktopQueue(view: View, force: boolean) {
+    if (!view.target.startsWith("codex:") || view.target === target || !view.session || view.readOnly || view.minimized) return view;
+    const id = await this.desktopThread(view.session).catch(() => undefined);
+    if (!id) return view;
+    await this.rpc.queues.refresh(id, force);
+    return this.rpc.queues.attach(view, id);
   }
 
   // Never resume a thread or submit input to recover an answer. The turn list
@@ -549,7 +644,14 @@ export class LocalCodex {
   }
 
   async view(force = false): Promise<View> {
-    if (this.active) return this.activeView();
+    const id = this.selectedSession;
+    const [view] = await Promise.all([this.snapshot(force), id && this.rpc.queues.refresh(id, force)]);
+    if (id !== this.selectedSession) return this.view();
+    return this.rpc.queues.attach(view);
+  }
+
+  private async snapshot(force = false): Promise<View> {
+    if (this.active) return this.activeSnapshot();
     const thread = this.selected;
     if (!force && thread && this.lastRead?.id === thread.id && Date.now() - this.lastRead.time < 2000)
       return this.forms.decorate(this.lastRead.view, this.lastRead.turn, this.lastRead.questions);
@@ -559,7 +661,7 @@ export class LocalCodex {
     }) : undefined;
     const turn = thread && page ? (await this.recoverAnswers(thread, page.data))[0] : undefined;
     const approval = !!thread && await this.approvalForHead(thread.id, turn);
-    if (thread !== this.selected || this.active || version !== this.readVersion) return this.view();
+    if (thread !== this.selected || this.active || version !== this.readVersion) return this.snapshot();
     return this.readTurn(thread, turn, approval);
   }
 
@@ -653,7 +755,7 @@ export class LocalCodex {
     if (head && this.onView && selected?.id === task.session && !this.active && version === this.readVersion) {
       const latest = turn && turn.id === head.id ? turn : (await this.recoverAnswers(selected, [head]))[0];
       if (this.selected === selected && !this.active && version === this.readVersion)
-        this.onView(this.readTurn(selected, latest, approval));
+        this.onView(this.rpc.queues.attach(this.readTurn(selected, latest, approval)));
     }
     if (approval && turn) {
       if (task.codexApproval && task.status === "question" && queue.turn === turn.id) return;
