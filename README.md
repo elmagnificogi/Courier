@@ -2,11 +2,18 @@
 
 Courier 让你在手机上接着用电脑里的 Codex 和 Cursor。
 
-比如出门前让 Codex 改个接口，过了半小时还没动静。打开 Courier 一看，它在等你确认旧接口要不要留。手机上回一句「先留着，兼容一下旧版」，它就能接着改。回到电脑上，还是原来那条会话。
+比如出门前让 Codex 给订单列表加上分页。半小时后打开 Courier，工作台上这条任务标着「待回答」。点进去一看，Codex 在问旧接口要不要留。选「先保留，兼容旧版客户端」，点「完成回复」，它就能接着改。回到电脑上，还是原来那条会话。
 
 一部安卓手机可以连多台电脑。不想装手机端，也可以用企业微信、QQ、Telegram 等机器人。每台电脑各跑一份 Courier，远程用的时候要保持开机。
 
 [下载安装包](https://github.com/elmagnificogi/Courier/releases/latest) · [Windows 安装和更新](docs/desktop.md) · [安卓配对](docs/mobile.md) · [机器人配置](docs/im.md)
+
+<p align="center">
+  <a href="docs/images/workbench.png"><img src="docs/images/workbench.png" width="32%" alt="工作台汇总两台电脑上的任务，订单列表分页正在等你回答"></a>
+  <a href="docs/images/codex_question.png"><img src="docs/images/codex_question.png" width="32%" alt="在手机上回答 Codex 的提问，选择保留旧版订单接口"></a>
+  <a href="docs/images/task_result.png"><img src="docs/images/task_result.png" width="32%" alt="在原会话查看分页接口和测试结果，下载接口文档 orders-api.md"></a>
+</p>
+<p align="center"><sub>示例会话「订单列表分页」 · 工作台查看进度 → 回答提问 → 下载接口文档（点图放大）</sub></p>
 
 ## 从源码启动
 
@@ -31,7 +38,16 @@ Codex 用本机已经登录的 Codex CLI。Cursor 在 Windows x64 上正常打�
 
 右键 Windows 托盘里的纸飞机，点「配对二维码」。也可以在 Courier 目录另开一个终端执行 `npm run mobile:pair`。
 
+![Windows 托盘菜单中的「配对二维码」入口](docs/images/windows_tray.png)
+
 手机点「配对」扫码，在**电脑上**输入手机显示的 6 位确认码。配好后，进「我的电脑」选窗口和会话，先看一下上条回复，确认项目选对了再发消息。
+
+<details>
+<summary>查看「我的电脑」截图，区分直连和中转</summary>
+
+<a href="docs/images/computers.png"><img src="docs/images/computers.png" width="320" alt="我的电脑中，办公电脑通过中转在线，家用电脑通过直连在线"></a>
+
+</details>
 
 不想装 ZeroTier，可以[自建中转](docs/relay.md)。已经有中转并且手机有邀请权限，可以[发链接给新电脑](docs/mobile.md#用手机邀请新电脑)，原来的电脑不用开机。
 
