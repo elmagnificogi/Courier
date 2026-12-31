@@ -6,7 +6,7 @@ import { logger } from "../logger";
 import type { View, WindowInfo } from "./desktop";
 import { sha, type MobileStore, type Task } from "./store";
 import { cursorQueue, CursorDesktopRequired, CursorNotSubmitted, type AgentChat, type CursorCall, type CursorFrame, type SidebarPreview } from "./cursorUIA";
-import { CursorHistory, type CursorRecord, type Transcript } from "./cursorHistory";
+import { CursorHistory, isCursorBackgroundNotice, type CursorRecord, type Transcript } from "./cursorHistory";
 import { draftNotices, receiptCandidates, recoverAgentsTask } from "./agentsHistory";
 import { AgentsCatalog } from "./agentsCatalog";
 import { requireClearQueue } from "./outbox";
@@ -300,6 +300,9 @@ export class NativeCursor {
   }
 
   private async snapshot(f:CursorFrame):Promise<{view:View; turn?:Transcript}> {
+    // Some UIA versions also surface the synthetic row. It is neither a
+    // new human prompt nor evidence that the user switched conversations.
+    if (isCursorBackgroundNotice(f.prompt)) f={...f,prompt:"",messageKey:""};
     this.rememberTabs(f);
     const target=this.info.target;
     const base:View={target,session:"",title:clean(f.tab||this.info.title),revision:f.stamp,prompt:"",text:"",

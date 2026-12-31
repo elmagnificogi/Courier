@@ -41,7 +41,8 @@ const command = z.discriminatedUnion("type", [
     action: z.enum(["resume", "detach"]) }).strict(),
   z.object({ type:z.literal("moveQueue"), id:z.string().uuid(), target, session:z.string().min(1).max(2048),
     version:z.string().uuid(), destination:target, chat:z.string().min(1).max(2048), revision:hex, confirm:z.literal(true) }).strict(),
-  z.object({ type: z.literal("maintenance"), action: z.enum(["restart", "upgrade", "cancel"]), confirm: z.literal(true),
+  z.object({ type: z.literal("sourceUpdateCheck"), id: z.string().uuid() }).strict(),
+  z.object({ type: z.literal("maintenance"), sourceToken: z.string().regex(/^[a-f0-9]{40}:[a-f0-9]{40}$/).optional(), action: z.enum(["restart", "upgrade", "cancel"]), confirm: z.literal(true),
     idle: z.boolean().optional(),
     version: z.string().regex(/^\d{1,6}\.\d{1,6}\.\d{1,6}$/).optional(), id: z.string().uuid() }).strict(),
   z.object({ type: z.literal("pair"), token: hex, label: z.string().min(1).max(80) }),
@@ -137,7 +138,8 @@ export async function serveMobile(store: MobileStore, host: string, port: number
   let maintaining = false;
   let maintenanceText = maintenance?.result?.() ?? "";
   let restarting = false;
-  type Plan = { pin:string; action:"restart"|"upgrade"; version:string | undefined; checks:number };
+  const sourceChecks = new WeakMap<WebSocket, { token: string; version: string }>();
+  type Plan = { pin:string; action:"restart"|"upgrade"; version:string | undefined; sourceToken:string | undefined; checks:number };
   let plan: Plan | undefined;
   let lastAction: Plan["action"] | undefined = maintenanceText ? "upgrade" : undefined;
   let planWait = "";
@@ -202,11 +204,11 @@ export async function serveMobile(store: MobileStore, host: string, port: number
         setTimeout(() => { maintaining = false; restarting = false; }, 10000).unref();
       } else {
         if (!maintenance.upgrade || !job.version) throw new Error("该安装未启用远程升级。");
-        state("正在下载并校验 Courier " + job.version);
+        state((job.sourceToken ? "正在核对源码更新 " : "正在下载并校验 Courier ") + job.version);
         maintenance.upgrade(job.version, () => !closed && store.authorized(job.pin) && !blocker(), (text, committed) => {
           restarting = maintaining = !!committed;
           state(text);
-        });
+        }, job.sourceToken);
       }
     } catch (error) {
       maintaining = restarting = false;
@@ -665,6 +667,16 @@ export async function serveMobile(store: MobileStore, host: string, port: number
       return;
     }
     if (msg.type === "refresh") { await refresh(true); return; }
+    if (msg.type === "sourceUpdateCheck") {
+      if (!maintenance?.checkSource || !maintenance.upgrade || maintaining || restarting || plan)
+        throw new Error("当前无法检查源码更新。");
+      sourceChecks.delete(socket);
+      const preview = await maintenance.checkSource();
+      if (closed || !allowed(socket)) return;
+      if (preview.sourceToken && preview.version)
+        sourceChecks.set(socket, { token:preview.sourceToken, version:preview.version });
+      return emit(socket, { type:"maintenanceResult", id:msg.id, ...preview });
+    }
     if (msg.type === "maintenance") {
       if (!maintenance || maintaining || restarting) throw new Error("服务维护不可用或正在执行。");
       if (msg.action === "cancel") {
@@ -675,7 +687,13 @@ export async function serveMobile(store: MobileStore, host: string, port: number
         if (plan) throw new Error("已有维护预约，请先取消。");
         if (msg.action === "upgrade" && (!maintenance.upgrade || !msg.version))
           throw new Error("该安装未启用远程升级。");
-        const job = { pin, action:msg.action, version:msg.version, checks:0 };
+        if (msg.action === "upgrade" && maintenance.checkSource) {
+          const checked = sourceChecks.get(socket);
+          if (!checked || checked.token !== msg.sourceToken || checked.version !== msg.version)
+            throw new Error("源码版本未经确认或连接已变化，请重新检查更新。");
+          sourceChecks.delete(socket);
+        } else if (msg.sourceToken) throw new Error("更新方式不匹配，请重新检查。");
+        const job = { pin, action:msg.action, version:msg.version, sourceToken:msg.sourceToken, checks:0 };
         if (msg.idle) {
           browse(pin);
           plan = job;
@@ -1584,7 +1602,8 @@ export async function serveMobile(store: MobileStore, host: string, port: number
           ...(local ? ["codexReview"] : []),
           ...(access?.cursor ? ["cursorReview","agentReview","agentQueue","sessionRefresh"] : []),
           ...(launch && access?.cursor ? ["launchAgents"] : []), ...(maintenance ? ["restart", "idleMaintenance"] : []),
-          ...(maintenance?.upgrade ? ["upgrade"] : [])] });
+          ...(maintenance?.upgrade ? [maintenance.checkSource ? "sourceUpdate" : "upgrade"] :
+            maintenance?.unavailable ? [maintenance.unavailable] : [])] });
       if (streams.has(socket)) emit(socket, { type: "reading", rows: store.reading(pin) });
       snapshot(socket);
       sendLanes(socket);

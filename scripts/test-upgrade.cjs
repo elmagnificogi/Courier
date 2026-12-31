@@ -4,7 +4,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { tmpdir } = require("node:os");
 const { releaseAsset, switchRelease, startChecked, remoteUpdateEnabled } = require("./windows/desktop-update.cjs");
-const { sourcePlan, gitClient, releasePlan } = require("./windows/tray-update.cjs");
+const { sourcePlan, gitClient, releasePlan, checkedSource } = require("./windows/tray-update.cjs");
 
 async function testSourceUpdate(lab) {
   const root = fs.mkdtempSync(path.join(lab, "source-"));
@@ -32,7 +32,17 @@ async function testSourceUpdate(lab) {
     git(...args.map(s => s === "refs/heads/main" ? "refs/heads/incoming" : s));
   const plan = sourcePlan(root, local);
   assert.equal(plan.version, "0.10.0");
+  assert.equal(checkedSource(root, local, plan.version, plan.token).token, old + ":" + target);
+  assert.throws(() => checkedSource(root, local, "0.10.1", plan.token), /重新检查/);
+  assert.throws(() => checkedSource(root, local, plan.version, old + ":" + old), /重新检查/);
+  assert.equal(git("rev-parse", "HEAD"), old);
+  assert.equal(fs.existsSync(path.join(root, ".git", "FETCH_HEAD")), false);
   const work = () => fs.mkdtempSync(path.join(lab, "prepare-"));
+  let changed = false;
+  const raced = checkedSource(root, (...args) => changed && args[0] === "ls-remote" ? old : local(...args));
+  changed = true;
+  await assert.rejects(raced.prepare(work()), /重新检查/);
+  assert.equal(git("rev-parse", "HEAD"), old);
   const canceled = await plan.prepare(work());
   assert.equal(git("rev-parse", "HEAD"), old);
   write("0.9.1");
@@ -46,6 +56,15 @@ async function testSourceUpdate(lab) {
   const install = await plan.prepare(work());
   await install(() => assert.equal(git("rev-parse", "HEAD"), target));
   assert.equal(sourcePlan(root, local), undefined);
+  write("0.10.1");
+  assert.throws(() => checkedSource(root, local), /本地改动/);
+  write("0.10.0");
+  assert.throws(() => checkedSource(root, local, plan.version, plan.token), /重新检查/);
+  git("switch", "incoming");
+  write("0.9.9");
+  git("commit", "-am", "downgrade");
+  git("switch", "main");
+  assert.throws(() => checkedSource(root, local), /阻止降级/);
 }
 
 async function test() {

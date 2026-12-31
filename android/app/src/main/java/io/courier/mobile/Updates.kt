@@ -28,6 +28,7 @@ internal data class Release(val version: String, val apkHash: String?, val deskt
     val publishedAt: Long = 0, val mirrorCheckedAt: Long = 0) {
     fun phoneUpdate(installed: String) = apkHash != null && newer(version, installed)
     fun desktopUpdate(installed: String) = desktop && newer(version, installed)
+    fun desktopUpdate(pc: Pc) = !pc.sourceUpdates && desktopUpdate(pc.version)
 
     fun encode() = obj("version" to version, "apkHash" to apkHash.orEmpty(), "desktop" to desktop,
         "publishedAt" to publishedAt, "mirrorCheckedAt" to mirrorCheckedAt).toString()
@@ -293,7 +294,7 @@ internal val Pc.desktopVersionLabel: String
 
 @Composable
 private fun ComputerVersion(app: CourierApp, pc: Pc, release: Release?) {
-    val upgrade = release?.desktopUpdate(pc.version) == true
+    val upgrade = release?.desktopUpdate(pc) == true
     Column(Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 14.dp),
         verticalArrangement = Arrangement.spacedBy(4.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -301,11 +302,13 @@ private fun ComputerVersion(app: CourierApp, pc: Pc, release: Release?) {
             Text(pc.endpoint.name, Modifier.weight(1f), fontWeight = FontWeight.Medium)
             Label(if (pc.online) "在线" else "离线", if (pc.online) pine else muted)
         }
-        Label(pc.desktopVersionLabel + if (upgrade) "  ·  可更新至 " + release?.version else "")
+        Label(pc.desktopVersionLabel + when {
+            pc.sourceUpdates -> "  ·  Git 源码"
+            upgrade -> "  ·  可更新至 " + release?.version
+            else -> ""
+        })
         if (pc.maintenanceAction != "restart") MaintenanceStatus(pc)
-        if (upgrade && pc.online && !pc.scheduled && "upgrade" !in pc.features) {
-            Label("请在电脑端手动更新或启用远程升级。")
-        }
+        if (upgrade && pc.online && !pc.scheduled) pc.updateUnavailable()?.let { Label(it) }
         MaintenanceButton(app, pc, MaintenanceAction.Upgrade)
     }
 }

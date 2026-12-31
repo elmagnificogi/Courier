@@ -376,7 +376,7 @@ class CourierApp : Application() {
     internal val apk by lazy { ApkDownloads(this) }
     internal val updates by lazy { ReleaseChecks(preferences, ::updateRoute) }
     internal val hasUpdate get() = updates.release?.let { release ->
-        release.phoneUpdate(BuildConfig.VERSION_NAME) || pcs.values.any { release.desktopUpdate(it.version) }
+        release.phoneUpdate(BuildConfig.VERSION_NAME) || pcs.values.any { release.desktopUpdate(it) }
     } == true
     internal var invitation by mutableStateOf<PendingInvite?>(null)
 

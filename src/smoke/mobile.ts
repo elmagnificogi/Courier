@@ -20,6 +20,7 @@ import { WebSocket } from "ws";
 import { generate } from "selfsigned";
 import { mobileAddress, MobileStore, sha, Task } from "../mobile/store";
 import { serveMobile } from "../mobile/server";
+import type { Maintenance } from "../mobile/maintenance";
 import { controlsExpression, cursorQueueExpression, mergeMobileWindows, type View } from "../mobile/desktop";
 import { ActiveWriterError, CodexRpc, LocalCodex, promptDigest } from "../mobile/localCodex";
 import { displayPrompt, encodeAnswers, openQuestions, readAnswers, type QuestionItem } from "../mobile/codexQuestions";
@@ -884,6 +885,45 @@ async function testTimeline(dir: string) {
     assert.equal(entry.text,"测试".repeat(6000)+(8-i));
   }
   await assert.rejects(h.page(row,"-1"));
+  // Cursor records background completions as synthetic user queries, even
+  // when the desktop shows a single question with several assistant replies.
+  const notice = "Briefly inform the user about the task result and perform any follow-up actions (if needed). If there's no follow-ups needed, don't explicitly say that.";
+  const user = (q:string,at:number) => JSON.stringify({role:"user",message:{content:[
+    {type:"text",text:"<timestamp>"+new Date(at).toISOString()+"</timestamp>\n\n<user_query>"+q+"</user_query>"}
+  ]}});
+  const reply = (text:string) => JSON.stringify({role:"assistant",message:{content:[{type:"text",text}]}});
+  const tool = JSON.stringify({role:"assistant",message:{content:[{type:"tool_use",name:"Read",input:{path:"private"}}]}});
+  const end = JSON.stringify({type:"turn_ended",status:"done"});
+  const at=1700000000000, real="更新并重启", earlier=[user(real,at),tool,reply("已完成升级"),end];
+  const logFile=join(dir,"background.jsonl"), background={...row,file:logFile,id:"background"};
+  const write=(rows:string[])=>writeFileSync(logFile,rows.join("\n")+"\n");
+  write(earlier);
+  const original=await h.read(background);
+  const auto=[...earlier,user(notice,at+1000),tool,reply("服务正常"),end,user(notice,at+2000),reply("已就绪"),end];
+  write(auto);
+  const continued=await h.read(background);
+  assert.equal(continued.prompt,real);
+  assert.equal(continued.turnId,original.turnId);
+  assert.equal(continued.startedAt,at);
+  assert.equal(continued.ended,true);
+  const first=await h.page(background,"");
+  assert.equal(first.rows.length,1);
+  assert.equal(first.rows[0]!.text,"已完成升级\n\n服务正常\n\n已就绪");
+  assert.ok(first.rows[0]!.steps.includes("读取文件") && !continued.text.includes("private"));
+  assert.equal((await h.receiptHistory(background,at)).turns.length,1);
+  const later=Array.from({length:6},(_,i)=>[user(i===5?notice+" Explain.":"hello "+i,at+3000+i),reply("ok"),end]).flat();
+  write([...auto,...later]);
+  const newer=await h.page(background,"");
+  assert.equal(newer.rows[0]?.prompt,notice+" Explain.");
+  assert.ok(newer.next);
+  assert.deepEqual((await h.page(background,newer.next)).rows,first.rows);
+  assert.equal((await h.findTurn(background,original.turnId!))?.text,continued.text);
+  const padding=JSON.stringify({role:"assistant",message:{content:[{type:"thinking",text:"x".repeat(4200000)}]}});
+  write([...earlier,padding,...auto.slice(earlier.length)]);
+  const beyondTail=await h.read(background);
+  assert.equal(beyondTail.turnId,original.turnId);
+  assert.equal(beyondTail.text,continued.text);
+  console.log("mobile: Cursor completion notices preserve prompt, reply, pagination and receipt identity");
   console.log("mobile: shared timeline and paginated public Cursor history across byte boundaries passed");
 }
 
@@ -921,6 +961,14 @@ async function test() {
   let sends = 0;
   const launches: string[] = [];
   const maintenance: string[] = [];
+  const upkeep: Maintenance = {
+    restart: async () => { maintenance.push("restart"); return "restart"; },
+    upgrade: (version, allowed, report, token) => {
+      assert.ok(allowed());
+      maintenance.push(token ?? version);
+      report("test");
+    }
+  };
   const server = await serveMobile(db, "127.0.0.1", 0, async () => [w], () => ({
     view: async () => view, sessions: async () => [], switch: async () => "ok", control: async () => {},
     send: async (_rev, prompt, options) => {
@@ -928,10 +976,7 @@ async function test() {
       await options.onProgress?.({ phase: "working", text: "step" });
       return { text: prompt, metadata: { status: "delivered" } };
     }
-  }), async client => { launches.push(client); return "已启动"; }, {
-    restart: async () => { maintenance.push("restart"); return "restart"; },
-    upgrade: (version, allowed, report) => { assert.ok(allowed()); maintenance.push(version); report("test"); }
-  });
+  }), async client => { launches.push(client); return "已启动"; }, upkeep);
   const address = server.server.address() as AddressInfo;
   const url = "wss://127.0.0.1:" + address.port + "/mobile/v1";
   const phone = await generate([{ name: "commonName", value: "test" }], { algorithm: "sha256" });
@@ -942,7 +987,7 @@ async function test() {
     const connect = (since = 0, client = phone) => {
       const socket = new WebSocket(url + "?since=" + since, { ...tls, key: client.private, cert: client.cert });
       const events: Array<{ type: string; text?: string; code?: string; replay?: boolean; task?: Task; seq?: number;
-        scheduled?: boolean; canCancelMaintenance?: boolean; maintenanceAction?: string; maintenanceWait?: string;
+        sourceToken?: string; scheduled?: boolean; canCancelMaintenance?: boolean; maintenanceAction?: string; maintenanceWait?: string;
         id?: string; accepted?: boolean; data?: string; done?: boolean; path?: string; offset?: number;
         diff?: string; files?: {key:string}[]; rows?: {prompt:string; stamp?:string; reuse?:string}[]; features?: string[] }> = [];
       socket.on("message", data => events.push(JSON.parse(data.toString())));
@@ -1153,10 +1198,34 @@ async function test() {
     resumed.send(send);
     assert.equal((await resumed.get("receipt")).accepted,true);
     assert.equal(sends,1);
+    // Pairing a Git checkout must not expose the ZIP channel. Only the
+    // connection that checked the exact commit pair may approve it once.
+    const sourceToken = "a".repeat(40) + ":" + "b".repeat(40);
+    const approve = { type:"maintenance", id:randomUUID(), confirm:true, action:"upgrade", version:"1.0.2", sourceToken };
+    resumed.send(approve);
+    assert.match((await resumed.get("error")).text ?? "", /更新方式/);
+    upkeep.checkSource = async () => ({ text:"main", sourceToken, version:approve.version });
+    const sourceClient = connect();
+    const caps = (await sourceClient.get("ready")).features!;
+    assert.ok(caps.includes("sourceUpdate") && !caps.includes("upgrade"));
+    sourceClient.send({ type:"sourceUpdateCheck", id:randomUUID() });
+    assert.equal((await sourceClient.get("maintenanceResult")).sourceToken, sourceToken);
+    resumed.send(approve);
+    assert.match((await resumed.get("error")).text ?? "", /重新检查/);
+    sourceClient.send({ ...approve, version:"1.0.3" });
+    assert.match((await sourceClient.get("error")).text ?? "", /重新检查/);
+    sourceClient.send({ ...approve, sourceToken:"a".repeat(40) + ":" + "c".repeat(40) });
+    assert.match((await sourceClient.get("error")).text ?? "", /重新检查/);
+    assert.deepEqual(maintenance, ["0.9.0", "0.9.1"]);
+    sourceClient.send(approve);
+    assert.equal((await sourceClient.get("maintenanceResult")).id, approve.id);
+    sourceClient.send(approve);
+    assert.match((await sourceClient.get("error")).text ?? "", /重新检查/);
+    sourceClient.socket.close();
     const restartId = randomUUID();
     resumed.send({ type: "maintenance", action: "restart", id: restartId, confirm: true });
     assert.equal((await resumed.get("maintenanceResult")).id, restartId);
-    assert.deepEqual(maintenance, ["0.9.0", "0.9.1", "restart"]);
+    assert.deepEqual(maintenance, ["0.9.0", "0.9.1", sourceToken, "restart"]);
     const duringRestart = { ...send, id: randomUUID() };
     resumed.send(duringRestart);
     assert.equal((await resumed.get("error")).id, duringRestart.id);

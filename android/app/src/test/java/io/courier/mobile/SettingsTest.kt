@@ -21,6 +21,34 @@ class SettingsTest {
         assertEquals("已安装 1.0.0", offline.connected("1.0.0").desktopVersionLabel)
     }
 
+    @Test fun desktopUpdateChannelsAndOldComputersAreDistinct() {
+        val pc = Pc(Endpoint("host", 1, "pin", "Home"), online = true, version = "1.0.0")
+        val release = Release("1.0.2", null, true)
+        val git = pc.copy(features = setOf("sourceUpdate", "restart"))
+        val zip = pc.copy(features = setOf("upgrade", "restart"))
+        assertTrue(pc.updateUnavailable()!!.contains("托盘"))
+        assertTrue(pc.copy(features = setOf("updateDisabled")).updateUnavailable()!!.contains("关闭"))
+        assertTrue(pc.copy(features = setOf("updateIncomplete")).updateUnavailable()!!.contains("缺少"))
+        assertTrue(pc.copy(features = setOf("updatePlatform")).updateUnavailable()!!.contains("Windows"))
+        assertNull(git.updateUnavailable())
+        assertNull(zip.updateUnavailable())
+        assertFalse(release.desktopUpdate(git))
+        assertTrue(release.desktopUpdate(zip))
+        val current = "a".repeat(40)
+        val token = current + ":" + "b".repeat(40)
+        val reply = obj("text" to "已是最新")
+        assertNull(sourcePreview(reply).version)
+        reply.put("version", "1.0.0")
+        assertNull(sourcePreview(reply).token)
+        for (invalid in listOf("main", "$current:$current", token + "0")) {
+            assertNull(sourcePreview(reply.put("sourceToken", invalid)).version)
+        }
+        val preview = sourcePreview(reply.put("sourceToken", token))
+        assertEquals(token, preview.token)
+        assertEquals("1.0.0", preview.version)
+        assertTrue(preview.text.contains("aaaaaaa → bbbbbbb"))
+    }
+
     @Test fun existingDisplayAndConnectionDefaults() {
         assertFalse(defaults.hideIp)
         assertTrue(defaults.followReplies)

@@ -1,4 +1,4 @@
-// Isolated updater for installed Windows releases only. No paths, command
+// Isolated updater for Windows releases and verified source plans. No paths, command
 // lines or download URLs are supplied by the mobile client.
 "use strict";
 const fs = require("node:fs");
@@ -183,9 +183,10 @@ async function startChecked(root, version, source = false) {
   }
 }
 
-async function update(root, version) {
+async function update(root, version, sourcePlan) {
   assert(process.send && process.platform === "win32" && remoteUpdateEnabled());
-  assert(!fs.existsSync(path.join(root, ".git")) && manifest(root).name === "courier");
+  const source = Boolean(sourcePlan);
+  assert(source === fs.existsSync(path.join(root, ".git")) && manifest(root).name === "courier");
   const temp = path.join(root, "tmp");
   fs.mkdirSync(temp, { recursive: true });
   const work = fs.mkdtempSync(path.join(temp, "courier-update-"));
@@ -193,7 +194,12 @@ async function update(root, version) {
   let preserve = false;
   try {
     const previous = manifest(root).version;
-    const candidate = await stage(root, work, version);
+    let install;
+    if (source) install = await sourcePlan.prepare(work);
+    else {
+      const candidate = await stage(root, work, version);
+      install = verify => switchRelease(root, candidate, path.join(work, "previous"), verify);
+    }
     const reply = once(process, "message", { signal: AbortSignal.timeout(12000) });
     process.send("prepared");
     const [decision] = await reply;
@@ -202,7 +208,7 @@ async function update(root, version) {
     await delay(1600);
     try {
       result("正在验证新版 Courier");
-      await switchRelease(root, candidate, path.join(work, "previous"), () => startChecked(root, version));
+      await install(() => startChecked(root, version, source));
     } catch (error) {
       preserve = true;
       if (error instanceof AggregateError) {
@@ -210,7 +216,7 @@ async function update(root, version) {
         throw error;
       }
       result("升级失败，已恢复 " + previous);
-      await startChecked(root, previous);
+      await startChecked(root, previous, source);
       preserve = false;
       return;
     }
@@ -220,7 +226,7 @@ async function update(root, version) {
   }
 }
 
-module.exports = { repo, semver, manifest, latest, releaseAsset, relayArchive, stage, installDependencies, switchRelease, startChecked, remoteUpdateEnabled };
+module.exports = { repo, semver, manifest, latest, releaseAsset, relayArchive, stage, installDependencies, switchRelease, startChecked, remoteUpdateEnabled, update };
 if (require.main === module) {
   update(process.cwd(), process.argv[2]).catch(() => { process.exitCode = 1; })
     .finally(() => { if (process.connected) process.disconnect(); });

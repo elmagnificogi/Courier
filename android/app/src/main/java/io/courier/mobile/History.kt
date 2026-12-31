@@ -188,13 +188,47 @@ internal fun Turn.historyReply(source: String, row: PastTurn?): PastTurn? {
     return row
 }
 
+// Older PCs and saved Cursor pages can contain this synthetic user row.
+// Fold it only for display, after selecting the visible range. The original
+// IDs, receipt matching, page stamps and cursors must continue to round-trip.
+internal fun String.isCursorBackgroundNotice() = trim() ==
+    "Briefly inform the user about the task result and perform any follow-up actions (if needed). If there's no follow-ups needed, don't explicitly say that."
+
+private fun PastTurn.isBackgroundNotice() =
+    taskId.isEmpty() && steers.isEmpty() && prompt.isCursorBackgroundNotice()
+
+private fun List<PastTurn>.foldCursorNotices(): List<PastTurn> {
+    if (none { it.isBackgroundNotice() }) return this
+    val result = ArrayList<PastTurn>(size)
+    for (row in this) {
+        if (!row.isBackgroundNotice()) {
+            result.add(row)
+            continue
+        }
+        val previous = result.lastOrNull()
+        if (previous == null || previous.steers.isNotEmpty()) {
+            // Its parent may still be on the older page. Keep the reply.
+            if (row.text.isNotBlank() || row.steps.isNotBlank() || row.images.isNotEmpty())
+                result.add(row.copy(prompt = ""))
+        } else {
+            result[result.lastIndex] = previous.copy(
+                steps = joinAnswer(previous.steps, row.steps),
+                text = joinAnswer(previous.text, row.text),
+                images = (previous.images + row.images).distinct(),
+                finishedAt = maxOf(previous.finishedAt, row.finishedAt), bodyStamp = "")
+        }
+    }
+    return result
+}
+
 // History can be a turn ahead of the live stream. Only render rows up to
 // the selected turn, and never duplicate its pending receipt.
 internal fun visibleHistory(rows: List<PastTurn>, source: String, current: PastTurn?, archived: Boolean,
                            arriving: Task?): List<PastTurn> {
     if (source == "tasks") return rows.filterNot { it == current || it.id == arriving?.id }
-    if (current == null) return rows.filterNot { it.id == arriving?.turnId }
-    return rows.takeWhile { it.id != current.id }.let { if (archived) it + current else it }
+    val visible = if (current == null) rows.filterNot { it.id == arriving?.turnId }
+        else rows.takeWhile { it.id != current.id }.let { if (archived) it + current else it }
+    return if (source == "cursor") visible.foldCursorNotices() else visible
 }
 
 internal data class HistoryHead(val id: String, val prompt: String?, val busy: Boolean,

@@ -980,6 +980,13 @@ export async function testNativeCursor() {
   const cancelled=JSON.stringify({type:"turn_ended",status:"error"});
   assert.deepEqual(readTranscript(log+"\n"+cancelled,4),transcript);
   assert.ok(readTranscript(log+"\n"+content("user","<user_query>next</user_query>")+"\n"+cancelled,5).failed);
+  const notice="Briefly inform the user about the task result and perform any follow-up actions (if needed). If there's no follow-ups needed, don't explicitly say that.";
+  const followup=content("user","<user_query>"+notice+"</user_query>");
+  const after=readTranscript(log+"\n"+followup+"\n"+content("assistant","follow-up"),6);
+  assert.equal(after.turnId,transcript.turnId);
+  assert.equal(after.text,transcript.text+"\n\nfollow-up");
+  assert.equal(readTranscript(followup,1).turnId,"");
+  assert.equal(readTranscript(followup,1).prompt,"");
   const history=new CursorHistory("demo - Cursor");
   history.list=async()=>[{title:"archive",id:"old",file:"",time:4}];
   history.read=async()=>transcript;

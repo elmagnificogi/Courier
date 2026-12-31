@@ -15,11 +15,31 @@ const labels = new Map([["Shell","执行命令"],["Read","读取文件"],["Grep"
 export interface CursorRecord { id: string; title: string; file: string; time: number }
 export interface Transcript { lastReplyDigest?: string; pendingTool?: true; stepsOnly?: true; prompt: string; text: string; ended: boolean; failed: boolean; stopped?: boolean; at: number; startedAt?: number; finishedAt?: number; turnId?: string }
 
+// Agents writes this background-task completion instruction as a user_query.
+// Match the entire template only. A quotation or another English prompt is real.
+const backgroundNotice = "Briefly inform the user about the task result and perform any follow-up actions (if needed). If there's no follow-ups needed, don't explicitly say that.";
+export function isCursorBackgroundNotice(text: string) {
+  return text.trim() === backgroundNotice;
+}
+
+function userQuery(block: {type?: string; text?: unknown} | null) {
+  return block?.type === "text" && typeof block.text === "string"
+    ? /<user_query>([\s\S]*?)<\/user_query>/i.exec(block.text)?.[1]?.trim() : undefined;
+}
+
 // Only public assistant text and safe step summaries. Never include raw tool data.
 export function readTranscript(lines: string, at: number, offset = 0): Transcript {
   let startedAt = 0, finishedAt = 0, hasReply = false, pendingTool = false;
   let prompt = "", ended = false, failed = false, stopped = false, turnId = "", lastReply = "";
   const output: string[] = [];
+  const answers: string[] = [];
+  // Keep each completed answer out of the collapsible step prefix, even
+  // when the follow-up itself runs tools before returning more text.
+  function keepAnswer() {
+    let start = output.length;
+    while (start > 0 && !output[start-1]!.startsWith("› ")) start--;
+    for (const part of output.splice(start)) answers.push(part);
+  }
   for (const line of lines.split("\n")) {
     const position = offset;
     offset += Buffer.byteLength(line) + 1;
@@ -38,8 +58,13 @@ export function readTranscript(lines: string, at: number, offset = 0): Transcrip
       if (!Array.isArray(blocks)) continue;
       for (const block of blocks) {
         if (row.role === "user" && block?.type === "text") {
-          const query = /<user_query>([\s\S]*?)<\/user_query>/i.exec(block.text)?.[1]?.trim();
+          const query = userQuery(block);
+          if (query && isCursorBackgroundNotice(query)) {
+            if (prompt) keepAnswer();
+            continue;
+          }
           if (query) {
+            answers.length = 0;
             prompt = query;
             startedAt = timestamp(row.timestamp ?? row.createdAt ?? /<timestamp>(.*?)<\/timestamp>/.exec(block.text)?.[1]);
             finishedAt = 0;
@@ -74,7 +99,8 @@ export function readTranscript(lines: string, at: number, offset = 0): Transcrip
       }
     } catch { /* A single incomplete line does not invalidate the preceding snapshot. */ }
   }
-  return { prompt: clean(prompt).slice(0,16000), text: clean(output.join("\n\n")).slice(-120000), ended, failed, ...(stopped ? { stopped } : {}), at, turnId,
+  if (answers.length) keepAnswer();
+  return { prompt: clean(prompt).slice(0,16000), text: clean(output.concat(answers).join("\n\n")).slice(-120000), ended, failed, ...(stopped ? { stopped } : {}), at, turnId,
     ...(lastReply && !ended ? {lastReplyDigest:createHash("sha256").update(lastReply.replace(/\r\n?/g,"\n")).digest("hex")} : {}),
     ...(pendingTool && !ended ? {pendingTool:true} : {}),
     ...(!hasReply && output.length ? { stepsOnly: true } : {}),
@@ -188,7 +214,7 @@ export class CursorHistory {
     return {turns,next};
   }
 
-  private async scan(row: CursorRecord, cursor: string) {
+  private async scan(row: CursorRecord, cursor: string, limit = 6) {
     const handle = await open(row.file, "r");
     try {
       const { size } = await handle.stat();
@@ -198,7 +224,7 @@ export class CursorHistory {
       // Read backwards. Cursors are absolute byte boundaries so appends do not
       // shift the previous page. Parse only the public blocks readTranscript allows.
       let pos = end, next = 0, tail = Buffer.alloc(0);
-      while (pos > 0 && turns.length < 6) {
+      while (pos > 0 && turns.length < limit) {
         const length = Math.min(pos, 256 * 1024);
         pos -= length;
         const chunk = Buffer.alloc(length);
@@ -211,20 +237,26 @@ export class CursorHistory {
           const begin = i + 1;
           const lf = data.indexOf(10, begin);
           const line = data.toString("utf8", begin, lf < 0 ? right : lf);
-          if (!line.includes("<user_query>")) continue;
-          try { if (JSON.parse(line).role !== "user") continue; } catch { continue; }
+          if (!/<user_query>/i.test(line)) continue;
+          // Only real prompts move the byte boundary. The next block read
+          // includes any intervening notices and their assistant replies.
+          try {
+            const entry = JSON.parse(line);
+            if (entry.role !== "user" || !Array.isArray(entry.message?.content) ||
+                !entry.message.content.map(userQuery).some((q?: string) => q && !isCursorBackgroundNotice(q))) continue;
+          } catch { continue; }
           const block = data.toString("utf8", begin, right);
           const turn = readTranscript(block, 0, pos + begin);
           if (!turn.prompt || !turn.turnId) continue;
           turns.push(turn);
           right = begin;
           next = pos + begin;
-          if (turns.length === 6) break;
+          if (turns.length === limit) break;
         }
         tail = data.subarray(0, right);
         if (tail.length > 8 * 1024 * 1024) throw new Error("单轮记录过大，请在电脑查阅。");
       }
-      return { turns, next: turns.length === 6 && next > 0 ? String(next) : "" };
+      return { turns, next: turns.length === limit && next > 0 ? String(next) : "" };
     } finally { await handle.close(); }
   }
 
@@ -238,7 +270,13 @@ export class CursorHistory {
       const {bytesRead}=await handle.read(buf,0,length,s.size-length);
       const start=s.size-length;
       const first=start ? buf.subarray(0,bytesRead).indexOf(10)+1 : 0;
-      const data=readTranscript(buf.toString("utf8",first,bytesRead),s.mtimeMs,start+first);
+      const lines=buf.toString("utf8",first,bytesRead);
+      let data=readTranscript(lines,s.mtimeMs,start+first);
+      // A large task may push the actual query outside the live tail.
+      if (start && !data.turnId && lines.includes(backgroundNotice)) {
+        const original=(await this.scan(row,"",1)).turns[0];
+        if (original) data={...original,at:s.mtimeMs};
+      }
       this.last={id:row.id, size:s.size, data};
       return data;
     } finally { await handle.close(); }

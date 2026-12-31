@@ -1,11 +1,11 @@
-// Local tray only. There is no network listener or caller-supplied ref, URL or path.
+// Shared by the tray and the mobile update worker. Never accept a ref, URL or path from a client.
 "use strict";
 const fs = require("node:fs");
 const path = require("node:path");
 const { createInterface } = require("node:readline");
 const { execFileSync } = require("node:child_process");
 const { repo, semver, manifest, latest, releaseAsset, stage, installDependencies,
-  switchRelease, startChecked } = require("./desktop-update.cjs");
+  switchRelease, startChecked, remoteUpdateEnabled, update } = require("./desktop-update.cjs");
 
 class Notice extends Error {}
 const network = { ...process.env, GIT_TERMINAL_PROMPT: "0", GCM_INTERACTIVE: "never" };
@@ -17,9 +17,6 @@ function sourcePlan(root, git) {
   if (origin !== ("https://github.com/" + repo).toLowerCase() || git("branch", "--show-current") !== "main") {
     throw new Notice("仅支持官方仓库的 main 分支。请手动更新当前工作区。");
   }
-  const target = git("ls-remote", "--exit-code", "origin", "refs/heads/main").split(/\s/)[0];
-  if (!/^[a-f0-9]{40}$/.test(target)) throw new Notice("无法读取官方 main 分支。");
-  if (target === current) return;
   function unchanged(expected) {
     if (git("branch", "--show-current") !== "main" || git("rev-parse", "HEAD") !== expected ||
         git("status", "--porcelain", "--untracked-files=no")) {
@@ -27,8 +24,13 @@ function sourcePlan(root, git) {
     }
   }
   unchanged(current);
-  git("fetch", "--no-tags", "--no-recurse-submodules", "origin", "refs/heads/main");
-  if (git("rev-parse", "FETCH_HEAD") !== target || git("merge-base", current, target) !== current) {
+  const remoteHead = () => git("ls-remote", "--exit-code", "origin", "refs/heads/main").split(/\s/)[0];
+  const target = remoteHead();
+  if (!/^[a-f0-9]{40}$/.test(target)) throw new Notice("无法读取官方 main 分支。");
+  if (target === current) return;
+  // Checking from the phone must not clobber FETCH_HEAD or remote tracking refs.
+  git("fetch", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", "--refmap=", "origin", "refs/heads/main");
+  if (git("rev-parse", "--verify", target + "^{commit}") !== target || git("merge-base", current, target) !== current) {
     throw new Notice("分支已变化或不能快进更新，请手动同步代码。");
   }
   const files = git("diff", "--name-only", "--no-renames", "-z", current, target, "--").split("\0");
@@ -54,6 +56,7 @@ function sourcePlan(root, git) {
         fs.renameSync(path.join(npm, "node_modules"), path.join(deps, "node_modules"));
       }
       unchanged(current);
+      if (remoteHead() !== target) throw new Notice("官方 main 已变化，请重新检查更新。");
       return async verify => {
         unchanged(current);
         git("merge", "--ff-only", "--no-overwrite-ignore", target);
@@ -146,8 +149,51 @@ async function run(root, send, answer) {
   }
 }
 
-module.exports = { gitClient, sourcePlan, releasePlan };
-if (require.main === module) {
+// Preview and installation run in separate processes. Rebuild the plan from
+// the official main branch each time, including after an idle reservation.
+function checkedSource(root, git, version, token) {
+  const plan = sourcePlan(root, git);
+  if (token && (!plan || plan.token !== token || plan.version !== version)) {
+    throw new Notice("电脑或官方 main 已变化，请重新检查更新。");
+  }
+  if (plan) {
+    const current = manifest(root).version;
+    const old = current.split(".").map(Number);
+    const next = plan.version.split(".").map(Number);
+    const i = next.findIndex((n, k) => n !== old[k]);
+    if (!semver.test(current) || (i >= 0 && next[i] < old[i])) {
+      throw new Notice("官方 main 版本低于本机版本，已阻止降级。");
+    }
+  }
+  return plan;
+}
+
+async function mobileSource(root, args) {
+  if (process.platform !== "win32" || !remoteUpdateEnabled() || !fs.existsSync(path.join(root, ".git")) ||
+      manifest(root).name !== "courier") throw new Notice("当前安装不支持源码更新。");
+  const check = args.length === 1 && args[0] === "--check-source";
+  if (!check && (args.length !== 2 || !semver.test(args[0]) || !/^[a-f0-9]{40}:[a-f0-9]{40}$/.test(args[1]))) {
+    throw new Notice("请先检查更新。");
+  }
+  const git = gitClient(root);
+  const plan = check ? checkedSource(root, git) : checkedSource(root, git, args[0], args[1]);
+  if (check) {
+    process.send(plan ? { text: plan.label, version: plan.version, sourceToken: plan.token }
+      : { text: "已是官方 main 最新提交 · v" + manifest(root).version });
+    return;
+  }
+  await update(root, plan.version, plan);
+}
+
+module.exports = { gitClient, sourcePlan, releasePlan, checkedSource };
+if (require.main === module && process.send) {
+  mobileSource(path.resolve(__dirname, "../.."), process.argv.slice(2))
+    .catch(error => {
+      if (process.connected) process.send({ error: error instanceof Notice ? error.message :
+        "源码更新准备失败，请检查电脑的 Git、GitHub 网络和 npm 环境。服务未停止。" });
+      process.exitCode = 1;
+    }).finally(() => { if (process.connected) process.disconnect(); });
+} else if (require.main === module) {
   const input = createInterface({ input: process.stdin, crlfDelay: Infinity });
   const lines = input[Symbol.asyncIterator]();
   // Closing the dialog during preparation is a cancellation, never consent.

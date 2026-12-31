@@ -398,7 +398,7 @@ private fun DeviceCard(app: CourierApp, pc: Pc, hideIp: Boolean, reconnect: () -
             Box(Modifier.size(10.dp).background(if (pc.online) pine else Color(0xFFA8B6B3), CircleShape))
             Column(Modifier.padding(start = 10.dp).weight(1f)) {
                 Text(pc.endpoint.name, fontSize = 19.sp, fontWeight = FontWeight.SemiBold)
-                if (app.updates.release?.desktopUpdate(pc.version) == true) {
+                if (app.updates.release?.desktopUpdate(pc) == true) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         UpdateDot()
                         Label("有可用更新")

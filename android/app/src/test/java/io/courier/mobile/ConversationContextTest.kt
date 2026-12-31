@@ -70,6 +70,30 @@ class ConversationContextTest {
         assertNotNull(old.copy(target = "other").historyScope(old.prompt))
     }
 
+    @Test fun cursorBackgroundNoticesBelongToThePreviousAnswerOnly() {
+        val template = "Briefly inform the user about the task result and perform any follow-up actions (if needed). If there's no follow-ups needed, don't explicitly say that."
+        val original = prev.copy(prompt = "更新并重启", steps = "› 检查", text = "已完成升级",
+            steers = emptyList(), images = emptyList())
+        val extra = original.copy(id = "auto", prompt = template, steps = "› 读取文件", text = "服务正常")
+        val again = extra.copy(id = "auto-2", steps = "", text = "已就绪")
+        val genuine = original.copy(id = "next", prompt = template + " Explain.")
+        val rows = listOf(original, extra, again, genuine)
+        val shown = visibleHistory(rows, "cursor", null, false, null)
+        assertEquals(listOf(original.id, genuine.id), shown.map { it.id })
+        assertEquals("更新并重启", shown.first().prompt)
+        assertEquals("已完成升级\n\n服务正常\n\n已就绪", shown.first().text)
+        assertEquals("› 检查\n\n› 读取文件", shown.first().steps)
+        assertEquals(shown.take(1), visibleHistory(rows, "cursor", genuine, false, null))
+        assertEquals("服务正常", visibleHistory(listOf(extra), "cursor", null, false, null).single().text)
+        assertEquals("", visibleHistory(listOf(extra), "cursor", null, false, null).single().prompt)
+        for (source in listOf("codex", "tasks")) assertEquals(rows, visibleHistory(rows, source, null, false, null))
+        assertEquals(template, extra.prompt)
+        val live = old.copy(target = "cursor:uia-remote", prompt = template)
+        assertEquals("", live.displayPrompt(null))
+        assertEquals(template, old.copy(prompt = template).displayPrompt(null))
+        assertEquals(template, live.displayPrompt(send.copy(target = live.target, prompt = template, turnId = live.turnId)))
+    }
+
     @Test fun agentsRedrawKeepsOnlyHistoryUntilTheActualTabReturns() {
         val prior = old.copy(target = "cursor:uia-a", tabKey = "tab", workspace = "")
         val window = Window(prior.target, "cursor", "Agents", agentWindow = true)

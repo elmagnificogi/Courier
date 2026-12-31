@@ -45,6 +45,8 @@ internal fun Draft.coversCursorPreview(turn: Turn?) = !steer && turn != null && 
 
 internal fun Turn.displayPrompt(task: Task?): String {
     if (task != null && (task.showsCurrentTurn(this) || task.coversCursorRow(this))) return task.prompt
+    if (cursorWindow && prompt.isCursorBackgroundNotice() &&
+        (task == null || task.prompt != prompt || !task.matches(this))) return ""
     if (prompt.isNotBlank() || task == null || !task.matches(this)) return prompt
     if (task.turnId.isNotBlank() && task.turnId == turnId) return task.prompt
     // The IDE may publish a provisional, empty turn before assigning its ID.
