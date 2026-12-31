@@ -41,7 +41,7 @@ func TestReleaseMirror(t *testing.T) {
 	if original.CheckedAt <= 0 || original.Published != r.Published {
 		t.Fatal("missing publisher or mirror timestamps")
 	}
-	for _, offset := range []int64{5, -1, original.Assets[0].Size} {
+	for _, offset := range []int64{0, 5, original.Assets[0].Size - 1, -1, original.Assets[0].Size} {
 		a, b := net.Pipe()
 		go func() { defer a.Close(); c.send(a, 'P', nil) }()
 		hash := sha256.Sum256([]byte(original.Assets[0].Name))
@@ -51,8 +51,8 @@ func TestReleaseMirror(t *testing.T) {
 		err := binary.Read(b, binary.BigEndian, &n)
 		raw, _ := io.ReadAll(b)
 		b.Close()
-		if offset == 5 {
-			if err != nil || n != int64(len(raw)) || string(raw) != original.Assets[0].Name[5:] {
+		if offset >= 0 && offset < original.Assets[0].Size {
+			if err != nil || n != int64(len(raw)) || string(raw) != original.Assets[0].Name[offset:] {
 				t.Fatal("wrong resumed APK")
 			}
 		} else if err == nil {

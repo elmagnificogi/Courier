@@ -5,9 +5,10 @@ const path = require("node:path");
 const { createInterface } = require("node:readline");
 const { execFileSync } = require("node:child_process");
 const { repo, semver, manifest, latest, releaseAsset, stage, installDependencies,
+  canReuseDependencies, updateMessage, UpdateError,
   switchRelease, startChecked, remoteUpdateEnabled, update } = require("./desktop-update.cjs");
 
-class Notice extends Error {}
+class Notice extends UpdateError {}
 const network = { ...process.env, GIT_TERMINAL_PROMPT: "0", GCM_INTERACTIVE: "never" };
 if (!network.HTTPS_PROXY && process.env.COURIER_TRAY_PROXY) network.HTTPS_PROXY = process.env.COURIER_TRAY_PROXY;
 
@@ -46,14 +47,16 @@ function sourcePlan(root, git) {
     async prepare(work) {
       const deps = path.join(work, "dependencies");
       fs.mkdirSync(deps);
-      if (files.includes("package-lock.json")) {
+      if (files.includes("package-lock.json") || (files.includes("package.json") && fs.existsSync(path.join(root, "package-lock.json")))) {
         const npm = path.join(work, "npm");
         fs.mkdirSync(npm);
         for (const name of ["package.json", "package-lock.json"]) {
           fs.writeFileSync(path.join(npm, name), git("show", target + ":" + name));
         }
-        installDependencies(npm, network);
-        fs.renameSync(path.join(npm, "node_modules"), path.join(deps, "node_modules"));
+        if (!canReuseDependencies(root, npm)) {
+          installDependencies(npm, network);
+          fs.renameSync(path.join(npm, "node_modules"), path.join(deps, "node_modules"));
+        }
       }
       unchanged(current);
       if (remoteHead() !== target) throw new Notice("官方 main 已变化，请重新检查更新。");
@@ -78,8 +81,17 @@ function sourcePlan(root, git) {
 }
 
 function gitClient(root) {
-  return (...args) => execFileSync("git", args, { cwd: root, env: network, encoding: "utf8",
-    timeout: 45000, windowsHide: true, maxBuffer: 8 * 1024 * 1024, stdio: ["ignore", "pipe", "pipe"] }).trim();
+  return (...args) => {
+    try {
+      return execFileSync("git", args, { cwd: root, env: network, encoding: "utf8",
+        timeout: 45000, windowsHide: true, maxBuffer: 8 * 1024 * 1024, stdio: ["ignore", "pipe", "pipe"] }).trim();
+    } catch (error) {
+      if (error.code === "ENOENT") throw new Notice("找不到 Git，请检查电脑上的 Git 安装和 PATH。");
+      if (args[0] === "ls-remote" || args[0] === "fetch")
+        throw new Notice("Git 无法读取官方 main，请检查电脑的 GitHub 连接和代理。");
+      throw error;
+    }
+  };
 }
 
 function releasePlan(root, data, request) {
@@ -143,7 +155,7 @@ async function run(root, send, answer) {
       work = undefined;
       return send("recovery", "文件恢复不完整，请检查 tmp 下的 tray-update 备份。");
     }
-    send("error", error instanceof Notice ? error.message : errorText);
+    send("error", updateMessage(error, errorText));
   } finally {
     if (work) fs.rmSync(work, { recursive: true, force: true, maxRetries: 3 });
   }
@@ -189,8 +201,8 @@ module.exports = { gitClient, sourcePlan, releasePlan, checkedSource };
 if (require.main === module && process.send) {
   mobileSource(path.resolve(__dirname, "../.."), process.argv.slice(2))
     .catch(error => {
-      if (process.connected) process.send({ error: error instanceof Notice ? error.message :
-        "源码更新准备失败，请检查电脑的 Git、GitHub 网络和 npm 环境。服务未停止。" });
+      if (process.connected) process.send({ error: updateMessage(error,
+        "源码更新准备失败，请检查电脑的 Git 和 GitHub 网络。服务未停止。") });
       process.exitCode = 1;
     }).finally(() => { if (process.connected) process.disconnect(); });
 } else if (require.main === module) {

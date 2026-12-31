@@ -3,8 +3,38 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const { tmpdir } = require("node:os");
-const { releaseAsset, switchRelease, startChecked, remoteUpdateEnabled } = require("./windows/desktop-update.cjs");
+const { releaseAsset, switchRelease, startChecked, remoteUpdateEnabled, canReuseDependencies, updateMessage } = require("./windows/desktop-update.cjs");
 const { sourcePlan, gitClient, releasePlan, checkedSource } = require("./windows/tray-update.cjs");
+
+function testVersionOnlyUpdate(lab) {
+  const root = fs.mkdtempSync(path.join(lab, "installed-"));
+  const incoming = fs.mkdtempSync(path.join(lab, "candidate-"));
+  const pkg = (dir, data) => {
+    fs.mkdirSync(dir, {recursive:true});
+    fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify(data));
+  };
+  function write(dir, version, integrity = "old") {
+    const data = {name:"courier",version,dependencies:{demo:"1.2.3"}};
+    pkg(dir, data);
+    const packages = {"":data, "node_modules/demo":{version:"1.2.3"},
+      "node_modules/child":{version:"1.0.0",integrity}, "node_modules/optional":{version:"1.0.0",optional:true}};
+    fs.writeFileSync(path.join(dir, "package-lock.json"), JSON.stringify({version,packages}));
+  }
+  write(root, "1.0.0");
+  write(incoming, "1.0.2");
+  pkg(path.join(root, "node_modules/demo"), {version:"1.2.3"});
+  assert.equal(canReuseDependencies(root, incoming), false);
+  const nested = path.join(root, "node_modules/child");
+  pkg(nested, {version:"1.0.0"});
+  assert.equal(canReuseDependencies(root, incoming), true);
+  write(incoming, "1.0.2", "changed");
+  assert.equal(canReuseDependencies(root, incoming), false);
+  write(incoming, "1.0.2");
+  pkg(nested, {version:"1.0.1"});
+  assert.equal(canReuseDependencies(root, incoming), false);
+  assert.match(updateMessage({code:"ENOSPC"}, ""), /磁盘空间/);
+  assert.equal(updateMessage(new Error("private npm output"), "safe"), "safe");
+}
 
 async function testSourceUpdate(lab) {
   const root = fs.mkdtempSync(path.join(lab, "source-"));
@@ -15,9 +45,17 @@ async function testSourceUpdate(lab) {
   git("config", "user.name", "Courier test");
   git("config", "commit.gpgsign", "false");
   const pkg = path.join(root, "package.json");
-  const write = v => fs.writeFileSync(pkg, JSON.stringify({ name: "courier", version: v }));
+  const write = v => {
+    const data = { name:"courier",version:v,dependencies:{demo:"1.2.3"} };
+    fs.writeFileSync(pkg, JSON.stringify(data));
+    fs.writeFileSync(path.join(root, "package-lock.json"), JSON.stringify({
+      version:v, packages:{"":data,"node_modules/demo":{version:"1.2.3"}}
+    }));
+  };
+  fs.mkdirSync(path.join(root, "node_modules/demo"), { recursive:true });
+  fs.writeFileSync(path.join(root, "node_modules/demo/package.json"), '{"version":"1.2.3"}');
   write("0.9.0");
-  git("add", "package.json");
+  git("add", "package.json", "package-lock.json");
   git("commit", "-m", "first");
   const old = git("rev-parse", "HEAD");
   git("switch", "-c", "incoming");
@@ -88,6 +126,7 @@ async function test() {
 
   const lab = fs.mkdtempSync(path.join(tmpdir(), "courier-upgrade-"));
   try {
+    testVersionOnlyUpdate(lab);
     await testSourceUpdate(lab);
     fs.writeFileSync(path.join(lab, "package.json"), JSON.stringify({ version:"0.9.0" }));
     assert.equal(releasePlan(lab, data).version, "0.10.0");

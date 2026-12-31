@@ -6,6 +6,7 @@ const path = require("node:path");
 const { spawn, execFileSync } = require("node:child_process");
 const { createHash } = require("node:crypto");
 const { once } = require("node:events");
+const { isDeepStrictEqual } = require("node:util");
 const { setTimeout: delay } = require("node:timers/promises");
 const { pipeline } = require("node:stream/promises");
 const assert = require("node:assert/strict");
@@ -37,14 +38,68 @@ function releaseAsset(data, requested, installed) {
 async function latest(request = fetch) {
   const response = await request("https://api.github.com/repos/" + repo + "/releases/latest",
     { headers: { "User-Agent": "Courier-Updater" }, signal: AbortSignal.timeout(15000), redirect: "error" });
-  assert(response.ok);
+  if (!response.ok) throw new UpdateError("GitHub 版本查询失败，HTTP " + response.status + "。");
   return response.json();
+}
+
+// npm rewrites both root versions on every release. Never ignore a change
+// to any package entry, integrity hash, dependency range or override.
+function canReuseDependencies(root, candidate) {
+  try {
+    const read = dir => {
+      const pkg = manifest(dir);
+      const lock = JSON.parse(fs.readFileSync(path.join(dir, "package-lock.json"), "utf8"));
+      if (pkg.name !== "courier" || lock.version !== pkg.version || lock.packages[""].version !== pkg.version)
+        throw Error("Inconsistent version");
+      delete pkg.version;
+      delete lock.version;
+      delete lock.packages[""].version;
+      return { pkg, lock };
+    };
+    const current = read(root);
+    if (!isDeepStrictEqual(current, read(candidate))) return false;
+    const modules = path.join(root, "node_modules");
+    if (!fs.lstatSync(modules).isDirectory() || fs.existsSync(path.join(candidate, "node_modules"))) return false;
+    const entries = current.lock.packages;
+    for (const name of Object.keys({ ...current.pkg.dependencies, ...current.pkg.devDependencies })) {
+      if (!entries["node_modules/" + name]) return false;
+    }
+    for (const [name, entry] of Object.entries(entries)) {
+      if (!name) continue;
+      if (!name.startsWith("node_modules/") || name.includes("\\") || name.split("/").includes("..") ||
+          entry.link || !entry.version) return false;
+      const dir = path.join(root, name);
+      if (entry.optional && !fs.existsSync(dir)) continue;
+      if (manifest(dir).version !== entry.version) return false;
+    }
+    return true;
+  } catch { return false; }
+}
+
+// Only pass short, classified failures to the tray or phone. Raw npm output
+// can include private registry addresses, proxy credentials and local paths.
+class UpdateError extends Error {}
+function updateMessage(error, fallback) {
+  if (error instanceof UpdateError) return error.message;
+  if (error?.code === "ENOSPC") return "磁盘空间不足，请清理 Courier 所在磁盘后重试。";
+  if (["EPERM", "EACCES", "EBUSY"].includes(error?.code))
+    return "更新文件被占用或无写入权限（" + error.code + "），请检查 Courier 目录。";
+  return fallback;
 }
 
 function installDependencies(candidate, env = process.env) {
   const cli = path.join(path.dirname(process.execPath), "node_modules", "npm", "bin", "npm-cli.js");
-  execFileSync(process.execPath, [cli, "ci", "--include=dev", "--ignore-scripts", "--no-fund", "--no-audit"],
-    { cwd: candidate, env, windowsHide: true, timeout: 180000, stdio: "ignore" });
+  if (!fs.existsSync(cli)) throw new UpdateError("当前 Node.js 缺少 npm，请安装带 npm 的 Node.js 后重试。");
+  try {
+    execFileSync(process.execPath, [cli, "ci", "--include=dev", "--ignore-scripts", "--prefer-offline", "--no-fund", "--no-audit"],
+      { cwd: candidate, env, windowsHide: true, timeout: 180000, stdio: ["ignore", "ignore", "pipe"] });
+  } catch (error) {
+    const code = /^npm (?:ERR!|error) code ([A-Z][A-Z_0-9]{1,30})\s*$/m.exec(String(error.stderr))?.[1] ?? error.code;
+    const label = /^[A-Z][A-Z_0-9]{1,30}$/.test(code) ? "（" + code + "）" : "";
+    const reason = updateMessage({ code }, /^(?:ENOTCACHED|ENOTFOUND|EAI_AGAIN|ETIMEDOUT|ECONN|E40[13])/.test(code)
+      ? "请检查 npm 镜像、代理和网络。" : "请查看 npm 缓存目录下的 _logs。");
+    throw new UpdateError("安装依赖失败" + label + "，服务未停止。" + reason);
+  }
 }
 
 // Only the payload travels through the relay. The expected digest and version
@@ -98,8 +153,12 @@ async function stage(root, work, version, request = fetch, env = process.env, ex
   if (await relayArchive(root, asset, mirror).catch(() => false)) {
     fs.renameSync(mirror, archive);
   } else {
-    const zip = await request(asset.url, { signal: AbortSignal.timeout(120000) });
-    assert(zip.ok && zip.body && new URL(zip.url).protocol === "https:");
+    let zip;
+    try {
+      zip = await request(asset.url, { signal: AbortSignal.timeout(120000) });
+    } catch { throw new UpdateError("Windows 更新包下载失败，请检查电脑的 GitHub 连接和代理。"); }
+    if (!zip.ok) throw new UpdateError("Windows 更新包下载失败，HTTP " + zip.status + "。");
+    assert(zip.body && new URL(zip.url).protocol === "https:");
     const hash = createHash("sha256");
     let length = 0;
     await pipeline(zip.body, async function* (source) {
@@ -110,12 +169,17 @@ async function stage(root, work, version, request = fetch, env = process.env, ex
         yield chunk;
       }
     }, fs.createWriteStream(archive, { flags: "wx" }));
-    assert(length === asset.size && "sha256:" + hash.digest("hex") === asset.digest);
+    if (length !== asset.size || "sha256:" + hash.digest("hex") !== asset.digest)
+      throw new UpdateError("Windows 更新包大小或 SHA-256 校验不符，已停止更新。");
   }
   const stageDir = path.join(work, "incoming");
   fs.mkdirSync(stageDir);
-  execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-File",
-    path.join(__dirname, "extract-release.ps1"), archive, stageDir], { windowsHide: true, timeout: 90000 });
+  try {
+    execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-File",
+      path.join(__dirname, "extract-release.ps1"), archive, stageDir], { windowsHide: true, timeout: 90000, stdio: "ignore" });
+  } catch (error) {
+    throw new UpdateError(updateMessage(error, "解压 Windows 更新包失败，请检查 PowerShell、磁盘空间和目录权限。"));
+  }
   const files = fs.readdirSync(stageDir, { withFileTypes: true });
   const candidate = files.length === 1 && files[0].isDirectory() ? path.join(stageDir, files[0].name) : stageDir;
   const pkg = manifest(candidate);
@@ -123,7 +187,7 @@ async function stage(root, work, version, request = fetch, env = process.env, ex
   for (const file of ["dist/index.js", "src/index.ts", "scripts/windows/start-courier.ps1", "package-lock.json"]) {
     assert(fs.statSync(path.join(candidate, file)).isFile());
   }
-  installDependencies(candidate, env);
+  if (!canReuseDependencies(root, candidate)) installDependencies(candidate, env);
   return candidate;
 }
 
@@ -226,8 +290,11 @@ async function update(root, version, sourcePlan) {
   }
 }
 
-module.exports = { repo, semver, manifest, latest, releaseAsset, relayArchive, stage, installDependencies, switchRelease, startChecked, remoteUpdateEnabled, update };
+module.exports = { canReuseDependencies, updateMessage, UpdateError, repo, semver, manifest, latest, releaseAsset, relayArchive, stage, installDependencies, switchRelease, startChecked, remoteUpdateEnabled, update };
 if (require.main === module) {
-  update(process.cwd(), process.argv[2]).catch(() => { process.exitCode = 1; })
+  update(process.cwd(), process.argv[2]).catch(error => {
+    if (process.connected) process.send({ error: updateMessage(error, "更新准备失败，请检查下载和安装包校验。服务未停止。") });
+    process.exitCode = 1;
+  })
     .finally(() => { if (process.connected) process.disconnect(); });
 }
