@@ -13,6 +13,7 @@ import { sha, type MobileStore, type Task } from "./store";
 
 import { activityLabel, type StepDetails } from "./steps";
 import { legacyAnswers } from "./codexHistory";
+import { CodexQueues } from "./codexQueue";
 import { SharedCodex } from "./sharedCodex";
 import { phoneReview, type ReviewDetails } from "./cursorPending";
 import { awaitingReply, missingReply, replyGraceMs, resultStatus } from "../tasks/TaskFlow";
@@ -86,85 +87,6 @@ export function findCodex() {
 function codexEnvironment() {
   return Object.fromEntries(Object.entries(process.env).filter(([key]) =>
     !/^(QQ|WECHAT|WECOM|FEISHU|TELEGRAM|DISCORD|SMTP|IMAP|COURIER|BRIDGE|HTTP_API|BOT)_/i.test(key)));
-}
-
-type QueuedSubmission = { id: string; input: Array<{ type: string; text?: string }> };
-type QueuePage = { data: QueuedSubmission[]; nextCursor?: string | null };
-type QueueSnapshot = { at: number; queue?: View["agentQueue"] };
-
-function queuePreview(input: QueuedSubmission["input"]) {
-  // Never serialize attachment URLs, inline data, local paths or client metadata.
-  const text = input.map(part => {
-    switch (part.type) {
-      case "text": return part.text ?? "";
-      case "image": case "localImage": return "[图片]";
-      case "audio": case "localAudio": return "[音频]";
-      case "skill": return "[技能]";
-      case "mention": return "[引用]";
-      default: return "";
-    }
-  }).join("").trim();
-  return sanitize(displayPrompt(text)).slice(0, 1000);
-}
-
-// The shared reader may not get queue/changed events from a different writer.
-// Refresh alongside the visible turn, coalescing multiple phones on one thread.
-class CodexQueues {
-  private readonly cache = new Map<string, QueueSnapshot>();
-  private readonly pending = new Map<string, Promise<void>>();
-  private unsupported = false;
-  constructor(private readonly rpc: CodexRpc) {}
-
-  private async list(threadId: string): Promise<View["agentQueue"]> {
-    const ids = new Set<string>(), cursors = new Set<string>(), items: string[] = [];
-    let cursor: string | undefined, budget = 12000;
-    const deadline = Date.now() + 1500;
-    do {
-      const remaining = deadline - Date.now();
-      if (remaining <= 0 || cursors.size >= 100) throw new Error("Codex 队列分页超限。");
-      const page: QueuePage = await this.rpc.call("thread/queue/list",
-        { threadId, limit: 100, ...(cursor ? { cursor } : {}) }, remaining);
-      for (const row of page.data) {
-        if (!row.id || ids.has(row.id)) continue;
-        ids.add(row.id);
-        if (items.length < 50 && budget > 0) {
-          const preview = queuePreview(row.input).slice(0, budget);
-          items.push(preview);
-          budget -= preview.length;
-        }
-      }
-      cursor = page.nextCursor ?? undefined;
-      if (cursor && cursors.has(cursor)) throw new Error("Codex 队列分页游标重复。");
-      if (cursor) cursors.add(cursor);
-    } while (cursor);
-    return ids.size ? { count: ids.size, items } : undefined;
-  }
-
-  refresh(id: string, force: boolean) {
-    const active = this.pending.get(id);
-    if (active || this.unsupported || (!force && Date.now() - (this.cache.get(id)?.at ?? 0) < 800)) return active;
-    const job = this.list(id).then(queue => {
-      this.cache.delete(id);
-      this.cache.set(id, { at: Date.now(), queue });
-      if (this.cache.size > 64) this.cache.delete(this.cache.keys().next().value!);
-    }).catch(error => {
-      // Older CLIs do not support this optional RPC. A transient failure is
-      // not evidence of an empty queue; keep the last good result briefly.
-      if (/-3260[01]/.test(String(error))) this.unsupported = true;
-    }).finally(() => this.pending.delete(id));
-    this.pending.set(id, job);
-    return job;
-  }
-
-  attach(view: View, id = view.session): View {
-    const snapshot = this.cache.get(id);
-    if (snapshot?.queue && Date.now() - snapshot.at < 15000)
-      return { ...view, agentQueue: snapshot.queue };
-    if (!view.agentQueue) return view;
-    const next = { ...view };
-    delete next.agentQueue;
-    return next;
-  }
 }
 
 export class ActiveWriterError extends Error {

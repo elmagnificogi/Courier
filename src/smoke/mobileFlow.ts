@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { DatabaseSync } from "node:sqlite";
+import { CodexQueues } from "../mobile/codexQueue";
 import { generate } from "selfsigned";
 import sharp from "sharp";
 import { randomUUID, X509Certificate } from "node:crypto";
@@ -22,8 +24,72 @@ import { activityLabel } from "../mobile/steps";
 import { CursorHistory, readTranscript } from "../mobile/cursorHistory";
 import { MobileFiles, FileTransfers, sharedImage, taskFiles } from "../mobile/files";
 
+async function testExistingCodexQueue(root: string) {
+  const home = join(root, "desktop-queue");
+  mkdirSync(home);
+  const id = randomUUID(), other = randomUUID();
+  const first = {id:"one", text:"同文", context:{fileAttachments:[{path:"private"}]}};
+  const second = {id:"two", text:"同文", pausedReason:"paused"};
+  const legacy = join(home, ".codex-global-state.json");
+  const existing = {[id]:[first,second], [other]:[{id:"other",text:"隔离"}]};
+  writeFileSync(legacy, JSON.stringify({"queued-follow-ups":existing}));
+  let data: object[] = [], offline = false;
+  const rpc = new CodexRpc("unused");
+  rpc.call = async <T>(method:string) => {
+    assert.equal(method, "thread/queue/list");
+    if (offline) throw new Error("method not found -32601");
+    return {data} as T;
+  };
+  const view = {...await new LocalCodex(rpc).view(), session:id};
+  const read = async (reader:CodexQueues, session=id) => {
+    await reader.refresh(session,true);
+    return reader.attach({...view,session}).agentQueue;
+  };
+  const reader = new CodexQueues(rpc,home,home);
+  assert.deepEqual(await read(reader),{count:2,items:["同文","同文"]});
+  assert.deepEqual(await read(reader,other),{count:1,items:["隔离"]});
+  assert.equal(await read(reader,randomUUID()),undefined);
+  const db = new DatabaseSync(join(home, ".codex-global-state.sqlite"));
+  const server = new DatabaseSync(join(home, "queue_1.sqlite"));
+  try {
+    db.exec("CREATE TABLE settings(scope TEXT,key TEXT,value TEXT,PRIMARY KEY(scope,key))");
+    const save = (obj: object) => db.prepare("INSERT OR REPLACE INTO settings VALUES ('global','queued-follow-ups',?)")
+      .run(JSON.stringify(obj));
+    // The old JSON still contains two rows after storage migration.
+    save({});
+    assert.equal(await read(reader), undefined);
+    const remote = {id:"ssh",text:"private",submissionOptions:{executionHostId:"remote"}};
+    save({["local:"+id]:[first, second, remote], ["remote:"+id]:[remote]});
+    const row = (clientUserMessageId:string,text:string) => ({id:randomUUID(),clientUserMessageId,input:[{type:"text",text}]});
+    data = [row("three","同文"),row("one","duplicate in transition")];
+    const combined = {count:3,items:["同文","同文","同文"]};
+    assert.deepEqual(await read(reader),combined);
+    assert.deepEqual(await read(new CodexQueues(rpc,home,home)),combined);
+    save({[id]:[second]});
+    assert.deepEqual((await read(reader))?.items,["同文","duplicate in transition","同文"]);
+    data = [];
+    assert.deepEqual(await read(reader),{count:1,items:["同文"]});
+    server.exec("CREATE TABLE queued_items(id TEXT,thread_id TEXT,payload_json TEXT,queue_order INTEGER,created_at_ms INTEGER)");
+    const insert = (thread:string, order:number, text:string) => server.prepare("INSERT INTO queued_items VALUES (?,?,?,?,0)")
+      .run(randomUUID(),thread,JSON.stringify({UserInput:{content:[{type:"text",text}],client_id:randomUUID()}}),order);
+    insert(other,1,"private");
+    insert(id,2,"后");
+    insert(id,1,"先");
+    offline = true;
+    assert.deepEqual((await read(reader))?.items,["先","后","同文"]);
+    server.exec("DELETE FROM queued_items");
+    save({[id]:[first]});
+    assert.deepEqual(await read(reader),{count:1,items:["同文"]});
+    save({});
+    assert.equal(await read(reader),undefined);
+    assert.equal(JSON.parse(readFileSync(legacy,"utf8"))["queued-follow-ups"][id].length,2);
+  } finally {db.close();server.close();rpc.close();}
+  console.log("mobile: pre-existing Codex queues, migration, reconnect, deduplication, scoped SQL fallback and removal passed");
+}
+
 export async function testMobileFlow(root: string, pin: string, tls: { ca: string; key: string; cert: string; servername: string }) {
   testSessionSync(root);
+  await testExistingCodexQueue(root);
   await testMobileReceipts(root,pin,tls);
   await testAgentsPhone(root,pin,tls);
   const reset = Math.floor(Date.now() / 1000) + 3600;

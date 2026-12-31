@@ -7,6 +7,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [0.8.9] - 2026-12-31
+
+- 补读 Codex 桌面端已保存的排队消息。首次连接、切换会话及重连时合并两份队列，按客户端消息 ID 去重，保留重复提交的同文消息。无需重新排队。
+
 ## [0.8.8] - 2026-12-31
 
 - 修复普通 Cursor IDE 已有排队消息未同步到手机的问题。普通启动和调试窗口均支持查看当前会话的队列，折叠时可显示数量。
