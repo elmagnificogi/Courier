@@ -37,10 +37,32 @@ function health(port, timeout) {
   });
 }
 
+// The launcher, npm, and both updaters all converge here. Never run a UI
+// inside the worker or let tray startup affect the service's health check.
+function startTray(root, log) {
+  if (process.platform !== "win32" || process.env.COURIER_SERVICE_ONLY === "1") return;
+  if (fs.existsSync(path.join(root, "artifacts/windows/background-only"))) return;
+  const script = path.join(root, "scripts/windows/launch-background.ps1");
+  if (!fs.existsSync(script)) return log("tray unavailable: missing launch-background.ps1");
+  try {
+    const shell = path.join(process.env.SystemRoot, "System32/WindowsPowerShell/v1.0/powershell.exe");
+    const launcher = spawn(shell, ["-NoProfile", "-NonInteractive", "-STA", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass",
+      "-File", script, "-TrayOnly"], {
+      // Keep only the short launcher alive until Start-Process completes.
+      cwd: root, windowsHide: true, stdio: "ignore",
+      env: { ...process.env, COURIER_NODE: process.execPath }
+    });
+    launcher.once("error", error => log("tray launch failed: " + error.code));
+    launcher.once("exit", code => { if (code) log("tray launcher exited with code " + code); });
+  } catch (error) { log("tray launch failed: " + error.message); }
+}
+
 async function watch(compiled, limits = defaults) {
   const root = fs.realpathSync(path.resolve(__dirname, "../.."));
   const tmp = path.join(root, "tmp");
   fs.mkdirSync(tmp, { recursive: true });
+  const record = path.join(tmp, "courier-watch.json");
+  const logFile = path.join(tmp, "courier-watch.log");
   // An OS-owned lock also goes away on a crash. Never accept commands over it.
   const key = createHash("sha256").update(root.toLowerCase()).digest("hex").slice(0, 32);
   const lock = net.createServer(socket => socket.destroy());
@@ -49,19 +71,30 @@ async function watch(compiled, limits = defaults) {
   const verifying = process.env.COURIER_CHECK_START === "1" && !!process.send;
   try { await once(lock, "listening"); }
   catch (error) {
-    if (!verifying && error.code === "EADDRINUSE") return;
+    if (!verifying && error.code === "EADDRINUSE") {
+      // An explicit second launch can restore a closed icon. The tray's
+      // own mutex keeps an existing icon and its open dialogs intact.
+      let running = false;
+      try { running = JSON.parse(fs.readFileSync(record, "utf8")).state === "running"; } catch {}
+      if (running) startTray(root, log);
+      return;
+    }
     throw error;
   }
   const id = randomUUID();
-  const record = path.join(tmp, "courier-watch.json");
   const stopFile = path.join(tmp, "stop-" + id);
-  const logFile = path.join(tmp, "courier-watch.log");
   const entry = path.join(root, compiled ? "dist/index.js" : "src/index.ts");
   const args = compiled ? [entry] : ["--import", "tsx", entry];
   const service = path.join(root, compiled ? "dist/service.js" : "src/service.ts");
   const upgradeDeadline = verifying ? Date.now() + 35000 : 0;
   let checking = verifying, readySent = false;
   let current, retry, stopped = false, finished = false, failures = 0;
+  let trayPending = true;
+  function ensureTray() {
+    if (!trayPending || checking || stopped || finished) return;
+    trayPending = false;
+    startTray(root, log);
+  }
   function log(line) {
     try {
       if (fs.existsSync(logFile) && fs.statSync(logFile).size > 1024 * 1024)
@@ -99,6 +132,8 @@ async function watch(compiled, limits = defaults) {
   function launch() {
     if (stopped || fs.existsSync(stopFile)) return stop();
     const env = { ...process.env, COURIER_WATCH_WORKER: "1" };
+    // -ServiceOnly belongs to this launch, not to a subsequent upgrade.
+    delete env.COURIER_SERVICE_ONLY;
     if (compiled) env.NODE_ENV = "production";
     if (!checking) delete env.COURIER_CHECK_START;
     let child, port, readyVersion, healthySince, timer, lastBusy = false, misses = 0;
@@ -132,6 +167,7 @@ async function watch(compiled, limits = defaults) {
           state("running");
           const version = /^\d{1,6}\.\d{1,6}\.\d{1,6}$/.test(result.version) ? " version=" + result.version : "";
           log("healthy pid=" + child.pid + " port=" + port + version);
+          ensureTray();
         }
         if (!healthySince || misses) healthySince = Date.now();
         if (Date.now() - healthySince >= limits.stable) failures = 0;
@@ -160,6 +196,7 @@ async function watch(compiled, limits = defaults) {
       if (!restarting && code === 0) return finish(0);
       state("waiting");
       const planned = requested && code === 75;
+      if (planned) trayPending = true;
       const wait = planned ? 200 : limits.backoff[Math.min(failures++, limits.backoff.length - 1)];
       log((planned ? "restart" : "retry") + " in " + wait + "ms");
       retry = setTimeout(launch, wait);
@@ -189,7 +226,12 @@ async function watch(compiled, limits = defaults) {
   if (checking) process.once("disconnect", () => {
     if (finished) return;
     if (!readySent) stop();
-    else checking = false;
+    else {
+      // The updater accepted this version. Don't start a tray for a
+      // candidate still subject to rollback.
+      checking = false;
+      ensureTray();
+    }
   });
   try {
     save("starting");

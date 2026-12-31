@@ -497,7 +497,11 @@ partial class CursorWindow {
         }
         var visibleRows=scope.Where(x=>Has(x,"virtualized-composer-messages-row")).ToList();
         var human=visibleRows.FindLastIndex(x=>Walk(x).Any(n=>Has(n,"composer-human-message")));
-        if(human>=0)f.prompt=ReadPrompt(Walk(visibleRows[human]).First(x=>Has(x,"composer-human-message")));
+        if(human>=0){
+            var message=Walk(visibleRows[human]).First(x=>Has(x,"composer-human-message"));
+            f.prompt=ReadPrompt(message);
+            f.messageKey=Hash(host.target,Id(message));
+        }
         var blocks=new List<string>();
         foreach(var row in visibleRows.Skip(human+1)) {
             var parts=Walk(row).ToList();
@@ -511,7 +515,7 @@ partial class CursorWindow {
         f.context=Hash(host.target,Id(bar),Id(label),f.tab,f.busy,Id(Only(forms)),f.question,f.choices,
             f.selected,f.submit,Id(f.editor),Id(f.halt),tabs.Select(x=>Id(x)).ToArray(),
             f.formKey,f.answers,f.freeformGroups,f.freeform,Id(f.ok));
-        f.stamp=Hash(f.context,f.tabId,f.prompt);
+        f.stamp=Hash(f.context,f.tabId,f.prompt,f.messageKey);
         if(commandHash!=null)TerminalReview(f,bar,commandHash);
         return f;
     }
@@ -612,7 +616,21 @@ partial class CursorWindow {
         RequireKeyboard();
         Require(Focused(h,field) && InputFree(),"输入窗口已变化，未发送。");
         Require(SendInput((uint)input.Length,input,40)==input.Length,"输入未完成，请检查电脑上的草稿。");
-        Thread.Sleep(320);
+        WaitForDraft(field,text,320);
+    }
+    // Allow a delayed/ignored SetValue the full fallback window. An exact
+    // readback must survive another UI cycle before the final Inspect checks.
+    static void WaitForDraft(E editor,string text,int budget) {
+        var expected=Draft(text);
+        bool matched=false;
+        for(int remaining=budget;remaining>0;) {
+            var pause=Math.Min(remaining,remaining==budget?35:matched?50:80);
+            Thread.Sleep(pause);
+            remaining-=pause;
+            bool exact=Draft(Value(editor))==expected;
+            if(exact && matched)return;
+            matched=exact;
+        }
     }
     static bool PrepareKeyboard(Host h,E field,string text,string existing,Func<E> checkEditor) {
         // Only retry before writing. A late SetValue can still complete while
@@ -652,10 +670,7 @@ partial class CursorWindow {
         try { value.SetValue(text); }
         catch(InvalidOperationException) { /* Verify before trying literal input. */ }
         catch(COMException) { /* The provider may already have accepted the value. */ }
-        for(int i=0;i<(interactive?3:10);i++){
-            Thread.Sleep(80);
-            if(i>=2 && Draft(Value(editor)).Length>0)break;
-        }
+        WaitForDraft(editor,text,interactive?240:800);
     }
     // Some Cursor builds focus Lexical on SetValue but discard the value.
     // In a locked session only address Cursor's own focused window. Never
@@ -857,9 +872,11 @@ partial class CursorWindow {
             r.submitAttempted=true;
             Invoke(ready.run);
         }else throw new Fault("当前会话不支持此操作。");
-        Thread.Sleep(180);
+        Thread.Sleep(r.op=="send"?50:180);
         var result=Inspect(h);
-        for(int i=0;i<4 && result.stamp==f.stamp && r.op!="reply";i++){
+        // For send, the caller also checks the native transcript. Don't
+        // block that read waiting for the accessibility tree to catch up.
+        for(int i=0;i<4 && result.stamp==f.stamp && r.op!="reply" && r.op!="send";i++){
             Thread.Sleep(150);
             result=Inspect(h);
         }

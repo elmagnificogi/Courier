@@ -55,9 +55,12 @@ async function test() {
     }
   }
   const procs = [];
-  function launch(check = false) {
+  const windows = process.platform === "win32";
+  const trayCount = () => read("tray-starts").length;
+  function launch(check = false, serviceOnly = false) {
     const p = spawn(process.execPath, ["run.cjs"], {
-      cwd: dir, windowsHide: true, env: { ...process.env, COURIER_CHECK_START: check ? "1" : "0" },
+      cwd: dir, windowsHide: true, env: { ...process.env, COURIER_CHECK_START: check ? "1" : "0",
+        COURIER_SERVICE_ONLY: serviceOnly ? "1" : "0" },
       stdio: ["ignore", "ignore", "inherit", "ipc"]
     });
     procs.push(p);
@@ -70,22 +73,33 @@ async function test() {
   try {
     fs.mkdirSync(file("dist"));
     fs.mkdirSync(file("scripts/windows"), {recursive:true});
-    fs.copyFileSync(path.join(__dirname, "windows/courier-watch.cjs"), file("scripts/windows/courier-watch.cjs"));
+    for (const name of ["courier-watch.cjs", "launch-background.ps1"])
+      fs.copyFileSync(path.join(__dirname, "windows", name), file("scripts/windows/" + name));
     fs.writeFileSync(file("run.cjs"), 'require("./scripts/windows/courier-watch.cjs").watch(true,' +
       '{startup:1400,interval:100,timeout:120,misses:3,stable:60000,backoff:[100,250,600,1200]})');
     fs.writeFileSync(file("dist/index.js"), worker);
+    // A detached tray stub exits immediately, like the user's "exit tray"
+    // command. Health polls must not turn into an unconditional respawn loop.
+    fs.writeFileSync(file("scripts/windows/courier-tray.ps1"), [
+      "param([switch]$TrayOnly)",
+      'if (!$TrayOnly -or ![IO.File]::Exists($env:COURIER_NODE)) { exit 2 }',
+      '[IO.File]::AppendAllText((Join-Path (Get-Location).Path "tray-starts"), "x")'
+    ].join("\r\n"));
     mode("ok");
     const watch = launch();
     await until(() => count() === 2 && log().includes("healthy pid="));
+    if (windows) await until(() => trayCount() === 1);
     const duplicate = launch();
     await until(() => duplicate.exitCode !== null);
     assert.equal(duplicate.exitCode, 0);
+    if (windows) await until(() => trayCount() === 2);
     assert.equal(count(), 2);
     mode("restart");
     await until(() => read("seen") === "ok" && count() === 2 && read("denied") === "1");
     fs.writeFileSync(file("dist/service.js"), "");
     mode("restart");
     await until(() => count() === 3 && log().includes("restart in ") && log().split("healthy pid=").length === 3);
+    if (windows) await until(() => trayCount() === 3);
     mode("once");
     await until(() => count() === 4 && log().includes("health checks failed"));
     mode("busy");
@@ -111,10 +125,28 @@ async function test() {
     const upgrade = launch(true);
     const [ready] = await once(upgrade, "message", {signal: AbortSignal.timeout(9000)});
     assert.equal(ready.ready, "1.0.0");
+    assert.equal(trayCount(), windows ? 3 : 0, "a candidate must not show a tray before acceptance");
     upgrade.disconnect();
+    if (windows) await until(() => trayCount() === 4);
     mode("upgrade");
     await until(() => upgrade.exitCode === 0);
     assert.equal(count(), 7);
+    if (windows) {
+      const preference = file("artifacts/windows/background-only");
+      fs.mkdirSync(path.dirname(preference), { recursive:true });
+      mode("ok");
+      for (const oneShot of [false, true]) {
+        if (!oneShot) fs.writeFileSync(preference, "1");
+        const background = launch(false, oneShot);
+        await until(() => read("tmp/courier-watch.json").includes('"running"'));
+        await delay(500);
+        stop();
+        await until(() => background.exitCode === 0);
+        if (!oneShot) fs.unlinkSync(preference);
+        assert.equal(trayCount(), 4);
+      }
+      console.log("Tray: default, requested restart, upgrade validation, background and service-only passed");
+    }
     console.log("Watch: retry, one instance, restart, hang, busy, crash, startup timeout, stop and upgrade passed");
   } finally {
     for (const p of procs) if (p.exitCode === null && !p.signalCode) p.kill();

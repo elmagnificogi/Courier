@@ -39,6 +39,7 @@ export interface Task {
   failure?: "delivery" | "unconfirmed" | "execution";
   recoveredReceipt?: true;
   submittedAt?: number;
+  confirmedAt?: number;
   previousTurn?: string;
   receiptUntil?: number;
   provisional?: boolean;
@@ -223,7 +224,10 @@ export class MobileStore {
       this.db.prepare("INSERT OR IGNORE INTO task_receipts VALUES(?)").run(task.id);
       const row = this.db.prepare("INSERT OR REPLACE INTO tasks(id,data) VALUES(?,?)").run(task.id, payload);
       this.sync.record(task, Number(row.lastInsertRowid), record);
-      const pruned = this.db.prepare(`DELETE FROM tasks WHERE seq IN (SELECT seq FROM tasks
+      // In-flight receipts cannot increase the completed-history count.
+      // Avoid parsing up to 200 full reply bodies on the critical send path.
+      const active = ["running","queued","tracking","question"].includes(task.status) || task.failure === "unconfirmed";
+      const pruned = active ? [] : this.db.prepare(`DELETE FROM tasks WHERE seq IN (SELECT seq FROM tasks
           WHERE json_extract(data,'$.status') NOT IN ('running','queued','tracking','question')
           AND coalesce(json_extract(data,'$.failure'),'') <> 'unconfirmed'
           ORDER BY seq DESC LIMIT -1 OFFSET 200)

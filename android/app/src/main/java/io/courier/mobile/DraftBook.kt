@@ -95,7 +95,11 @@ class DraftBook(private val app: CourierApp) {
 
     suspend fun persist(id: String, draft: Draft): Boolean {
         put(id, draft)
-        return save().await()
+        // Commit this ticket before network I/O. Other conversations and
+        // favorites keep their normal debounce on the same ordered worker.
+        dirty.remove(id)
+        if (dirty.isEmpty()) handler.removeCallbacks(flush)
+        return commit(mapOf(id to values[id])).await()
     }
 
     fun save(): Deferred<Boolean> {
@@ -103,7 +107,11 @@ class DraftBook(private val app: CourierApp) {
         if (dirty.isEmpty()) return CompletableDeferred(true)
         val changes = dirty.associateWith { values[it] }
         dirty.clear()
-        return app.transferScope.async(io) {
+        return commit(changes)
+    }
+
+    private fun commit(changes: Map<String, Draft?>): Deferred<Boolean> =
+        app.transferScope.async(io) {
             val ok = runCatching {
                 val edit = prefs.edit()
                 for ((id, draft) in changes) {
@@ -122,7 +130,6 @@ class DraftBook(private val app: CourierApp) {
             }
             ok
         }
-    }
 
     fun forget(pin: String) {
         if (!ready) removed.add(pin)

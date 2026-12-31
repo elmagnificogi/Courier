@@ -44,7 +44,7 @@ if (!$existing -or $existing.State -eq "Disabled" -or
     } else { $useLink = $true }
   }
 }
-Set-CourierLauncherTray $launcherTray
+Set-CourierBackgroundOnly ([bool]$BackgroundOnly)
 if ($useLink) {
   Set-CourierStartupLink $startScript
   Write-Host "Courier will start from the current user's Startup folder."

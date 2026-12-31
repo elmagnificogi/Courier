@@ -31,6 +31,7 @@ interface CursorSendOptions extends SendPromptOptions {
 
 interface CursorOrigin {
   view: View;
+  postClick: CursorFrame;
   tab: string;
   transcript: Transcript | undefined;
   messageKey: string | undefined;
@@ -506,7 +507,7 @@ export class NativeCursor {
           stopped && last && start-last.at < 600000 ? stopped : undefined);
       }
       this.tracking=tracking;
-      return { view:v, tab:identity, transcript:turn, messageKey:f.messageKey,
+      return { view:v, postClick:sent, tab:identity, transcript:turn, messageKey:f.messageKey,
         recordId:turn && this.agentRow?.tab === identity ? this.agentRow.row.id : undefined,
         firstChat:firstEditor ? { editor:firstEditor, receipt:same(sent.prompt,prompt) ? sent.messageKey : undefined } : undefined };
     });
@@ -556,15 +557,23 @@ export class NativeCursor {
       if (Date.now()-emptySince >= replyGraceMs)
         return {text:missingReply("Cursor", endedSeen),metadata:{turnId:id,status:"interrupted",noReply:endedSeen || !id}};
     };
+    // 'send' already inspected the window after Invoke. Run this frame through
+    // exactly the same tab, transcript and receipt checks as subsequent reads.
+    let postClick: CursorFrame | undefined = origin.postClick;
+    const probes = [80, 160, 320, 640];
     while(!this.closed) {
-      try {
-        await delay(1000,undefined,{signal});
-      } catch (error) {
-        if (!signal.aborted) throw error;
+      const initial=postClick;
+      postClick=undefined;
+      if (!initial) {
+        try {
+          await delay(seen ? 1000 : probes.shift() ?? 1000,undefined,{signal});
+        } catch (error) {
+          if (!signal.aborted) throw error;
+        }
       }
       if (signal.aborted || this.closed) break;
       if (this.pending) continue;
-      const frame=await this.inspect();
+      const frame=initial ?? await this.inspect();
       const {view,turn}=await this.snapshot(frame);
       // Stop can restore the previous prompt while a read is still in flight.
       // Let the control finish before deciding that the user switched chats.
@@ -604,6 +613,9 @@ export class NativeCursor {
       if (tab && tab!==pinnedTab) {
         // Only the initial empty-to-first-tab transition may change identity.
         // An existing tab switch, even to another identical prompt, ends tracking.
+        // The new tab can appear a frame before its first message row.
+        if (first && !first.receipt && frame.tabs.length===1 && frame.tabs[0]?.selected &&
+            frame.editorKey===first.editor && !frame.messageKey && !frame.prompt && Date.now()-start<14000) continue;
         if (!first || frame.tabs.length!==1 || !frame.tabs[0]?.selected || !frame.messageKey ||
             view.readOnly || !same(view.prompt,prompt) ||
             (first.receipt ? frame.messageKey!==first.receipt : frame.editorKey!==first.editor)) break;
@@ -625,10 +637,12 @@ export class NativeCursor {
       if (turnId && turn?.turnId && turnId!==turn.turnId) break;
       const oldTurn = !!turn?.turnId && turn.turnId===origin.transcript?.turnId;
       const matches=tab===pinnedTab && !view.readOnly && !oldTurn && same(view.prompt,prompt);
-      const newMessage=!!frame.messageKey && frame.messageKey!==origin.messageKey;
+      const newMessage=!!frame.prompt && !!frame.messageKey && frame.messageKey!==origin.messageKey;
       const newTurn=!!turn?.turnId && (turn.at>=start || (!!recordId && !!origin.transcript && !oldTurn));
-      if(!seen && matches && (newMessage || newTurn || !same(view.prompt,before.prompt) ||
-          (!frame.messageKey && !!view.text && view.text!==before.text))) seen=true;
+      // An old answer can still grow while the same prompt is being sent.
+      // Neither a busy flag nor changed assistant text identifies a new message.
+      const changedRow=!!frame.prompt && !same(frame.prompt,before.prompt);
+      if(!seen && matches && (newMessage || newTurn || changedRow)) seen=true;
       if(!seen) {
         if(Date.now()-start>14000)throw new Error("尚未确认 Cursor 已接收，请先在电脑检查，避免重复发送。");
         continue;
@@ -669,6 +683,8 @@ export class NativeCursor {
         await progress(view.text,hasBody);
       }
       if (view.busy || view.question) {stable=0;emptySince=undefined;continue;}
+      // Keep the existing settling window for UIA-only answers.
+      if (initial && !turn?.ended && !turn?.failed && !turn?.stopped) continue;
       const result=finish(turn);
       if (result) return result;
     }

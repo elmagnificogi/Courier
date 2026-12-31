@@ -177,9 +177,35 @@ export class CodexRpc {
   // A writer can hold Codex's exclusive lock even after turn/completed.
   // Keep history/queue polling on the long-lived connection, and give each
   // submitted turn its own stdio process. Never terminate the user's desktop.
-  openWriter() { return new CodexRpc(this.exe); }
+  // One unbound process per shared reader. Only initialize stdio here:
+  // no thread, project, prompt or writer lock until send revalidates the view.
+  private spare?: { rpc: CodexRpc; expiry: NodeJS.Timeout };
+  prepareWriter() {
+    if (!this.child || this.spare) return;
+    const rpc = new CodexRpc(this.exe);
+    const discard = () => {
+      if (this.spare?.rpc === rpc) this.takeSpare()?.close();
+    };
+    this.spare = { rpc, expiry: setTimeout(discard, 45000).unref() };
+    rpc.onExit = discard;
+    try {
+      rpc.ready = rpc.start();
+      void rpc.ready.catch(discard);
+    } catch { discard(); }
+  }
 
-  close() { this.shared.close(); this.child?.kill(); }
+  private takeSpare() {
+    const spare = this.spare;
+    if (!spare) return;
+    delete this.spare;
+    clearTimeout(spare.expiry);
+    delete spare.rpc.onExit;
+    return spare.rpc;
+  }
+
+  openWriter() { return this.takeSpare() ?? new CodexRpc(this.exe); }
+
+  close() { this.takeSpare()?.close(); this.shared.close(); this.child?.kill(); }
 
   async finishWriter() {
     const child = this.child;
@@ -587,16 +613,15 @@ export class LocalCodex {
     }
   }
 
-  async follow(task: Task): Promise<Task | undefined> {
-    if (!task.queue) return;
+  async follow(task: Task, onMatched?: (id: string) => void): Promise<Task | undefined> {
+    const queue = task.queue;
+    if (!queue) return;
     // Elapsed time is never evidence of completion.
-    return this.pollTask(task, task.queue);
-  }
-
-  private async pollTask(task: Task, queue: NonNullable<Task["queue"]>): Promise<Task | undefined> {
     const version = this.readVersion;
     let head: Turn | undefined;
     let turn = await this.queuedTurn(task.session, queue, latest => { head = latest; });
+    // Pin the verified match before potentially slow approval/history lookups.
+    if (!queue.turn && turn?.id && unfinished(turn)) onMatched?.(turn.id);
     const approval = !!turn && turn.id === head?.id && await this.approvalForHead(task.session, turn);
     if (turn && emptyCompletion(turn)) {
       // The phone can be reading a different session or have just reconnected.
@@ -783,6 +808,8 @@ export class LocalCodex {
     if (this.busy || this.forms.busy) throw new Error("此会话正在执行。");
     this.busy = true;
     try {
+      options.signal?.throwIfAborted();
+      this.rpc.prepareWriter?.();
       const before = await this.view(true);
       if (before.busy || before.question || before.revision !== revision) throw new Error("会话已更新，请重新确认。");
       options.signal?.throwIfAborted();
@@ -803,6 +830,10 @@ export class LocalCodex {
           : await writer.call<{thread: Thread}>("thread/start", { cwd }));
       } catch (error) {
         if (!(error instanceof ActiveWriterError) || !previous) throw error;
+        // Resume was refused: this process never owned the thread. Let it
+        // exit in parallel, without delaying the real CLI queue receipt.
+        this.writer = undefined;
+        void writer.finishWriter().catch(() => writer.close());
         if ((await this.view(true)).revision !== revision) throw new Error("会话已更新，请核对后再发送。");
         options.signal?.throwIfAborted();
         options.onSubmitting?.();
@@ -826,7 +857,7 @@ export class LocalCodex {
       delete this.active.projectKey;
       onSelected?.(thread.id, this.active.title);
       this.turnId = "";
-      this.onView?.(this.activeView());
+      // Publish only after turn/start returns our turn ID.
       const entries = new Map<string, string>();
       const phases = new Map<string, Item>();
       const cards = new Set<string>();

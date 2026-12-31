@@ -43,6 +43,20 @@ class OutgoingTest {
         assertEquals(Draft("旧草稿", "r1"), Draft.decode("""{"text":"旧草稿","revision":"r1"}"""))
     }
 
+    @Test fun waitingForTheClientRequiresAnActualPcEvent() {
+        assertEquals("发送中", draft.deliveryLabel(true))
+        assertEquals("电脑已收", draft.receiptLabel(pc))
+        assertEquals("等待 Codex 确认", draft.receiptLabel(pc.copy(tasks = listOf(task))))
+        assertEquals("等待 Cursor 确认", task.copy(target = "cursor:uia-1").receiptLabel())
+        val queue = task.copy(status = "queued")
+        assertEquals(queue.statusLabel, draft.receiptLabel(pc.copy(tasks = listOf(queue))))
+        assertEquals("电脑已收", draft.receiptLabel(pc.copy(tasks = listOf(task.copy(id = "other")))))
+        assertEquals("执行中", task.copy(status = "tracking", turnId = "two").receiptLabel())
+        val provisional = old.copy(revision = "r2", busy = true, turnId = "", text = "")
+        assertFalse(draft.inTranscript(provisional, emptyList()))
+        assertFalse(draft.copy(previousTurn = "").inTranscript(provisional, emptyList()))
+    }
+
     @Test fun retriesRequireTheOriginalLiveConversation() {
         val failed = draft.copy(retry = true, rejected = true)
         assertTrue(failed.canRetry(pc, old))

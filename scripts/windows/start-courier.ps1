@@ -3,21 +3,11 @@ $ErrorActionPreference = "Continue"
 $root = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 Set-Location $root
 
-# A protected login task may still point at the checkout. Only delegate to
-# the sibling installation that explicitly shares this checkout's data.
-if ((Test-Path -LiteralPath (Join-Path $root ".git")) -and
-    (Test-Path -LiteralPath (Join-Path $root "artifacts\windows\start-desktop-release") -PathType Leaf)) {
-  $desktop = Join-Path (Split-Path $root -Parent) "Courier-Desktop"
-  $data = Get-Item -LiteralPath (Join-Path $desktop "artifacts") -Force -ErrorAction SilentlyContinue
-  $launcher = Join-Path $desktop "scripts\windows\start-courier.ps1"
-  if ($desktop -ne $root -and $data.LinkType -eq "Junction" -and
-      @($data.Target) -contains (Join-Path $root "artifacts") -and
-      !(Test-Path -LiteralPath (Join-Path $desktop ".git")) -and
-      (Test-Path -LiteralPath (Join-Path $desktop "dist\index.js") -PathType Leaf) -and
-      (Test-Path -LiteralPath $launcher -PathType Leaf)) {
-    & $launcher -ServiceOnly:$ServiceOnly
-    exit $LASTEXITCODE
-  }
+. (Join-Path $PSScriptRoot "autostart-common.ps1")
+$launcher = Get-CourierDesktopScript $root "start-courier.ps1"
+if ($launcher) {
+  & $launcher -ServiceOnly:$ServiceOnly
+  exit $LASTEXITCODE
 }
 
 $tmp = Join-Path $root "tmp"
@@ -184,13 +174,6 @@ function Read-Port([string]$filePath, [int]$fallback) {
   return $fallback
 }
 
-# A protected login task can still use this launcher's local tray preference.
-if (!$ServiceOnly -and (Test-Path -LiteralPath (Join-Path $root "artifacts\windows\start-with-tray") -PathType Leaf)) {
-  $trayScript = Join-Path $PSScriptRoot "courier-tray.ps1"
-  $trayArgs = '-NoProfile -STA -WindowStyle Hidden -ExecutionPolicy Bypass -File "' + $trayScript + '" -TrayOnly'
-  Start-Process -FilePath "powershell.exe" -WindowStyle Hidden -WorkingDirectory $root -ArgumentList $trayArgs
-}
-
 $envFile = Resolve-EnvFile $root
 if ($envFile) {
   $env:DOTENV_CONFIG_PATH = $envFile
@@ -200,7 +183,15 @@ $port = Read-Port $envFile 8787
 if ($env:PORT) { $port = [int]$env:PORT }
 $listening = Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue
 if ($listening) {
-  Write-Host ("Courier is already listening on port {0}. Run stop-courier.ps1 before starting again." -f $port)
+  # A second launch can restore a closed tray without starting a second
+  # service. A listening port alone does not identify this installation.
+  . (Join-Path $PSScriptRoot "watch-control.ps1")
+  $running = Get-CourierWatch
+  if (!$ServiceOnly -and $running) {
+    & (Join-Path $PSScriptRoot "launch-background.ps1") -TrayOnly
+  }
+  if ($running) { Write-Host ("Courier is already running on port {0}." -f $port) }
+  else { Write-Warning ("Port {0} is in use by another process." -f $port) }
   exit 0
 }
 
@@ -241,6 +232,7 @@ $psi.WorkingDirectory = $root
 $psi.UseShellExecute = $false
 $psi.RedirectStandardError = $true
 $psi.CreateNoWindow = $true
+if ($ServiceOnly) { $psi.EnvironmentVariables["COURIER_SERVICE_ONLY"] = "1" }
 $psi.StandardErrorEncoding = $utf8
 
 $proc = New-Object System.Diagnostics.Process

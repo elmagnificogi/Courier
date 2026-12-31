@@ -784,7 +784,7 @@ fun Conversation(app: CourierApp, pc: Pc, target: String, back: () -> Unit, tick
                         ?: currentTask?.takeIf { it.prompt.trim() == prompt.trim() }?.startedAt ?: 0
                     Box(Modifier.fillMaxWidth().readingMark(turn?.turnId.orEmpty().ifBlank { currentTask?.id.orEmpty() })) {
                         val sending = currentTask?.status == "sending" && live
-                        OutgoingMessage(prompt, at, if (sending) "发送中" else "", spinning = sending)
+                        OutgoingMessage(prompt, at, if (sending) currentTask.receiptLabel() else "", spinning = sending)
                     }
                 }
                 val localBubble: @Composable (Draft) -> Unit = { message ->
@@ -891,7 +891,7 @@ fun Conversation(app: CourierApp, pc: Pc, target: String, back: () -> Unit, tick
                     } else if (arriving != null && failedSend == null) {
                         val status = when {
                             !live -> ""
-                            arriving.status == "sending" -> "发送中"
+                            arriving.status == "sending" -> arriving.receiptLabel()
                             arriving.status == "queued" -> arriving.statusLabel
                             else -> "等待回复"
                         }

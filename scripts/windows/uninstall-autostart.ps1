@@ -2,7 +2,7 @@ $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot "autostart-common.ps1")
 $existing = Get-CourierLoginTask
 Set-CourierStartupLink
-Set-CourierLauncherTray $false
+Set-CourierBackgroundOnly $false
 if ($existing) {
   Unregister-ScheduledTask -TaskName "Courier" -TaskPath "\" -Confirm:$false -ErrorAction Stop
 }

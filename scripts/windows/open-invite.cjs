@@ -28,10 +28,10 @@ async function main() {
   console.log("绑定成功。已启用这台电脑独立的中转线路。");
   if (process.platform === "win32") {
     const child = spawn(resolve(process.env.SystemRoot, "System32/WindowsPowerShell/v1.0/powershell.exe"),
-      ["-NoProfile","-WindowStyle","Hidden","-ExecutionPolicy","Bypass","-File",resolve(__dirname,"start-courier.ps1")],
-      {windowsHide:true,detached:true,stdio:"ignore"});
+      ["-NoProfile","-WindowStyle","Hidden","-ExecutionPolicy","Bypass","-File",resolve(__dirname,"launch-background.ps1")],
+      {windowsHide:true,stdio:"ignore"});
     child.on("error", () => console.error("请手动启动 Courier 服务。"));
-    child.unref();
+    child.once("exit", code => { if (code) console.error("请手动启动 Courier 服务。"); });
   } else console.log("请保持 Courier 服务运行。");
 }
 main().catch(error => {

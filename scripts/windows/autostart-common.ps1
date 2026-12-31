@@ -6,13 +6,31 @@ function Get-CourierLoginMode([string]$executable, [string]$arguments) {
     if ($arguments -match ('(?i)(?:^|\s)-File\s+"' + [regex]::Escape($script) + '"\s*$')) { return $file }
   }
 }
-function Set-CourierLauncherTray([bool]$enabled, [string]$project = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path) {
+function Set-CourierBackgroundOnly([bool]$enabled, [string]$project = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path) {
   $dir = Join-Path $project "artifacts\windows"
-  $flag = Join-Path $dir "start-with-tray"
+  $flag = Join-Path $dir "background-only"
   if ($enabled) {
     [void][IO.Directory]::CreateDirectory($dir)
     [IO.File]::WriteAllText($flag, "1")
   } elseif (Test-Path -LiteralPath $flag -PathType Leaf) { Remove-Item -LiteralPath $flag -ErrorAction Stop }
+  # Older protected logon tasks needed an opt-in file. Default is now on.
+  $legacy = Join-Path $dir "start-with-tray"
+  if (Test-Path -LiteralPath $legacy -PathType Leaf) { Remove-Item -LiteralPath $legacy -ErrorAction Stop }
+}
+# A protected login task may point at the checkout while the installed
+# desktop release runs the service. Both entry points need the same root
+# for version checks, control files and the per-installation tray mutex.
+function Get-CourierDesktopScript([string]$project, [ValidateSet("courier-tray.ps1", "start-courier.ps1")][string]$name) {
+  if (!(Test-Path -LiteralPath (Join-Path $project ".git")) -or
+      !(Test-Path -LiteralPath (Join-Path $project "artifacts\windows\start-desktop-release") -PathType Leaf)) { return }
+  $desktop = Join-Path (Split-Path $project -Parent) "Courier-Desktop"
+  $data = Get-Item -LiteralPath (Join-Path $desktop "artifacts") -Force -ErrorAction SilentlyContinue
+  $launcher = Join-Path $desktop ("scripts\windows\" + $name)
+  if ($desktop -ne $project -and $data.LinkType -eq "Junction" -and
+      @($data.Target) -contains (Join-Path $project "artifacts") -and
+      !(Test-Path -LiteralPath (Join-Path $desktop ".git")) -and
+      (Test-Path -LiteralPath (Join-Path $desktop "dist\index.js") -PathType Leaf) -and
+      (Test-Path -LiteralPath $launcher -PathType Leaf)) { return $launcher }
 }
 function Get-CourierLoginTask {
   $task = Get-ScheduledTask -TaskName "Courier" -TaskPath "\" -ErrorAction SilentlyContinue

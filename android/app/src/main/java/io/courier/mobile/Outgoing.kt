@@ -11,7 +11,12 @@ internal fun Draft.inTranscript(turn: Turn, additions: List<String>): Boolean {
     if (steer) return previousTurn.isNotBlank() && previousTurn == turn.turnId &&
         additions.drop(steerCount).any { it.trim() == text.trim() }
     if (turn.prompt.trim() != text.trim()) return false
+    // Codex always assigns a turn ID. A provisional view from an older PC
+    // must not replace the outgoing bubble while turn/start is pending.
+    if (turn.target == "codex:local" && turn.turnId.isBlank()) return false
     if (previousTurn.isNotBlank() && turn.turnId.isNotBlank()) return previousTurn != turn.turnId
+    // Cursor UIA may never supply IDs. This only switches the visible bubble,
+    // which continues to show the PC task's pending status until confirmed.
     return turn.revision != revision && (turn.busy || turn.turnId.isNotBlank() || turn.text.isNotBlank())
 }
 
@@ -52,11 +57,25 @@ internal fun Draft.deliveryLabel(online: Boolean) = when {
     else -> "未确认接收"
 }
 
+// Only an actual task event from Courier can move the bubble past local send.
+internal fun Task.receiptLabel(): String = when {
+    status != "sending" -> statusLabel
+    target.startsWith("cursor:") -> "等待 Cursor 确认"
+    target.startsWith("codex:") -> "等待 Codex 确认"
+    else -> "等待接收确认"
+}
+
+internal fun Draft.receiptLabel(pc: Pc): String {
+    if (steer) return "已追加"
+    val record = pc.tasks.firstOrNull { it.id == ticket } ?: return "电脑已收"
+    return record.receiptLabel()
+}
+
 @Composable
 internal fun LocalMessage(message: Draft, pc: Pc, turn: Turn?, accepted: Boolean,
                           retry: () -> Unit, restore: () -> Unit) {
     val sending = !accepted && !message.retry && pc.online
-    val status = if (accepted) "已接收" else message.deliveryLabel(pc.online)
+    val status = if (accepted) message.receiptLabel(pc) else message.deliveryLabel(pc.online)
     if (sending || accepted) OutgoingMessage(message.text.trim(), message.sentAt, status, sending)
     else OutgoingMessage(message.text.trim(), message.sentAt, status) {
         Row {

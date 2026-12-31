@@ -1,8 +1,16 @@
 ﻿param([switch]$SelfTest, [switch]$TrayOnly)
 $ErrorActionPreference = "Stop"
+# A scheduled task in session 0 has no notification area. Don't keep an
+# invisible companion running there or claim a desktop user's tray.
+if ($TrayOnly -and (-not [Environment]::UserInteractive -or (Get-Process -Id $PID).SessionId -eq 0)) { return }
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 [System.Windows.Forms.Application]::EnableVisualStyles()
 $root = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
+if (!$SelfTest -and !$TrayOnly) {
+  . (Join-Path $PSScriptRoot "autostart-common.ps1")
+  $installedTray = Get-CourierDesktopScript $root "courier-tray.ps1"
+  if ($installedTray) { & $installedTray; return }
+}
 Set-Location -LiteralPath $root
 . (Join-Path $PSScriptRoot "watch-control.ps1")
 . (Join-Path $PSScriptRoot "tray-state.ps1")

@@ -234,6 +234,9 @@ export async function serveMobile(store: MobileStore, host: string, port: number
     if (project) view = { ...view, workspace: "cursor:" + sha(project) };
     // Older phones render the active Cursor view instead of the waiting task.
     const pending = running.get(scopeOf(view.target, view.session));
+    // A concurrent refresh can see the writer between resume and turn/start.
+    // Keep the original view until we have an actual receipt for this turn.
+    if (view.target === "codex:local" && pending?.awaitingReceipt && view.busy && !view.turnId) return;
     if (project && view.turnId && !view.question && !view.readOnly && !view.minimized) {
       const recovered = [...cursorWatch.values()].find(t => t.status === "question" &&
         t.target === view.target && t.session === view.session && t.turnId === view.turnId);
@@ -273,6 +276,10 @@ export async function serveMobile(store: MobileStore, host: string, port: number
     if (!force && JSON.stringify(old) === JSON.stringify(view)) return;
     b.views.set(view.target, view);
     toDevice(pin, viewMessage(view));
+    if (view.target === "codex:local" && !view.readOnly && !view.busy && !view.question &&
+        !view.questionHidden && (view.session || view.projectKey) &&
+        (!old || old.session !== view.session || old.projectKey !== view.projectKey || old.busy))
+      b.codex?.rpc.prepareWriter?.();
     if ((view.cursorApproval || view.codexApproval) && old?.revision !== view.revision &&
         [...clients].some(([socket, owner]) => owner === pin && allowed(socket) && socket.readyState === WebSocket.OPEN))
       logger.info((view.codexApproval ? "Codex" : "Cursor") + " approval notice sent to paired mobile connection");
@@ -494,8 +501,18 @@ export async function serveMobile(store: MobileStore, host: string, port: number
     }
     if (!preserveTime) task.at = Date.now();
     if (task.provisional || task.failure === "unconfirmed") recoverUntil = Date.now()+60000;
+    // Only the first verified client receipt, never the phone's enqueue
+    // request, a replay, or a local "sending" event. No message data in logs.
+    const client = task.target === "codex:local" ? "Codex" : native.has(task.target) ? "Cursor" : undefined;
+    const confirmed = client && !preserveTime && !task.confirmedAt && task.submittedAt &&
+      task.awaitingReceipt === false && (task.status === "running" || task.status === "question" ||
+        (task.turnId && (task.status === "tracking" || task.status === "done")));
+    if (confirmed) task.confirmedAt = task.at;
     const seq = store.save(task, native.get(task.target)?.binding?.(task));
     broadcast({ type: "task", seq, task: { ...task, queue: undefined } });
+    if (confirmed && task.startedAt && task.submittedAt) logger.info({ client,
+      prepareMs: task.submittedAt - task.startedAt, receiptMs: task.at - task.submittedAt,
+      totalMs: Date.now() - task.startedAt }, "手机消息已获客户端确认");
   };
   const resolveQuestions = (target: string, session: string, turnId?: string) => {
     for (const prior of store.pendingQuestions(target, session)) {
@@ -504,13 +521,30 @@ export async function serveMobile(store: MobileStore, host: string, port: number
     }
   };
   // Follow desktop-owned tasks independently of the phone's selected conversation.
-  function follow(task: Task) {
+  function follow(task: Task, fresh = false) {
     if (!local || !task.queue || closed) return;
     const scope = scopeOf(task.target,task.session);
     queued.set(scope, task);
+    // Only accelerate the first match after a successful enqueue. Restored
+    // queues and long-running turns keep the normal background cadence.
+    const probes = fresh && !task.queue.turn ? [0, 150, 350, 700, 1200] : [];
+    const selected = (b: Browser) => b.codex?.selectedSession === task.session;
+    const refreshSelected = () => {
+      for (const [pin, b] of browsers) if (selected(b))
+        void refreshDevice(pin, b, task.target, true).catch(() => undefined);
+    };
     const check = async () => {
       if (closed || queued.get(scope) !== task) return;
-      const next = await local.follow(task).catch(() => {
+      const next = await local.follow(task, id => {
+        if (closed || queued.get(scope) !== task || !task.queue || task.queue.turn) return;
+        task.turnId = id;
+        task.queue.turn = id;
+        task.status = "tracking";
+        task.awaitingReceipt = false;
+        task.text = awaitingReply("Codex");
+        save(task);
+        refreshSelected();
+      }).catch(() => {
         // Keep the pinned ID and retry. A transient reader failure cannot
         // authorize submitting the next draft.
         return undefined;
@@ -529,11 +563,14 @@ export async function serveMobile(store: MobileStore, host: string, port: number
           reservations.delete(task.session);
         }
         follow(next);
+        if (!next.queue || task.status !== next.status) refreshSelected();
       } else {
-        setTimeout(check, local.selectedSession === task.session && clients.size ? 1500 : 3000).unref();
+        const probe = !task.queue?.turn ? probes.shift() : undefined;
+        const visible = clients.size && [...browsers.values()].some(selected);
+        setTimeout(check, probe ?? (visible ? 1500 : 3000)).unref();
       }
     };
-    setTimeout(check, 1500).unref();
+    setTimeout(check, probes.shift() ?? 1500).unref();
   }
   const controls = new Set<string>();
   async function dispatch(socket: WebSocket, pin: string, msg: z.infer<typeof command>) {
@@ -1045,8 +1082,10 @@ export async function serveMobile(store: MobileStore, host: string, port: number
           onProgress: event => {
             const step = flow.progress(event);
             if (!step || closed || task.cursorApproval || task.codexApproval) return;
+            const status = task.liveForm ? "question" : step.status;
+            if (!task.awaitingReceipt && task.text === step.text && task.status === status) return;
             task.text = step.text;
-            task.status = task.liveForm ? "question" : step.status;
+            task.status = status;
             task.awaitingReceipt = false;
             save(task);
           }
@@ -1064,6 +1103,7 @@ export async function serveMobile(store: MobileStore, host: string, port: number
             }
             writers.set(session, agent);
           }
+          if (task.session === session && task.title === title) return;
           running.delete(scope);
           scope = scopeOf(target, session);
           running.set(scope, task);
@@ -1117,7 +1157,7 @@ export async function serveMobile(store: MobileStore, host: string, port: number
         save(task);
         if (release) reservations.set(task.session, release);
         release = undefined;
-        follow(task);
+        follow(task, true);
       } else if (task.status === "interrupted" && !replyTimedOut && !monitor?.signal.aborted && task.turnId && task.cursorProject) {
         task.status = "tracking";
         save(task);
@@ -1155,7 +1195,16 @@ export async function serveMobile(store: MobileStore, host: string, port: number
     if (!view.turnId) {
       // A UIA-only frame can expose a message element without a transcript ID.
       // onView is called after the adapter verified the new row and pinned tab.
-      if (!task.turnId && native.has(view.target)) task.revision = view.revision;
+      if (!task.turnId && native.has(view.target)) {
+        task.revision = view.revision;
+        if (task.awaitingReceipt) {
+          task.awaitingReceipt = false;
+          task.liveForm = !!view.question;
+          task.status = view.question ? "question" : "running";
+          task.text = view.question || view.text || awaitingReply("Cursor");
+          save(task);
+        }
+      }
       return;
     }
     const waiting = !!view.question || !!view.codexApproval || !!view.cursorApproval;

@@ -13,7 +13,7 @@ function Restart-LegacyCourierTray {
   $pattern = '^(?:"[^"]+"|\S+)\s+-NoProfile\s+-STA\s+-WindowStyle\s+Hidden\s+-ExecutionPolicy\s+Bypass\s+-File\s+"' +
       [regex]::Escape($scriptPath) + '"(?:\s+-TrayOnly)?\s*$'
   $trays = @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe' AND SessionId=$session" |
-    Where-Object { $_.CommandLine -match $pattern })
+    Where-Object { $_.CreationDate -lt $updateStarted -and $_.CommandLine -match $pattern })
   if ($trays.Count -eq 0) { return }
   if ($trays.Count -ne 1 -or (Invoke-CimMethod -InputObject $trays[0] -MethodName GetOwnerSid).Sid -ne
       [Security.Principal.WindowsIdentity]::GetCurrent().User.Value) { throw "无法核对托盘进程。" }
@@ -97,6 +97,7 @@ foreach ($file in @(".env",".env.cursor",".env.codex",".env.windsurf",".env.vsco
   if (Test-Path -LiteralPath $file) { $env:DOTENV_CONFIG_PATH = Join-Path $root $file; break }
 }
 $env:COURIER_LOG_FILE = Join-Path $root "tmp\courier-autostart.log"
+$updateStarted = Get-Date
 & $node (Join-Path $PSScriptRoot "offline-update.cjs") $root $watch.id
 if ($LASTEXITCODE) { exit $LASTEXITCODE }
 if ($legacyTray) {

@@ -9,6 +9,7 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { testTray } from "./tray";
 import { testSessionSync } from "./sessionSync";
 import { testAgentsPhone } from "./agentsHistory";
+import { testMobileReceipts } from "./mobileReceipts";
 import { WebSocket } from "ws";
 import { MobileStore, sha, Task } from "../mobile/store";
 import { serveMobile } from "../mobile/server";
@@ -23,6 +24,7 @@ import { MobileFiles, FileTransfers, sharedImage, taskFiles } from "../mobile/fi
 
 export async function testMobileFlow(root: string, pin: string, tls: { ca: string; key: string; cert: string; servername: string }) {
   testSessionSync(root);
+  await testMobileReceipts(root,pin,tls);
   await testAgentsPhone(root,pin,tls);
   const reset = Math.floor(Date.now() / 1000) + 3600;
   const limits = { primary: { usedPercent: 33, windowDurationMins: 10080, resetsAt: reset }, secondary: null };

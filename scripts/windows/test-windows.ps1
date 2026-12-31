@@ -15,11 +15,14 @@ try {
   }
   try { & $install -Preview -Tray -BackgroundOnly; throw "Conflict accepted" }
   catch { if ($_.Exception.Message -notmatch "Choose either") { throw } }
-  Set-CourierLauncherTray $true $dir
-  $flag = Join-Path $dir "artifacts\windows\start-with-tray"
-  if (!(Test-Path -LiteralPath $flag)) { throw "Launcher preference missing" }
-  Set-CourierLauncherTray $false $dir
-  if (Test-Path -LiteralPath $flag) { throw "Stale launcher preference" }
+  $flag = Join-Path $dir "artifacts\windows\background-only"
+  $oldFlag = Join-Path $dir "artifacts\windows\start-with-tray"
+  [void][IO.Directory]::CreateDirectory((Split-Path $flag -Parent))
+  [IO.File]::WriteAllText($oldFlag, "1")
+  Set-CourierBackgroundOnly $true $dir
+  if (!(Test-Path -LiteralPath $flag) -or (Test-Path -LiteralPath $oldFlag)) { throw "Background mode not saved" }
+  Set-CourierBackgroundOnly $false $dir
+  if (Test-Path -LiteralPath $flag) { throw "Default mode must not require a flag" }
   [IO.Directory]::Delete((Join-Path $dir "artifacts\windows"))
   [IO.Directory]::Delete((Join-Path $dir "artifacts"))
   $trayFile = Join-Path $PSScriptRoot "courier-tray.ps1"
