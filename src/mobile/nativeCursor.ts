@@ -60,6 +60,7 @@ export class NativeCursor {
     previousRow:string | undefined; accepted?:string };
   private closed = false;
   private formState = "";
+  private hookView?: { session:string; revision:string; hooks:CursorHooks };
   private ongoing: Promise<CursorFrame> | undefined;
   constructor(readonly info:WindowInfo, private readonly call:CursorCall, history?:CursorHistory,
     private readonly lastTask?:()=>Task | undefined,
@@ -246,6 +247,16 @@ export class NativeCursor {
       if(f.freeformGroups){
         view.freeformGroups=f.freeformGroups;
         if(f.freeformGroup && f.freeform)view.freeformGroup=f.freeformGroup;
+      }
+    }
+    if (!question && !staleUI && !turn?.ended && !f.reviewKey && !f.formState) {
+      if (f.thinking && f.busy) view.agentPhase="thinking";
+      // A periodic refresh can interleave with the send watcher. Only reuse
+      // an observed hook on the exact same verified window and chat row.
+      else if (this.hookView?.session===session && this.hookView.revision===revision) {
+        if (this.hookView.hooks.active) view.busy=true;
+        const phase=this.hookView.hooks.displayPhase;
+        if (phase) view.agentPhase=phase;
       }
     }
     // Only structural counts and fixed parser states, never questions or answers.
@@ -543,6 +554,7 @@ export class NativeCursor {
       const signal = options.signal ? AbortSignal.any([options.signal, tracking.signal]) : tracking.signal;
       return await this.followCursor(signal,start,before,clean(prompt),options,hooks,onSelected);
     } finally {
+      delete this.hookView;
       hooks?.close();
       // Keep only a proven turn while UIA catches up after a fast disk receipt.
       if (!this.expected?.accepted) delete this.expected;
@@ -750,7 +762,15 @@ export class NativeCursor {
           lastProgress=Date.now();
           logger.info({phase:hooks.phase,elapsedMs:lastProgress-start},"Cursor Agents Hook 已匹配");
         }
-        if (hooks.active && !turn?.ended) view.busy=true;
+        this.hookView={session:view.session,revision:view.revision,hooks};
+        if (hooks.active && !turn?.ended) {
+          view.busy=true;
+          if (!view.question && !view.cursorApproval && view.agentPhase!=="thinking") {
+            const next=hooks.displayPhase;
+            if (next) view.agentPhase=next;
+            else delete view.agentPhase;
+          }
+        }
       }
       // A terminal approval can stay open for minutes without the composer
       // reporting busy. Don't mistake a stable frame for a final answer.

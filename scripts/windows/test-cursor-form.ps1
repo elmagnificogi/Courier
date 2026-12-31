@@ -129,6 +129,11 @@ public static class CursorFormTest {
     static void Check(bool ok,string message) { if(!ok)throw new Exception(message); }
     public static void Run() {
         TestSubmit();
+        Check(ThinkingStatus(new E("composer-thinking", Text("\u6b63\u5728\u601d\u8003\u2026"))),"Chinese thinking state");
+        Check(ThinkingStatus(new E("agent-status"){Name="Thinking..."}),"English thinking state");
+        Check(!ThinkingStatus(new E("composer-thinking", Text("Thought for 8s"))),"Past thinking must not be active");
+        Check(!ThinkingStatus(new E("ui-markdown__paragraph", Text("Thinking..."))),"Ordinary reply is not a status");
+        Check(!ThinkingStatus(new E("composer-thinking"){Name="Thinking",IsOffscreen=true}),"Hidden state");
         var usage=new E("transition-colors duration-100 hover:text-[var(--cursor-text-primary)]", Text("Auto: 21% used"));
         var rows=new List<E>{Text("99% used"),new E("composer-context-usage-indicator",Text("80% used")),usage};
         Check(UsageLabel(rows)=="Auto: 21% used","Expected only the usage status bar");

@@ -222,6 +222,18 @@ export class CodexRpc {
   }
 }
 
+// A live status is independent of the transcript. In particular, never
+// collect reasoning content or use it to decide whether an answer arrived.
+function itemPhase(type: string): View["agentPhase"] {
+  switch (type) {
+    case "reasoning": return "thinking";
+    case "agentMessage": return "responding";
+    case "commandExecution": case "fileChange": case "webSearch":
+    case "mcpToolCall": case "dynamicToolCall": return "tool";
+    default: return undefined;
+  }
+}
+
 function itemText(item: Item) {
   if (item.questions?.some(q => q?.isSecret)) return "";
   switch (item.type) {
@@ -568,7 +580,11 @@ export class LocalCodex {
     const project = !thread ? this.newProject : undefined;
     const workspace = project?.key ?? (!thread ? "project:" + sha(process.cwd()) :
       thread.cwd && isAbsolute(thread.cwd) ? "project:" + sha(thread.cwd) : "");
-    const view = { target, ...(!pending ? answerBoundary(display, visible.filter(itemText).at(-1)) : {}),
+    // Shared/queued conversations may only expose snapshots. A completed
+    // reasoning item in an unfinished turn is not a live thinking signal.
+    const lastItem = visible.at(-1);
+    const phase = pending && lastItem?.status === "inProgress" ? itemPhase(lastItem.type) : undefined;
+    const view: View = { target, ...(phase ? {agentPhase:phase} : {}), ...(!pending ? answerBoundary(display, visible.filter(itemText).at(-1)) : {}),
       ...turnSteers(turn?.items ?? [], visible, display.length), ...this.store?.images.collect(session, turn?.items ?? []), turnId: turn?.id ?? "", startedAt: timestamp(turn?.startedAt), finishedAt: timestamp(turn?.completedAt),
       ...(project ? { projectKey: project.key } : {}), ...(workspace ? { workspace } : {}),
       title: thread ? sanitize((thread.name || thread.preview || "本机会话").slice(0, 160)) :
@@ -850,6 +866,7 @@ export class LocalCodex {
         revision: sha(JSON.stringify([thread.id, before.revision, prompt, Date.now()])),
         prompt: sanitize(prompt), turnId: "", stopped: false, failed: false, startedAt: Date.now(), finishedAt: 0, text: "", busy: true, stop: false };
       if (thread.cwd && isAbsolute(thread.cwd)) this.active.workspace = "project:" + sha(thread.cwd);
+      delete this.active.agentPhase;
       delete this.active.finalStart;
       delete this.active.images;
       delete this.active.steers;
@@ -860,6 +877,8 @@ export class LocalCodex {
       // Publish only after turn/start returns our turn ID.
       const entries = new Map<string, string>();
       const phases = new Map<string, Item>();
+      let phaseItem: string | undefined;
+      const endedReasoning = new Set<string>();
       const cards = new Set<string>();
       let lastUpdate = 0, retries = 0, hasReply = false;
       return await new Promise<BridgeResponse>((done, fail) => {
@@ -927,6 +946,32 @@ export class LocalCodex {
           }
           if (p?.threadId !== thread.id || !this.active) return;
           if ((p.turnId && p.turnId !== this.turnId) || (p.turn?.id && p.turn.id !== this.turnId)) return;
+          // Only use events from the verified turn/start response. Updates
+          // may precede that response and be replayed from the early buffer.
+          if (p.turnId === this.turnId && this.turnId) {
+            const summary = method === "item/reasoning/summaryTextDelta" || method === "item/reasoning/summaryPartAdded";
+            if (method === "item/completed" && p.item?.type === "reasoning") endedReasoning.add(p.item.id);
+            if (summary && p.itemId && endedReasoning.has(p.itemId)) return;
+            const start = method === "item/started" && p.item?.delivery !== "async";
+            const key = summary ? p.itemId : p.item?.id;
+            const phase = summary ? "thinking" : start && p.item ? itemPhase(p.item.type) : undefined;
+            if (phase && key && (start || !phaseItem || phaseItem === key)) {
+              phaseItem = key;
+              if (this.active.agentPhase !== phase) {
+                this.active = { ...this.active, agentPhase:phase };
+                this.onView?.(this.activeView());
+              }
+            } else if ((method === "item/completed" && key && phaseItem === key) ||
+                method === "item/agentMessage/delta" || method === "error") {
+              phaseItem = undefined;
+              if (this.active.agentPhase) {
+                delete this.active.agentPhase;
+                lastUpdate = 0;
+                if (method === "item/completed") this.onView?.(this.activeView());
+              }
+            }
+            if (summary) return;
+          }
           if (method === "thread/status/changed") {
             setApproval(awaitingApproval(p.status));
             return;

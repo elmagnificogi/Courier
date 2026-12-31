@@ -184,6 +184,79 @@ class MobileFlowTest {
         assertNull(pc.copy(features = emptySet()).composerAction(turn,false,null))
     }
 
+    @Test fun agentStatusNeedsLiveEvidenceAndDoesNotBecomeAnAnswer() {
+        for (target in listOf("cursor:uia-agents", "codex:local")) {
+            val frame = obj("target" to target, "title" to "Project", "session" to "chat", "turnId" to "one",
+                "revision" to "same", "prompt" to "test", "text" to "", "busy" to true, "stop" to true,
+                "question" to "", "choices" to JSONArray(), "submit" to false, "agentPhase" to "thinking")
+            val turn = Turn.read(frame)
+            val task = Task("task", target, "chat", "Project", "test", "", "running", 1,
+                turnId = "one", revision = "same")
+            assertEquals("正在思考", turn.liveActivityLabel(task))
+            assertEquals("", turn.text)
+            assertEquals("正在调用工具", turn.copy(agentPhase = "tool").liveActivityLabel(task))
+            assertEquals("正在生成回复", turn.copy(agentPhase = "responding").liveActivityLabel(task))
+            assertEquals("思考完成", turn.copy(agentPhase = "thought").liveActivityLabel(task))
+            assertEquals("正在处理", turn.copy(agentPhase = "untrusted").liveActivityLabel(task))
+            frame.remove("agentPhase")
+            assertEquals("正在处理", Turn.read(frame).liveActivityLabel(null))
+            assertNull(turn.copy(busy = false).liveActivityLabel(task))
+            assertNull(turn.copy(question = "请回答").liveActivityLabel(task))
+            assertNull(turn.copy(codexApproval = true).liveActivityLabel(task))
+            assertNull(turn.copy(state = "stopped").liveActivityLabel(task))
+            assertNull(turn.copy(readOnly = true).liveActivityLabel(task))
+            for (status in listOf("sending", "queued", "done", "failed", "unconfirmed"))
+                assertNull(turn.liveActivityLabel(task.copy(status = status)))
+            assertNull(turn.copy(turnId = "new").liveActivityLabel(task))
+            val early = turn.copy(turnId = "")
+            assertNull(early.liveActivityLabel(null))
+            assertEquals(if (early.cursorWindow) "正在思考" else null, early.liveActivityLabel(task.copy(turnId = "")))
+            assertEquals(if (early.cursorWindow) "正在思考" else null,
+                early.copy(revision = "busy").liveActivityLabel(task.copy(turnId = "")))
+            assertNull(early.liveActivityLabel(task.copy(session = "other")))
+            assertNull(early.liveActivityLabel(task.copy(prompt = "other")))
+        }
+    }
+
+    @Test fun unsentDraftCanBeSentAfterTheReplyWithoutReconfirming() {
+        for (target in listOf("cursor:uia-agents", "codex:local")) {
+            val finished = Turn(target, "project", "chat", "done", "hi", "reply", false, false,
+                "", emptyList(), false, turnId = "first")
+            val draft = Draft("继续", "streaming", previousTurn = "first")
+            assertTrue(ComposerAction.Send.enabled(draft, finished, null))
+            assertEquals("done", draft.forComposerSend(finished, false)?.revision)
+            assertEquals("done", Draft("旧草稿", "old").forComposerSend(finished, false)?.revision)
+            assertEquals("streaming", draft.revision)
+            assertNull(draft.copy(ticket = "sent").forComposerSend(finished, false))
+            assertNull(draft.copy(queueTicket = "queued").forComposerSend(finished, false))
+            assertNull(draft.forComposerSend(finished.copy(question = "确认？"), false))
+            assertNull(draft.forComposerSend(finished.copy(readOnly = true), false))
+            assertNull(draft.forComposerSend(finished.copy(busy = true), false))
+        }
+    }
+
+    @Test fun steerFollowsStreamingUpdatesButNeverAnotherTurn() {
+        val turn = Turn("codex:local", "project", "s", "updated", "task", "step", true, true,
+            "", emptyList(), false, turnId = "one")
+        val draft = Draft("补充要求", "first", previousTurn = "one")
+        val choice = SendChoice(draft, "one", null, offerSteer = true)
+        assertTrue(choice.canSteer(turn, draft, ComposerAction.Choose))
+        assertEquals("updated", draft.forComposerSend(turn, true)?.revision)
+        assertNull(draft.forComposerSend(turn.copy(turnId = "two"), true))
+        assertNull(draft.forComposerSend(turn.copy(busy = false), true))
+        assertNull(draft.forComposerSend(turn.copy(codexApproval = true), true))
+        assertTrue(ComposerAction.Send.enabled(draft, turn.copy(busy = false), null))
+    }
+
+    @Test fun answerInputBelongsOnlyToTheCurrentQuestion() {
+        val turn = Turn("codex:local","project","s","q1","task","",true,true,
+            "请选择",emptyList(),false,turnId = "one")
+        val reply = Draft("我的答案","q1",previousTurn = "one")
+        assertEquals(reply, reply.answerInput(turn))
+        assertEquals(Draft(), reply.answerInput(turn.copy(revision = "q2")))
+        assertEquals(Draft(), reply.answerInput(turn.copy(turnId = "two")))
+    }
+
     @Test fun steerIsBoundToAnOwnedCodexTurnAndDoesNotConsumeQueueCapacity() {
         val turn = Turn("codex:local","t","a","r","","",true,true,"",emptyList(),false,turnId = "one")
         val pc = Pc(Endpoint("10.1.2.3",8790,"a".repeat(64),"PC"), online = true,
@@ -346,7 +419,7 @@ class MobileFlowTest {
         }
         assertFalse(ComposerAction.Send.enabled(draft,turn,null))
         assertFalse(ComposerAction.Answer.enabled(draft,turn,lane))
-        assertTrue(ComposerAction.Send.enabled(draft.copy(revision = "r"),turn,null))
+        assertTrue(ComposerAction.Send.enabled(draft,turn.copy(busy = false),null))
     }
 
     @Test fun separateQueuesBySession() {

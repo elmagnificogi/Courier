@@ -277,7 +277,7 @@ fun TaskCard(task: Task, computer: String, showOpen: Boolean = true, pc: Pc? = n
         val body = when {
             task.waitingForDesktop -> desktopWaitHint
             receipt != null && !task.hasCodexAnswer() -> receipt
-            else -> task.recordText().ifBlank { "等待回复…" }
+            else -> task.recordText()
         }
         if (expanded && task.steers.isNotEmpty()) {
             val chunks = splitAtSteers(body, List(task.steers.size) { task.steerOffsets.getOrNull(it) ?: 0 })
@@ -286,8 +286,10 @@ fun TaskCard(task: Task, computer: String, showOpen: Boolean = true, pc: Pc? = n
                 OutgoingMessage(steer, 0L)
             }
             if (chunks.last().isNotBlank()) Body(chunks.last().removePrefix("\n\n"))
-        } else if (expanded) Body(body)
-        else SelectionContainer { Text(body, maxLines = 3, overflow = TextOverflow.Ellipsis, color = muted) }
+        } else if (body.isNotBlank()) {
+            if (expanded) Body(body)
+            else SelectionContainer { Text(body, maxLines = 3, overflow = TextOverflow.Ellipsis, color = muted) }
+        }
         if (pc != null) key(task.id) {
             val app = LocalContext.current.applicationContext as CourierApp
             val key = task.issueKey()
@@ -482,7 +484,6 @@ fun Conversation(app: CourierApp, pc: Pc, target: String, back: () -> Unit, tick
     }
     val saved = app.drafts[draftId]
     val draft = saved.text
-    val draftRevision = saved.revision
     val pending = saved.ticket.takeIf { it.isNotEmpty() }
     val editable = app.drafts.ready && !saved.locked
     val scroll = remember(draftId) { ScrollState(Int.MAX_VALUE) }
@@ -497,8 +498,8 @@ fun Conversation(app: CourierApp, pc: Pc, target: String, back: () -> Unit, tick
     var sent by remember(draftId) { mutableStateOf(saved.takeIf { pending != null }) }
     val phonePositions = remember(draftId, turn?.turnId) { mutableStateMapOf<Int, Pair<String, Int>>() }
     var sentHistory by remember(id, target, turn?.historySession) { mutableStateOf<SentHistory?>(null) }
-    fun edit(value: String, revision: String = turn?.revision.orEmpty()) {
-        app.drafts.put(draftId, Draft(value.take(16000), revision))
+    fun edit(value: String, key: String = draftId) {
+        app.drafts.put(key, Draft(value.take(16000), turn?.revision.orEmpty(), previousTurn = turn?.turnId.orEmpty()))
     }
     var files by remember(turn?.draftScope) { mutableStateOf(false) }
     var projectPicker by remember(live, turn?.draftScope) { mutableStateOf(false) }
@@ -591,16 +592,21 @@ fun Conversation(app: CourierApp, pc: Pc, target: String, back: () -> Unit, tick
     }
     fun submit(ticket: String, steer: Boolean = false, source: Draft = saved) {
         // A second tap may arrive before Compose has disabled the send button.
-        val latest = app.pcs[id]?.turns?.get(target) ?: return
-        if (app.drafts[draftId] != saved || turn == null || source.revision != turn.revision ||
-            latest.draftScope != turn.draftScope || latest.revision != turn.revision || source.steer && !steer) return
-        val message = command(if (steer) "steer" else "send").put("id", ticket).put("text", source.text.trim())
+        val latestPc = app.pcs[id] ?: return
+        val latest = latestPc.turns[target] ?: return
+        if (app.drafts[draftId] != saved || turn == null || !latestPc.live(target) ||
+            latest.draftScope != turn.draftScope || latest.revision != turn.revision || latest.turnId != turn.turnId) return
+        val bound = if (source.locked) {
+            if (steer || ticket != source.ticket || !source.canRetry(latestPc, turn)) return
+            source
+        } else source.forComposerSend(turn, steer) ?: return
+        val message = command(if (steer) "steer" else "send").put("id", ticket).put("text", bound.text.trim())
         if (steer) {
             if (primary?.allowsSteer != true || latest.turnId != turn.turnId) return
             message.put("session", turn.session).put("turnId", turn.turnId)
             if ("steerPosition" in pc.features) message.put("position", turn.text.length)
         }
-        val outgoing = source.copy(ticket = ticket, queueTicket = "", retry = false, rejected = false, steer = steer,
+        val outgoing = bound.copy(ticket = ticket, queueTicket = "", retry = false, rejected = false, steer = steer,
             sentAt = System.currentTimeMillis(), previousTurn = turn.turnId, steerPosition = if (steer) turn.text.length else 0,
             steerCount = if (steer) turn.additions(currentTask?.takeIf { it.turnId == turn.turnId }).size else 0)
         if (saved.queuePending || !app.drafts.ready) return
@@ -619,7 +625,7 @@ fun Conversation(app: CourierApp, pc: Pc, target: String, back: () -> Unit, tick
             }
             if (app.drafts[draftId] != outgoing) return@launch
             val selected = app.pcs[id]?.turns?.get(target)
-            if (selected?.draftScope != turn.draftScope || selected.revision != turn.revision ||
+            if (selected?.draftScope != turn.draftScope || selected.turnId != turn.turnId || selected.revision != turn.revision ||
                 !app.send(id, message)) app.drafts.receipt(id, ticket, false, rejected = true)
         }
     }
@@ -642,7 +648,7 @@ fun Conversation(app: CourierApp, pc: Pc, target: String, back: () -> Unit, tick
             val value = (current.text.trimEnd() + "\n" + attachment).trimStart()
             if (current.locked || value.length > 16000) app.note("请先处理原草稿或减少输入内容。")
             else {
-                edit(value, if (draft.isBlank()) turn.revision else current.revision)
+                edit(value)
                 files = false
             }
         }
@@ -655,7 +661,7 @@ fun Conversation(app: CourierApp, pc: Pc, target: String, back: () -> Unit, tick
         val cur = app.drafts[draftId]
         val text = if (cur.text.isBlank()) value else cur.text.trimEnd() + "\n" + value
         if (text.length > 16000 || cur.locked) { app.note("请先处理原草稿或缩短内容。"); return }
-        edit(text, if (cur.text.isBlank()) turn?.revision.orEmpty() else cur.revision)
+        edit(text)
     }
     val canEdit = live && turn?.readOnly == false && !answering && !approval && editable
     if (favorites) MessageShelf(app, id) { favorites = false }
@@ -779,7 +785,7 @@ fun Conversation(app: CourierApp, pc: Pc, target: String, back: () -> Unit, tick
                     scroll.scrollTo(scroll.maxValue)
                     consumed()
                 }
-                if (!archived && prompt.isNotBlank()) {
+                if (!archived && prompt.isNotBlank() && echo?.coversCursorPreview(turn) != true) {
                     val at = turn?.startedAt?.takeIf { it > 0 && !useTask }
                         ?: currentTask?.takeIf { it.prompt.trim() == prompt.trim() }?.startedAt ?: 0
                     Box(Modifier.fillMaxWidth().readingMark(turn?.turnId.orEmpty().ifBlank { currentTask?.id.orEmpty() })) {
@@ -794,7 +800,7 @@ fun Conversation(app: CourierApp, pc: Pc, target: String, back: () -> Unit, tick
                     }, restore = {
                         if (app.drafts[draftId] == saved) {
                             sent = null
-                            edit(draft, draftRevision)
+                            edit(draft)
                         }
                     })
                 }
@@ -852,12 +858,18 @@ fun Conversation(app: CourierApp, pc: Pc, target: String, back: () -> Unit, tick
                         key(draftId, turn?.turnId, prompt, approvalKind) { Body(split.second) }
                     }
                     ReplyImages(app, pc, pictures)
-                } else if (live && replying && echo == null && currentTask?.status != "sending" &&
-                    turn.question.isBlank() && turn.questionHint.isBlank()) {
-                    Label("等待回复…")
+                } else if (live && !archived && !pc.replaying && echo == null && arriving == null &&
+                    turn.busy && (pending == null || task?.id == pending)) {
+                    turn.liveActivityLabel(currentTask)?.let { label ->
+                        Row(Modifier.padding(start = 6.dp, top = 4.dp, bottom = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(9.dp)) {
+                            CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 1.6.dp, color = pine)
+                            Text(label, color = pine, fontSize = 14.sp)
+                        }
+                    }
                 } else if (answer.isBlank() && live && history != null && echo == null && !useTask && (local || nativeCursor) &&
                     !turn.readOnly && !turn.questionHidden && turn.question.isBlank() && turn.questionHint.isBlank() &&
-                    !running && prompt.isNotBlank() && turn.state !in setOf("failed", "stopped") &&
+                    !turn.busy && !running && prompt.isNotBlank() && turn.state !in setOf("failed", "stopped") &&
                     task?.status !in setOf("failed", "unconfirmed", "stopped", "executionFailed", "question")) {
                     if (failure == null) Label(turn.codexReceipt(task) ?:
                         if (local) "暂未读取到 Codex 回复，请先核对原会话。" else "电脑会话里已有这条消息，暂未读到回复。")
@@ -893,7 +905,7 @@ fun Conversation(app: CourierApp, pc: Pc, target: String, back: () -> Unit, tick
                             !live -> ""
                             arriving.status == "sending" -> arriving.receiptLabel()
                             arriving.status == "queued" -> arriving.statusLabel
-                            else -> "等待回复"
+                            else -> ""
                         }
                         OutgoingMessage(arriving.prompt, arriving.startedAt, status, live && arriving.status == "sending")
                         if (arriving.waitingForDesktop) Label(desktopWaitHint, pine)
@@ -1001,17 +1013,13 @@ fun Conversation(app: CourierApp, pc: Pc, target: String, back: () -> Unit, tick
             TextButton({
                 if (app.drafts[draftId] == saved) {
                     sent = null
-                    edit(draft, draftRevision)
+                    edit(draft)
                 }
             }) { Text("回执未确认，恢复编辑") }
         }
         if (saved.queuePending && sendChoice == null) TextButton({
             app.send(id, obj("type" to "receipt", "id" to saved.queueTicket))
         }, enabled = pc.online) { Text("核对排队结果") }
-        if (editable && (primary == ComposerAction.Answer || primary == ComposerAction.Send || primary?.allowsSteer == true) &&
-            draft.isNotBlank() && draftRevision != turn?.revision) {
-            TextButton({ edit(draft) }) { Text("会话已更新，点此确认发送", color = rust) }
-        }
         if ((reviewTarget != null || approvalKind == Approval.Cursor) && live) {
             // Keep the action visible even while reading earlier messages or when auto-follow is off.
             Column(Modifier.fillMaxWidth().background(Color.White).padding(horizontal = 16.dp, vertical = 8.dp)) {
@@ -1052,8 +1060,12 @@ fun Conversation(app: CourierApp, pc: Pc, target: String, back: () -> Unit, tick
             }
             if (turn?.readOnly != true && (!answering || turn.canWriteAnswer)) {
                 val queueFull = primary == ComposerAction.Queue && (lane?.items?.size ?: 0) >= 20
-                OutlinedTextField(if (pending == null) draft else "", {
-                    if (!app.drafts[draftId].locked) edit(it, if (draft.isBlank()) turn?.revision.orEmpty() else draftRevision)
+                // A question can interrupt an ordinary draft. Keep its answer in a separate slot.
+                val answeringHere = primary == ComposerAction.Answer && turn != null
+                val inputKey = if (answeringHere) "$draftId.answer" else draftId
+                val input = if (answeringHere) app.drafts[inputKey].answerInput(turn) else saved
+                OutlinedTextField(if (pending == null) input.text else "", {
+                    if (!app.drafts[draftId].locked) edit(it, inputKey)
                 }, Modifier.weight(1f), enabled = turn != null && editable && submitting == null, shape = rounded,
                     placeholder = {
                         Text(when (primary) {
@@ -1070,11 +1082,11 @@ fun Conversation(app: CourierApp, pc: Pc, target: String, back: () -> Unit, tick
                 Button({
                     when (primary) {
                         ComposerAction.Steer -> submit(UUID.randomUUID().toString(), steer = true)
-                        ComposerAction.Answer -> if (answers != null && submitting == null && app.drafts[draftId] == saved) {
+                        ComposerAction.Answer -> if (answers != null && submitting == null && app.drafts[inputKey] == input) {
                             val group = answers.composerGroup
                             if (AnswerTarget(id, answers.original, group).matches(app.pcs[id])) {
-                                answers.fill(group, draft)
-                                edit("")
+                                answers.fill(group, input.text)
+                                edit("", inputKey)
                             } else app.note("问题已变化，请重新核对。")
                         }
                         ComposerAction.Choose, ComposerAction.Queue -> turn?.let {
@@ -1083,7 +1095,7 @@ fun Conversation(app: CourierApp, pc: Pc, target: String, back: () -> Unit, tick
                         ComposerAction.Send -> submit(UUID.randomUUID().toString())
                         null -> Unit
                     }
-                }, enabled = editable && turn != null && primary?.enabled(saved, turn, lane) == true &&
+                }, enabled = editable && turn != null && primary?.enabled(input, turn, lane) == true &&
                     sendChoice == null && submitting == null,
                     contentPadding = PaddingValues(horizontal = if (primary == ComposerAction.Choose) 10.dp else 14.dp, vertical = 10.dp)) {
                     Text(if (queueFull) "已满" else primary?.label ?: "发送", maxLines = 1)

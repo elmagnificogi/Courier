@@ -12,6 +12,53 @@ class OutgoingTest {
         synced = setOf(old.target), features = setOf("receipts"), turns = mapOf(old.target to old),
         windows = listOf(Window(old.target, "codex", "test")))
 
+    @Test fun agentsAcknowledgedWindowRowIsOneBubbleBeforeTheTranscriptExists() {
+        // recordView adopts the new UIA revision before Cursor writes turnId.
+        val view = old.copy(target = "cursor:uia-agents", revision = "visible", prompt = "新任务", text = "", turnId = "")
+        val receipt = task.copy(target = view.target, revision = view.revision, status = "running")
+        val draft = draft.copy(text = receipt.prompt)
+        for (frame in listOf(view, view.copy(busy = true), view.copy(text = "› 读取文件"),
+            view.copy(text = "开始检查"), view.copy(turnId = "two", revision = "saved"))) {
+            val arriving = receipt.takeIf { it.awaitingView(frame) }
+            val prompt = frame.displayPrompt(if (arriving == null) receipt else null)
+            val echo = draft.echo(frame, receipt, emptyList())
+            val bubbles = listOfNotNull(prompt.takeIf { it.isNotBlank() }, arriving?.prompt,
+                draft.text.takeIf { echo == Echo.Show })
+            assertEquals(listOf(receipt.prompt), bubbles)
+        }
+    }
+
+    @Test fun cursorPreviewBeforeTheTaskEventKeepsOnlyTheSendingBubble() {
+        val send = draft.copy(text = "两行\n内容")
+        val view = old.copy(target = "cursor:uia-agents", revision = "newRow", prompt = "两行 内容",
+            text = "", turnId = "")
+        assertEquals(Echo.Show, send.echo(view, null, emptyList()))
+        assertTrue(send.coversCursorPreview(view))
+        assertFalse(send.coversCursorPreview(view.copy(revision = send.revision)))
+        assertFalse(send.coversCursorPreview(view.copy(prompt = "不同消息")))
+        assertFalse(send.copy(steer = true).coversCursorPreview(view))
+        val ack = task.copy(target = view.target, prompt = send.text, status = "running", revision = view.revision)
+        assertFalse(ack.awaitingView(view))
+        assertEquals(send.text, view.displayPrompt(ack))
+        assertFalse(ack.copy(session = "another").coversCursorRow(view))
+        assertFalse(ack.copy(target = "cursor:uia-other").coversCursorRow(view))
+    }
+
+    @Test fun earlierIdenticalPromptAndRealWarningsArePreserved() {
+        val view = old.copy(target = "cursor:uia-agents", turnId = "")
+        val send = task.copy(target = view.target, prompt = view.prompt)
+        assertTrue(send.awaitingView(view))
+        assertTrue(send.copy(status = "queued").awaitingView(view))
+        assertTrue(send.copy(status = "running", turnId = "new").awaitingView(view.copy(turnId = "old")))
+        assertFalse(draft.coversCursorPreview(view))
+        val notice = "Cursor 已接收，正在同步回复…"
+        assertFalse(view.copy(questionHint = notice).showHint(send))
+        assertFalse(view.copy(questionHint = "Codex 已接收，正在同步回复…").showHint(send))
+        assertEquals("", send.copy(status = "running", text = notice).recordText())
+        assertEquals(notice, send.copy(status = "done", text = notice).recordText())
+        assertTrue(view.copy(questionHint = "请在电脑上处理当前提问").showHint(send))
+    }
+
     @Test fun busyBeforePromptDoesNotRemoveTheNewBubble() {
         for (target in listOf("codex:local", "cursor:uia-one")) {
             val receipt = task.copy(target = target)

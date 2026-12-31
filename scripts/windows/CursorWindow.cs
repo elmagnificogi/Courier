@@ -86,6 +86,15 @@ partial class CursorWindow {
     static string Read(E node){
         return string.Join(" ",Walk(node).Where(x=>x.Cached.ControlType==ControlType.Text).Select(Name).Where(s=>s.Length>0)).Trim();
     }
+    // Inspect only live status labels, never the contents of thought panels.
+    // A collapsed past "Thought for..." or a paragraph saying "Thinking"
+    // must not keep a later turn active.
+    static bool ThinkingStatus(E e) {
+        if(e.Cached.IsOffscreen || e.Cached.IsPassword ||
+           !Regex.IsMatch(e.Cached.ClassName??"", @"(?:^|[\s_-])(?:thinking|reasoning|status)(?:[\s_-]|$)",RegexOptions.IgnoreCase)) return false;
+        return new[]{e}.Concat(Shown(e).Where(x=>x.Cached.ControlType==ControlType.Text))
+            .Any(x=>Regex.IsMatch(Name(x),@"^(?:Thinking|Reasoning|正在思考|思考中|正在推理|推理中)\s*(?:\.{1,3}|…+)?$",RegexOptions.IgnoreCase));
+    }
     // Agents exposes the send time as a sibling of the message body. Only
     // exclude that separate UI label, never edit a user's own timestamp text.
     static string ReadPrompt(E node) {
@@ -164,7 +173,7 @@ partial class CursorWindow {
         public string stamp="",tab="",tabId="",prompt="",question="",hint="",text="",messageKey="",editorKey="";
         public string formState="";
         [ScriptIgnore] public string context="";
-        public bool busy,stop,submit,freeform,minimized,available,keyboardAvailable;
+        public bool busy,stop,thinking,submit,freeform,minimized,available,keyboardAvailable;
         public string[] choices=new string[0];
         public int[] selected=new int[0];
         public object[] tabs=new object[0];
@@ -347,6 +356,7 @@ partial class CursorWindow {
         // React also mirrors the last reply in a status region and renders
         // tool details with markdown. Read only top-level assistant paragraphs.
         var tailNodes=nodes.Skip(human+1);
+        f.thinking=f.busy && human>=0 && log!=null && tailNodes.Any(ThinkingStatus);
         var blocks=react&&log!=null
             ? tailNodes.Where(x=>Has(x,"composer-react-virtual-plane-row")&&x.CachedChildren!=null)
                 .SelectMany(x=>x.CachedChildren.Cast<E>()).Where(x=>Has(x,"ui-markdown__paragraph")).Select(Read).Where(t=>t.Length>0)
@@ -519,6 +529,7 @@ partial class CursorWindow {
         var blocks=new List<string>();
         foreach(var row in visibleRows.Skip(human+1)) {
             var parts=Walk(row).ToList();
+            if(f.busy && human>=0 && parts.Any(ThinkingStatus))f.thinking=true;
             if(parts.Any(x=>Regex.IsMatch(x.Cached.ClassName??"","thinking|reasoning|questionnaire|tool-call|work-group|activity-group")))continue;
             foreach(var part in parts.Where(x=>Has(x,"agent-transcript-row-markdown")||Has(x,"anysphere-markdown-container-root")||Has(x,"ui-markdown__paragraph"))){
                 var text=Read(part);

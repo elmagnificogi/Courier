@@ -33,6 +33,8 @@ export function mergeMobileWindows(debug: WindowInfo[], native: WindowInfo[]) {
   return merged;
 }
 export interface View {
+  // Transient, display-only. Never participates in delivery, revision or history.
+  agentPhase?: "thinking" | "thought" | "tool" | "responding";
   images?: string[];
   target: string; session: string; title: string; revision: string; prompt: string; text: string;
   tabKey?: string; turnId?: string; startedAt?: number; finishedAt?: number;

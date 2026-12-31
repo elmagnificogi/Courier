@@ -6,7 +6,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import type { Transcript } from "./cursorHistory";
 import { sha } from "./store";
 
-const phases = new Set(["beforeSubmitPrompt","preToolUse","postToolUse","postToolUseFailure","afterAgentResponse",
+const phases = new Set(["beforeSubmitPrompt","preToolUse","postToolUse","postToolUseFailure","afterAgentThought","afterAgentResponse",
   "completed","aborted","error"]);
 const events = join(homedir(),".cursor","courier-hooks","events");
 const slot = (id:string) => sha(id.toLowerCase())+".json";
@@ -94,6 +94,13 @@ export class CursorHooks {
       this.phase=phase;
       return {phase,at,responseHash};
     } catch { return; }
+  }
+
+  get displayPhase() {
+    if (!this.active) return undefined;
+    if (this.phase==="preToolUse") return "tool";
+    if (this.phase==="afterAgentThought" && Date.now()-this.last<3000) return "thought";
+    return undefined;
   }
 
   // A missing stop must never keep a task stuck if a hook is removed mid-run.

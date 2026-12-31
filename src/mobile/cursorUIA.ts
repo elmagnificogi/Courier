@@ -16,6 +16,7 @@ export class CursorDesktopRequired extends CursorNotSubmitted {}
 
 export interface NativeTab { key: string; title: string; selected: boolean }
 export interface CursorFrame {
+  thinking?: boolean;
   usageLabel?: string;
   pendingDraft?: boolean;
   sendTiming?: {fillMs:number;buttonMs:number;checks:number;invokeMs?:number;readMs?:number};

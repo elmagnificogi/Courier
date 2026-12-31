@@ -128,7 +128,9 @@ npm run mobile -- cursor-review "替换为手机完整指纹" on
 
 ### 启用 Cursor Agents 事件监听
 
-每台 Windows 电脑只需配置一次。使用离线更新包时，把它解压到安装目录之外，在使用 Cursor 的账号下双击 `Update-Courier-With-Hooks.cmd`。核对目录后输入 Y。只运行普通更新脚本会保留现有的开关状态。
+任务开始后，安卓会话在第一段正文或执行步骤到来前显示一行动态状态。Codex 通过当前轮次的 `item/started` 和推理摘要事件识别思考阶段。Cursor 通过当前消息下的活动标签识别「正在思考」，`afterAgentThought` 只表示一段思考已经结束。仅能确认客户端忙碌时显示「正在处理」。排队、等待送达、审批和提问期间不显示该状态。思考内容不会写入 Courier 记录或发给手机。
+
+从旧版升级时，需要更新一次本机的 Hook 注册才能接收 `afterAgentThought`。使用离线更新包时，把它解压到安装目录之外，在使用 Cursor 的账号下双击 `Update-Courier-With-Hooks.cmd`。核对目录后输入 Y。只运行普通更新脚本会保留现有的开关状态。
 
 电脑已更新时，在 Courier 安装目录执行 `node scripts/windows/cursor-hooks.cjs --install` 即可。取消监听用 `node scripts/windows/cursor-hooks.cjs --remove`。两条命令只管理 Courier 的注册项，会保留其他钩子。配置格式不兼容时会停止修改。
 

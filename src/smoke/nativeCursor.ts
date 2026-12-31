@@ -75,6 +75,20 @@ async function testAgentDelivery() {
     agent.close();
   }
   const first:CursorFrame={...empty,stamp:sha("first"),prompt:"你好",messageKey:"row-1",busy:true};
+  {
+    let frame={...first,thinking:true};
+    const observer=new NativeCursor(info,async()=>frame,undefined,undefined,{find:async()=>undefined});
+    const thinking=await observer.view();
+    assert.equal(thinking.agentPhase,"thinking");
+    assert.equal(thinking.text,"");
+    frame={...frame,thinking:false};
+    const next=await observer.view();
+    assert.equal(next.agentPhase,undefined);
+    assert.equal(next.revision,thinking.revision);
+    frame={...frame,thinking:true,busy:false};
+    assert.equal((await observer.view()).agentPhase,undefined);
+    observer.close();
+  }
   const renamed:CursorFrame={...first,tab:"General greeting",tabId:"tab",editorKey:"other-input",
     tabs:[{key:"session",title:"General greeting",selected:true}],text:"你好。有什么我可以帮你的？",busy:false};
   {

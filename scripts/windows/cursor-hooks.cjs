@@ -6,7 +6,7 @@ const path = require("node:path");
 const { homedir } = require("node:os");
 const { createHash, randomUUID } = require("node:crypto");
 const sha = value => createHash("sha256").update(value).digest("hex");
-const events = ["beforeSubmitPrompt","preToolUse","postToolUse","postToolUseFailure","afterAgentResponse","stop"];
+const events = ["beforeSubmitPrompt","preToolUse","postToolUse","postToolUseFailure","afterAgentThought","afterAgentResponse","stop"];
 const terminal = new Set(["completed","aborted","error"]);
 const id = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const ownFile = "courier-observer.cjs";
@@ -46,7 +46,8 @@ function observe(input, dir, now = Date.now()) {
     if (event==="stop" && !terminal.has(input.status)) return;
     if (event==="afterAgentResponse" && typeof input.text==="string" && input.text.trim())
       row.responseHash=sha(generation+":"+sha(input.text.replace(/\r\n?/g,"\n").trim()));
-    if (event.endsWith("ToolUse") || event==="postToolUseFailure") delete row.responseHash;
+    // afterAgentThought only marks the end of a block. Do not store its text.
+    if (event==="afterAgentThought" || event.endsWith("ToolUse") || event==="postToolUseFailure") delete row.responseHash;
   }
   row.phase=event==="stop"?input.status:event;
   row.at=now;

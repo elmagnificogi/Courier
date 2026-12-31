@@ -142,6 +142,7 @@ async function testCursorHooks(home:string) {
   bridge.configure(home,true);
   bridge.configure(home,true);
   assert.equal(JSON.parse(readFileSync(config,"utf8")).hooks.stop.length,2);
+  assert.equal(JSON.parse(readFileSync(config,"utf8")).hooks.afterAgentThought.length,1);
   const id=randomUUID(), generation_id=randomUUID();
   const start=Date.now()-1000;
   const prompt="匹配独立测试", text="测试结果";
@@ -156,7 +157,14 @@ async function testCursorHooks(home:string) {
     assert.equal((await hooks.apply(id,turn)).ended,false);
     assert.equal(hooks.active,true);
     assert.equal(hooks.phase,"beforeSubmitPrompt");
+    assert.equal(hooks.displayPhase,undefined);
+    post("afterAgentThought",{text:"not for mobile",duration_ms:123});
+    await hooks.refresh(id,prompt);
+    assert.equal(hooks.displayPhase,"thought");
+    assert.ok(!readFileSync(join(dir,sha(id)+".json"),"utf8").includes("not for mobile"));
     post("preToolUse");
+    await hooks.refresh(id,prompt);
+    assert.equal(hooks.displayPhase,"tool");
     post("postToolUse");
     await hooks.refresh(id,prompt);
     assert.equal(hooks.phase,"postToolUse");

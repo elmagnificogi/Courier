@@ -125,7 +125,7 @@ data class Turn(val target: String, val title: String, val session: String, val 
     val customAnswered: List<Int> = emptyList(), val freeformGroup: Int? = null,
     val cursorApproval: Boolean = false, val codexApproval: Boolean = false,
     val tabKey: String = "", val historyOrigin: String = "", val steerOffsets: List<Int> = emptyList(), val finalStart: Int = -1,
-    val commandReview: Boolean = false) {
+    val commandReview: Boolean = false, val agentPhase: String = "") {
     internal val approval get() = Approval.of(cursorApproval, codexApproval)
     val draftScope get() = session.ifEmpty { projectKey }
     val cursorWindow get() = target.startsWith("cursor:uia-")
@@ -168,8 +168,28 @@ data class Turn(val target: String, val title: String, val session: String, val 
                 canSteer = if (o.has("canSteer")) o.optBoolean("canSteer") else null,
                 steers = o.steerTexts(), steerOffsets = o.steerPositions(), finalStart = o.optInt("finalStart", -1),
                 freeformGroups = groups("freeformGroups"), customAnswered = groups("customAnswered"),
-                freeformGroup = o.optInt("freeformGroup").takeIf { it in 1..50 }, tabKey = o.optString("tabKey"))
+                freeformGroup = o.optInt("freeformGroup").takeIf { it in 1..50 }, tabKey = o.optString("tabKey"),
+                agentPhase = o.optString("agentPhase"))
         }
+    }
+}
+
+// Live status only. Never turn receipt text, an old snapshot or a queued
+// message into an assistant reply. Unknown phases cannot supply display text.
+internal fun Turn.liveActivityLabel(task: Task?): String? {
+    if (!busy || readOnly || approval != null || question.isNotBlank() || questionHidden ||
+        state in setOf("failed", "stopped", "done", "question") || showHint(task) ||
+        (!cursorWindow && target != "codex:local")) return null
+    if (task != null && (task.status !in setOf("running", "tracking") || !task.matches(this) || task.awaitingView(this))) return null
+    // Cursor can expose Stop after the verified new row. This changes the
+    // window revision before there is a transcript ID, but not the message.
+    if (turnId.isBlank() && !(cursorWindow && task?.status == "running" && sameCursorPrompt(task.prompt))) return null
+    return when (agentPhase) {
+        "thinking" -> "正在思考"
+        "thought" -> "思考完成"
+        "tool" -> "正在调用工具"
+        "responding" -> "正在生成回复"
+        else -> "正在处理"
     }
 }
 
@@ -265,8 +285,11 @@ internal data class AnswerTarget(val pin: String, val target: String, val sessio
             "index" to -3, "reply" to reply).apply { if (group != null) put("group", group) }
     }
 }
-// The PC repeats the waiting notice in the view for phones without a dedicated pending message.
-internal fun Turn.showHint(task: Task?) = questionHint.isNotBlank() &&
+// Only filter the service's receipt placeholders, never assistant messages.
+private fun String.isReplyPlaceholder() =
+    this == "Cursor 已接收，正在同步回复…" || this == "Codex 已接收，正在同步回复…"
+
+internal fun Turn.showHint(task: Task?) = questionHint.isNotBlank() && !questionHint.isReplyPlaceholder() &&
     !(task?.waitingForDesktop == true && task.text == questionHint)
 
 data class PendingJob(val id: String, val text: String)
@@ -303,6 +326,7 @@ internal fun serviceNotice(text: String) = when (text) {
 }
 
 internal fun Task.recordText() = when {
+    inFlight && text.isReplyPlaceholder() -> ""
     // A PC task receipt is proof of arrival at Courier only. Never infer an
     // IDE reply, release a queue or offer a duplicate send on that basis.
     status == "unconfirmed" && target.startsWith("cursor:uia-") && (text.isBlank() ||
@@ -368,12 +392,19 @@ data class Task(val id: String, val target: String, val session: String, val tit
         if (waitingForDesktop) return true
         if (turnId.isNotBlank() && turn.turnId.isNotBlank()) return turnId != turn.turnId
         if (turn.question.isNotBlank() || turn.approval != null) return false
+        // Cursor recordView changes revision to the verified window row before
+        // a transcript ID exists. For a sending/queued task it is still the old row.
+        if (coversCursorRow(turn)) return false
         // A busy flag can precede the new prompt. The previous prompt is still
         // visible in that frame, even if its revision has already changed.
         if (turn.busy && turn.prompt.isBlank()) return false // use the receipt as the live prompt
         if (turn.busy && turn.prompt.trim() == prompt.trim() && turn.text.isBlank()) return false
         return revision.isNotBlank() && revision == turn.revision || prompt.trim() != turn.prompt.trim()
     }
+
+    internal fun coversCursorRow(turn: Turn) = turn.cursorWindow && target == turn.target &&
+        session == turn.draftScope && status == "running" && turn.turnId.isBlank() &&
+        revision.isNotBlank() && revision == turn.revision && turn.sameCursorPrompt(prompt)
 
     fun showsCurrentTurn(turn: Turn?): Boolean {
         if (turn == null || target != turn.target || session != turn.session) return false

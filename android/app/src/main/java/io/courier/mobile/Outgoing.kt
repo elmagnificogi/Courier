@@ -32,8 +32,19 @@ internal fun Draft.echo(turn: Turn, task: Task?, additions: List<String>): Echo 
         Echo.Settled else Echo.Covered
 }
 
+// UIA can flatten line breaks. Use the same comparison as the PC only
+// after checking the window revision and the delivery stage.
+internal fun Turn.sameCursorPrompt(value: String) = prompt.isNotBlank() &&
+    (prompt.trim() == value.trim() || prompt.filterNot { it.isWhitespace() } == value.filterNot { it.isWhitespace() })
+
+// When the view beats the receipt, keep the interactive local bubble and
+// its send/retry state. This affects rendering only, never delivery.
+internal fun Draft.coversCursorPreview(turn: Turn?) = !steer && turn != null && turn.cursorWindow &&
+    turn.turnId.isBlank() && turn.text.isBlank() && turn.revision.isNotBlank() &&
+    turn.revision != revision && turn.sameCursorPrompt(text)
+
 internal fun Turn.displayPrompt(task: Task?): String {
-    if (task?.showsCurrentTurn(this) == true) return task.prompt
+    if (task != null && (task.showsCurrentTurn(this) || task.coversCursorRow(this))) return task.prompt
     if (prompt.isNotBlank() || task == null || !task.matches(this)) return prompt
     if (task.turnId.isNotBlank() && task.turnId == turnId) return task.prompt
     // The IDE may publish a provisional, empty turn before assigning its ID.

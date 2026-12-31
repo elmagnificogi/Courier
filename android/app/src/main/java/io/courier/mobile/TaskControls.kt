@@ -18,6 +18,24 @@ import androidx.compose.ui.window.DialogProperties
 import kotlinx.coroutines.*
 import java.util.UUID
 
+// The draft key already scopes an edit to one PC, window and conversation.
+// Bind the revision at the tap, without rewriting drafts on every stream frame.
+internal fun Draft.forComposerSend(turn: Turn, steer: Boolean): Draft? {
+    if (locked || text.isBlank() || turn.revision.isBlank() || turn.readOnly || turn.approval != null ||
+        turn.question.isNotBlank() || turn.questionHidden) return null
+    if (steer) {
+        if (!turn.busy || turn.turnId.isBlank()) return null
+        // Older drafts have no turn ID. Only trust an exact snapshot in that case.
+        if (previousTurn.isBlank()) {
+            if (revision != turn.revision) return null
+        } else if (previousTurn != turn.turnId) return null
+    } else if (turn.busy || turn.state == "running") return null
+    return if (revision == turn.revision) this else copy(revision = turn.revision)
+}
+
+internal fun Draft.answerInput(turn: Turn) =
+    if (previousTurn == turn.turnId && revision == turn.revision) this else Draft()
+
 internal enum class ComposerAction(val label: String) {
     Send("发送"), Choose("追加 / 排队"), Steer("立即追加"), Queue("排队"), Answer("填入回答");
 
@@ -30,7 +48,8 @@ internal enum class ComposerAction(val label: String) {
         return when (this) {
             Choose -> Steer.enabled(draft, turn, lane) || Queue.enabled(draft, turn, lane)
             Queue -> lane?.heldSteer.isNullOrEmpty() && (lane?.items?.size ?: 0) < 20
-            else -> draft.revision == turn.revision
+            Send, Steer -> draft.forComposerSend(turn, this == Steer) != null
+            Answer -> draft.revision == turn.revision && draft.previousTurn == turn.turnId
         }
     }
 }
