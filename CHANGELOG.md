@@ -10,6 +10,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 ## [0.9.0] - 2026-12-31
 
 - 修复安卓队列滑到底后最后一张卡片仍被遮挡的问题。原生队列和 Courier 待发送列表中超过五行的消息可以展开和收起。
+- 修复部分 Windows 系统无法保存中文登录快捷方式的问题。新建快捷方式使用 `Courier Tray.lnk`，已有的中文快捷方式继续沿用。
 
 ## [0.8.9] - 2026-12-31
 

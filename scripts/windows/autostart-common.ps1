@@ -41,8 +41,11 @@ function Get-CourierLoginTask {
   return $task
 }
 function Get-CourierStartupPath([string]$folder = [Environment]::GetFolderPath("Startup")) {
-  $name = "Courier " + [char]0x6258 + [char]0x76D8 + ".lnk"
-  return Join-Path $folder $name
+  # WScript.Shell can replace non-ANSI characters with '?' when saving.
+  # Reuse the old link when present so upgrades do not add a second launcher.
+  $legacy = Join-Path $folder ("Courier " + [char]0x6258 + [char]0x76D8 + ".lnk")
+  if (Test-Path -LiteralPath $legacy -PathType Leaf) { return $legacy }
+  return Join-Path $folder "Courier Tray.lnk"
 }
 function Set-CourierStartupLink([string]$scriptPath = "", [string]$folder = [Environment]::GetFolderPath("Startup")) {
   $path = Get-CourierStartupPath $folder

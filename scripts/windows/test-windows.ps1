@@ -27,6 +27,12 @@ try {
   [IO.Directory]::Delete((Join-Path $dir "artifacts"))
   $trayFile = Join-Path $PSScriptRoot "courier-tray.ps1"
   $testLink = Get-CourierStartupPath $dir
+  if ((Split-Path $testLink -Leaf) -ne "Courier Tray.lnk") { throw "Unexpected startup link name" }
+  $legacyLink = Join-Path $dir ("Courier " + [char]0x6258 + [char]0x76D8 + ".lnk")
+  try {
+    [IO.File]::WriteAllText($legacyLink, "")
+    if ((Get-CourierStartupPath $dir) -ne $legacyLink) { throw "Existing startup link not recognized" }
+  } finally { [IO.File]::Delete($legacyLink) }
   Set-CourierStartupLink $trayFile $dir
   if (!(Test-Path -LiteralPath $testLink)) { throw "Missing shortcut" }
   $startupLink = (New-Object -ComObject WScript.Shell).CreateShortcut($testLink)
