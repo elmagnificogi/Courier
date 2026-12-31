@@ -7,6 +7,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-31
+
+- 修复安卓队列滑到底后最后一张卡片仍被遮挡的问题。原生队列和 Courier 待发送列表中超过五行的消息可以展开和收起。
+
 ## [0.8.9] - 2026-12-31
 
 - 补读 Codex 桌面端已保存的排队消息。首次连接、切换会话及重连时合并两份队列，按客户端消息 ID 去重，保留重复提交的同文消息。无需重新排队。

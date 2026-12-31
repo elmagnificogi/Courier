@@ -1,5 +1,6 @@
 package io.courier.mobile
 
+import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -8,13 +9,16 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.DialogWindowProvider
 import kotlinx.coroutines.*
 import java.util.UUID
 
@@ -185,6 +189,21 @@ private fun agentQueuePreview(app: CourierApp, pc: Pc, turn: Turn, queue: AgentQ
 }
 
 @Composable
+private fun QueueMessage(index: Int, text: String, modifier: Modifier = Modifier) {
+    var expanded by rememberSaveable(text) { mutableStateOf(false) }
+    var truncated by remember(text) { mutableStateOf(false) }
+    Column(modifier) {
+        Text("${index + 1}. " + text.ifBlank { "未提供文字预览" },
+            maxLines = if (expanded) Int.MAX_VALUE else 5,
+            overflow = TextOverflow.Ellipsis,
+            onTextLayout = { if (!expanded) truncated = it.hasVisualOverflow })
+        if (truncated || expanded) {
+            TextButton({ expanded = !expanded }) { Text(if (expanded) "收起" else "展开") }
+        }
+    }
+}
+
+@Composable
 internal fun QueueControls(app: CourierApp, pc: Pc, turn: Turn?, lane: JobLane?, draftId: String = "",
                           idle: Boolean = false, request: SendChoice? = null, fromTasks: Boolean = false,
                           steer: (() -> Unit)? = null, closeRequest: () -> Unit = {}) {
@@ -336,9 +355,16 @@ internal fun QueueControls(app: CourierApp, pc: Pc, turn: Turn?, lane: JobLane?,
         if (busy) return
         editing = null; value = ""; confirm = null; open = false
     }
-    Dialog(onDismissRequest = { close() }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+    // Compose 1.7 measures usePlatformDefaultWidth=false against the full display,
+    // even when the system gives the window less space. Keep platform measurement.
+    Dialog(onDismissRequest = { close() }, properties = DialogProperties(decorFitsSystemWindows = false)) {
+        val window = (LocalView.current.parent as DialogWindowProvider).window
+        DisposableEffect(window) {
+            window.setLayout(MATCH_PARENT, MATCH_PARENT)
+            onDispose { }
+        }
         Surface(color = fog, modifier = Modifier.fillMaxSize()) {
-            Column(Modifier.safeDrawingPadding().imePadding().padding(16.dp)) {
+            Column(Modifier.fillMaxSize().safeDrawingPadding().padding(start = 16.dp, top = 16.dp, end = 16.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text("队列 · " + count, Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
                     if (jobs.isNotEmpty() && "queueActions" in pc.features) {
@@ -381,14 +407,13 @@ internal fun QueueControls(app: CourierApp, pc: Pc, turn: Turn?, lane: JobLane?,
                         if (native == null && canAdd && jobs.isNotEmpty() && idle) TextButton({ ask(QueueAction.Resume, jobs.first()) }, enabled = !busy) { Text("继续执行") }
                     }
                 }
-                LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                LazyColumn(Modifier.weight(1f).fillMaxWidth(), contentPadding = PaddingValues(bottom = 16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     if (count == 0) item { Label("此会话没有待发送任务") }
                     if (snapshot != null) {
                         item { Label("$nativeName 已排队 · ${snapshot.count}（只读）", pine) }
                         itemsIndexed(snapshot.items) { index, text ->
-                            Text("${index + 1}. " + text.ifBlank { "未提供文字预览" },
-                                Modifier.fillMaxWidth().background(Color.White, rounded).padding(14.dp),
-                                maxLines = 5, overflow = TextOverflow.Ellipsis)
+                            QueueMessage(index, text, Modifier.fillMaxWidth().background(Color.White, rounded).padding(14.dp))
                         }
                         if (snapshot.items.size < snapshot.count) item {
                             Label(if (snapshot.items.isEmpty()) "$nativeName 当前仅显示排队数量"
@@ -400,7 +425,7 @@ internal fun QueueControls(app: CourierApp, pc: Pc, turn: Turn?, lane: JobLane?,
                         Column(Modifier.fillMaxWidth().background(Color.White, rounded).padding(14.dp)) {
                             val enabled = !busy && editing == null && held.isEmpty()
                             Row(verticalAlignment = Alignment.CenterVertically) {
-                                Text("${index + 1}. " + job.text, Modifier.weight(1f), maxLines = 5, overflow = TextOverflow.Ellipsis)
+                                QueueMessage(index, job.text, Modifier.weight(1f))
                                 if (steerTurn != null) TextButton({ ask(QueueAction.Steer, job) }, enabled = enabled) {
                                     Text("立即追加")
                                 }

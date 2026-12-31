@@ -28,6 +28,8 @@ npm run verify
 
 ### Focused checks
 
+Run `npm run version:next` once when preparing a new release. This updates both package files and Android, including its sequential `versionCode`. Minor and patch roll over after 9, so `0.8.9` becomes `0.9.0` and `0.9.9` becomes `1.0.0`.
+
 | What changed | What to run from the repository root |
 | --- | --- |
 | Routing, menus or permissions | `npm run test:smoke` |
