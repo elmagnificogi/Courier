@@ -333,7 +333,7 @@ export async function testMobileFlow(root: string, pin: string, tls: { ca: strin
     if (msg.type === "switchResult") switched.push(msg.id);
     if (msg.type === "error" && msg.id) rejected.push(msg.id);
     if (msg.type === "usageResult") usageResults.push(msg);
-    if (msg.type === "notice" && msg.text.includes("未授权")) approvalNotices.push(msg.text);
+    if (msg.type === "notice" && msg.text.includes("Codex 审批未通过")) approvalNotices.push(msg.text);
     if (msg.type === "view") current = msg.view;
     if (msg.type === "receipt" && msg.accepted) receipts.push(msg.id);
     if (msg.type === "outbox") lane = msg.lanes[0];
@@ -392,6 +392,7 @@ export async function testMobileFlow(root: string, pin: string, tls: { ca: strin
     assert.equal(store.selection(secondPin,target),"b");
     assert.ok(features.includes("fileResume") && features.includes("queueActions") && features.includes("queueSteer"));
     assert.ok(features.includes("sessionResync") && features.includes("historyVersion"));
+    assert.ok(features.includes("codexReview") && !features.includes("codexReviewSetup"));
     const history = {type:"history",target,session:"b",versioned:true};
     otherSocket.send(JSON.stringify({...history,id:randomUUID()}));
     await wait(()=>versions.length===1);
@@ -436,9 +437,16 @@ export async function testMobileFlow(root: string, pin: string, tls: { ca: strin
     assert.equal(ack!.checksum,sha("abcdef"));
     assert.equal(readFileSync(ack!.path!,"utf8"),"abcdef");
     assert.ok(service.idle());
+    // Re-pairing the same certificate before the next poll cannot revive an old connection.
+    const disconnected = new Promise<number>(resolve => otherSocket!.once("close",code => resolve(code)));
     assert.ok(store.revoke(secondPin));
     assert.equal(store.selection(secondPin,target),undefined);
-    otherSocket.close();
+    const replacement = store.issue();
+    assert.ok(store.approve(replacement,store.claim(replacement,secondPin,"test2")!));
+    otherSocket.send(JSON.stringify({type:"ping"}));
+    await wait(() => otherSocket?.readyState === WebSocket.CLOSED);
+    assert.equal(await disconnected,4003);
+    assert.ok(store.revoke(secondPin));
     const first = randomUUID();
     send("send", { id: first, text: "A" });
     await wait(() => !!current?.stop);
@@ -466,7 +474,6 @@ export async function testMobileFlow(root: string, pin: string, tls: { ca: strin
     assert.equal(store.task(first)?.status, "running");
     const denied: object[] = [];
     runs[0]!.writer.write = msg => { denied.push(msg); };
-    store.setReview("codex",pin,true);
     const approval = { threadId:"a", turnId:runs[0]!.turnId, itemId:randomUUID(), kind:"command",
       command:"git status --short", cwd:root };
     runs[0]!.writer.onEvent!({method:"item/commandExecution/requestApproval",id:72,params:approval});
@@ -478,12 +485,10 @@ export async function testMobileFlow(root: string, pin: string, tls: { ca: strin
     assert.equal(commands[0]?.command, approval.command);
     const decision = { ...inspect,id:randomUUID(),revision:current!.revision,
       action:"allowOnce", confirm:true, challenge:commands[0]!.challenge };
-    store.setReview("codex",pin,false);
-    send("codexReview",decision);
+    send("codexReview",{ ...decision,challenge:"0".repeat(64) });
     await wait(() => errors.length === 1);
-    assert.match(errors.pop()!, /未开通/);
+    assert.match(errors.pop()!, /已过期/);
     assert.equal(denied.length,0);
-    store.setReview("codex",pin,true);
     send("codexReview",{ ...inspect,id:randomUUID() });
     await wait(() => commands.length === 2);
     send("codexReview",{ ...decision,id:randomUUID(),challenge:commands[1]!.challenge });
@@ -493,7 +498,6 @@ export async function testMobileFlow(root: string, pin: string, tls: { ca: strin
     await wait(() => errors.length === 1);
     assert.match(errors.pop()!,/变化|提交/);
     assert.equal(denied.length,0);
-    store.setReview("codex",pin,false);
     const requests = ["other", "a", "a"];
     for (const [id, threadId] of requests.entries())
       runs[0]!.writer.onEvent!({method:"item/fileChange/requestApproval",id,params:{threadId,turnId:runs[0]!.turnId}});

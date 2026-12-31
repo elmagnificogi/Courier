@@ -472,11 +472,13 @@ async function testPendingQuestion() {
           selectedAllowlistOptionIds:choices,autoApproved:false,selectedOption:"runOnce"}}}});
       prepare();
       const pin=sha("one"), second=sha("two"), channel={}, reviews=new CursorReviews(store);
-      for (const who of [pin,second]) {
+      const pair=(who:string)=>{
         const ticket=store.issue();
         assert.ok(store.approve(ticket,store.claim(ticket,who,"test")!));
-        assert.ok(!store.canReviewCursor(who));
-      }
+      };
+      // A phone paired on a previous version, without any per-IDE grant.
+      store.db.prepare("INSERT INTO devices VALUES(?,?,?)").run(pin,"existing",1);
+      pair(second);
       const history=new CursorHistory("demo - Cursor");
       history.list=async()=>[{id:session,title:"demo",file:"",time:now}];
       history.read=async()=>latest;
@@ -492,7 +494,7 @@ async function testPendingQuestion() {
           assert.equal(text,undefined);
           assert.equal(control?.commandHash,sha(desktopCommand));
           if(control!.action!=="inspect"){
-            if(revoked)store.setCursorReview(pin,false);
+            if(revoked)store.revoke(pin);
             guard!();
             assert.equal(control?.key,nativeKey);
             clicks.push(control!.action);
@@ -512,19 +514,19 @@ async function testPendingQuestion() {
         assert.ok(!JSON.stringify(response).includes("sample-value"));
         return {...inspect,id:randomUUID(),action:"allowOnce",confirm:true,challenge:response.challenge} as const;
       };
-      await assert.rejects(read(),/未开通/);
-      assert.deepEqual(reviews.accessChange(channel,pin),{type:"cursorReviewAccess",enabled:false});
-      store.setCursorReview(pin,true);
-      assert.deepEqual(reviews.accessChange(channel,pin),{type:"cursorReviewAccess",enabled:true});
-      assert.equal(reviews.accessChange(channel,pin),undefined);
-      assert.equal(reviews.accessChange({},second)?.enabled,false);
+      await assert.rejects(reviews.handle({},sha("unpaired"),inspect,agent,current),/配对已失效/);
       const beforeRevocation=await read();
-      store.setCursorReview(pin,false);
-      assert.equal(reviews.accessChange(channel,pin)?.enabled,false);
-      store.setCursorReview(pin,true);
-      assert.equal(reviews.accessChange(channel,pin)?.enabled,true);
+      store.revoke(pin);
+      await assert.rejects(read(),/配对已失效/);
+      pair(pin);
       await assert.rejects(reviews.handle(channel,pin,beforeRevocation,agent,current),/已过期/);
-      await assert.rejects(reviews.handle(channel,second,inspect,agent,current),/未开通/);
+      const previous=await read();
+      // A fresh pairing must invalidate even a preview with no intervening traffic.
+      store.db.prepare("UPDATE devices SET created=2 WHERE pin=?").run(pin);
+      await assert.rejects(reviews.handle(channel,pin,previous,agent,current),/已变化/);
+      const secondChannel={};
+      const other=await reviews.handle(secondChannel,second,inspect,agent,current);
+      assert.ok("challenge" in other && other.command===preview(command));
       await assert.rejects(reviews.handle(channel,pin,{...inspect,action:"deny"},agent,current),/已变化/);
       const first=await read();
       await assert.rejects(reviews.handle({},pin,first,agent,current),/已过期/);
@@ -555,9 +557,9 @@ async function testPendingQuestion() {
         await assert.rejects(reviews.handle(channel,pin,third,agent,current),/已过期/);
       } finally {Date.now=clock;}
       revoked=true;
-      await assert.rejects(reviews.handle(channel,pin,await read(),agent,current),/未开通/);
+      await assert.rejects(reviews.handle(channel,pin,await read(),agent,current),/配对已失效/);
       revoked=false;
-      store.setCursorReview(pin,true);
+      pair(pin);
       assert.deepEqual(clicks,[]);
       const decision=await read();
       const reply=await reviews.handle(channel,pin,decision,agent,current);
@@ -565,6 +567,7 @@ async function testPendingQuestion() {
       assert.ok(!JSON.stringify([decision,reply]).includes("demo-value"));
       await assert.rejects(read(),/已提交/);
       await assert.rejects(new CursorReviews(store).handle({},pin,inspect,agent,current),/已提交/);
+      await assert.rejects(reviews.handle(secondChannel,second,{...decision,challenge:other.challenge},agent,current),/已提交/);
       put("another",{type:2,toolFormerData:{name:"run_terminal_command_v2",toolCallId:"last",status:"loading",
         params:JSON.stringify({command,cwd}),additionalData:{status:"pending",reviewData:{status:"Requested",
           isShowingInput:false,selectedAllowlistOptionIds:[],autoApproved:false,selectedOption:"skip"}}}});
@@ -581,7 +584,7 @@ async function testPendingQuestion() {
       assert.deepEqual(clicks,["allowOnce","deny"]);
       assert.ok(!JSON.stringify(store.db.prepare("SELECT * FROM question_receipts").all()).includes(command));
       store.revoke(pin);
-      assert.ok(!store.canReviewCursor(pin));
+      assert.ok(!store.authorized(pin) && store.authorized(second));
       agent.close();
       console.log("mobile: simulated manual Cursor approval, skip, device scope, expiry, UI changes, revoke and lost receipt passed");
     } finally {

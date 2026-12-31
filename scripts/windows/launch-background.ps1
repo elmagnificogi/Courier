@@ -12,6 +12,8 @@ if ($TrayOnly) {
   $existing = $null
   if ([Threading.Mutex]::TryOpenExisting(("Local\CourierTray-" + $root.ToLowerInvariant().Replace('\','_')), [ref]$existing)) {
     $existing.Dispose()
+    . (Join-Path $PSScriptRoot "tray-refresh.ps1")
+    Restart-LegacyCourierTray $root (Get-Date)
     return
   }
 }

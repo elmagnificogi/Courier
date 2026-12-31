@@ -83,14 +83,12 @@ export class MobileStore {
       "CREATE TABLE IF NOT EXISTS selections(pin TEXT, target TEXT, choice TEXT, PRIMARY KEY(pin,target));" +
       "CREATE TABLE IF NOT EXISTS reading(pin TEXT, scope TEXT, anchor TEXT, offset INTEGER, stamp INTEGER, PRIMARY KEY(pin,scope));" +
       "CREATE TABLE IF NOT EXISTS devices(pin TEXT PRIMARY KEY, label TEXT, created INTEGER);" +
-      "CREATE TABLE IF NOT EXISTS cursor_review_devices(pin TEXT PRIMARY KEY, paired INTEGER NOT NULL);" +
       "CREATE TABLE IF NOT EXISTS question_receipts(id TEXT PRIMARY KEY, state TEXT, created INTEGER);" +
       "CREATE TABLE IF NOT EXISTS tickets(hash TEXT PRIMARY KEY, expires INTEGER, pin TEXT, label TEXT, code TEXT);" +
       "CREATE TABLE IF NOT EXISTS tasks(seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE, data TEXT);" +
       "CREATE INDEX IF NOT EXISTS task_turn ON tasks(json_extract(data,'$.target')," +
       "json_extract(data,'$.session'),json_extract(data,'$.turnId')) WHERE json_extract(data,'$.status')='done';" +
       "CREATE TABLE IF NOT EXISTS outbox(scope TEXT PRIMARY KEY, data TEXT NOT NULL);" +
-      "CREATE TABLE IF NOT EXISTS codex_review_devices(pin TEXT PRIMARY KEY, paired INTEGER NOT NULL);" +
       "CREATE TABLE IF NOT EXISTS task_receipts(id TEXT PRIMARY KEY);" +
       "INSERT OR IGNORE INTO task_receipts SELECT id FROM tasks;");
     this.sync = new SessionJournal(this.db);
@@ -134,39 +132,16 @@ export class MobileStore {
     const row = this.db.prepare("DELETE FROM tickets WHERE hash=? AND code=? AND expires>? RETURNING pin,label")
       .get(sha(token), code, Date.now());
     if (!row) return false;
-    this.db.prepare("DELETE FROM cursor_review_devices WHERE pin=?").run(row.pin!);
-    this.db.prepare("DELETE FROM codex_review_devices WHERE pin=?").run(row.pin!);
     this.db.prepare("INSERT OR REPLACE INTO devices VALUES (?,?,?)").run(row.pin!, row.label!, Date.now());
     return true;
   }
 
+  pairedAt(pin: string) {
+    return this.db.prepare("SELECT created FROM devices WHERE pin=?").get(pin)?.created as number | undefined;
+  }
+
   authorized(pin: string) {
-    return !!this.db.prepare("SELECT 1 FROM devices WHERE pin=?").get(pin);
-  }
-
-  canReviewCodex(pin: string) {
-    return !!this.db.prepare("SELECT 1 FROM devices d JOIN codex_review_devices r ON d.pin=r.pin AND d.created=r.paired WHERE d.pin=?").get(pin);
-  }
-
-  canReviewCursor(pin: string) {
-    return !!this.db.prepare("SELECT 1 FROM devices d JOIN cursor_review_devices r ON d.pin=r.pin AND d.created=r.paired WHERE d.pin=?").get(pin);
-  }
-
-  // Local administration only. Pairing a phone never grants terminal review.
-  setCursorReview(pin: string, enabled: boolean, paired?: number) {
-    this.setReview("cursor", pin, enabled, paired);
-  }
-
-  setReview(ide: "codex" | "cursor", pin: string, enabled: boolean, paired?: number) {
-    const table = ide === "codex" ? "codex_review_devices" : "cursor_review_devices";
-    const device = this.db.prepare("SELECT created FROM devices WHERE pin=?").get(pin);
-    if (!device) throw new Error("请使用已配对手机的完整指纹。");
-    if (paired !== undefined && paired !== device.created) throw new Error("配对已变化，请重新选择设备。");
-    if (enabled) {
-      const result = this.db.prepare(`INSERT OR REPLACE INTO ${table} SELECT pin,created FROM devices WHERE pin=? AND created=?`)
-        .run(pin,device.created!);
-      if (!result.changes) throw new Error("配对已变化，请重新选择设备。");
-    } else this.db.prepare(`DELETE FROM ${table} WHERE pin=? AND paired=?`).run(pin,device.created!);
+    return this.pairedAt(pin) != null;
   }
 
   receipt(id: string) {
@@ -212,8 +187,6 @@ export class MobileStore {
 
   revoke(pin: string) {
     this.db.prepare("DELETE FROM reading WHERE pin=?").run(pin);
-    this.db.prepare("DELETE FROM cursor_review_devices WHERE pin=?").run(pin);
-    this.db.prepare("DELETE FROM codex_review_devices WHERE pin=?").run(pin);
     this.db.prepare("DELETE FROM selections WHERE pin=?").run(pin);
     return this.db.prepare("DELETE FROM devices WHERE pin=?").run(pin).changes === 1;
   }

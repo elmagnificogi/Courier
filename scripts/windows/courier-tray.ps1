@@ -14,6 +14,8 @@ if (!$SelfTest -and !$TrayOnly) {
 Set-Location -LiteralPath $root
 . (Join-Path $PSScriptRoot "watch-control.ps1")
 . (Join-Path $PSScriptRoot "tray-state.ps1")
+. (Join-Path $PSScriptRoot "tray-refresh.ps1")
+$menuMarker = Get-CourierTrayMenuMarker $root
 $version = (Get-Content -LiteralPath "package.json" -Encoding UTF8 -Raw | ConvertFrom-Json).version
 $launcher = Join-Path $PSScriptRoot "start-courier.ps1"
 $node = $env:COURIER_NODE
@@ -53,7 +55,7 @@ function Start-TrayCommand([string]$action) {
       }
     }
   } else {
-    if ($action -cnotmatch '^(tray-list|tray-pair|revoke [a-f0-9]{64}|(?:cursor|codex)-review [a-f0-9]{64} (on|off) [0-9]{1,16})$') { throw "设备操作无效。" }
+    if ($action -cnotmatch '^(tray-list|tray-pair|revoke [a-f0-9]{64})$') { throw "设备操作无效。" }
     if (!(Test-Path -LiteralPath (Join-Path $root ".git")) -and (Test-Path -LiteralPath (Join-Path $root "dist\mobile\cli.js"))) {
       $info.Arguments = "dist/mobile/cli.js " + $action
     } else {
@@ -125,11 +127,26 @@ function Stop-CourierService {
     if (!$proc.WaitForExit(5000)) { throw "等待退出超时。" }
   } finally { $proc.Dispose() }
 }
+# User-confirmed exit has the same scope as the local stop command. Restart
+# and upgrade still require the stricter idle checks in Stop-CourierService.
+function Stop-CourierForExit {
+  & (Join-Path $PSScriptRoot "stop-courier.ps1") | Out-Null
+}
+function Request-CourierExit {
+  $message = "退出 Courier 将停止后台服务和看护进程，断开手机和 IM。正在进行的任务跟踪和文件传输会中断。"
+  if ($tray.pending) { $message += "托盘预约也会取消。" }
+  if (!(Confirm-Choice "$message`n确认退出吗？")) { return $false }
+  Stop-CourierForExit
+  if ((Get-CourierWatch) -or (Get-CourierStatus)) { throw "后台仍在运行，请稍后重试。" }
+  Set-IdleAction ""
+  return $true
+}
 function Show-ServiceUpdate([string]$approvedToken = "") {
   $worker = Start-TrayCommand "update"
   $errors = $worker.StandardError.ReadToEndAsync()
   $state = @{ line = $worker.StandardOutput.ReadLineAsync(); stopped = $false; installing = $false; token = ""; defer = $false }
   $form = [Windows.Forms.Form]::new()
+  $form.Icon = $tray.brand
   $form.Text = "Courier · 更新服务"
   $form.ClientSize = [Drawing.Size]::new(450,165)
   $form.StartPosition = "CenterScreen"
@@ -174,7 +191,7 @@ function Show-ServiceUpdate([string]$approvedToken = "") {
         if (!$state.token) { throw "无法核对目标版本，请重新检查。" }
         if (!$state.defer -and !$approvedToken -and !(Confirm-Choice "服务正在使用，改为空闲后更新？")) { return }
         Set-IdleAction "update" $state.token
-        & $finish "已安排空闲后更新。可在托盘菜单取消，退出托盘后自动取消。"
+        & $finish "已安排空闲后更新。可在托盘菜单取消，退出 Courier 后自动取消。"
         return
       }
       $install.Visible = $false
@@ -239,6 +256,7 @@ function Show-ServiceUpdate([string]$approvedToken = "") {
 function Show-Pairing {
   if (!(Get-CourierStatus)) { throw "请先启动 Courier 服务。" }
   $form = [Windows.Forms.Form]::new()
+  $form.Icon = $tray.brand
   $form.Text = "Courier · 添加手机"
   $form.ClientSize = [Drawing.Size]::new(400,470)
   $form.StartPosition = "CenterScreen"
@@ -281,9 +299,9 @@ function Show-Pairing {
       if ($eventData.qr) {
         $state.image = [IO.MemoryStream]::new([Convert]::FromBase64String($eventData.qr))
         $pic.Image = [Drawing.Image]::FromStream($state.image)
-        $tip.Text = "请用 Courier 扫码，三分钟内有效。请勿转发。"
+        $tip.Text = "请用 Courier 扫码，三分钟内有效。请勿转发。`n请仅绑定可信手机，配对后手机可远程操作本机。"
       } elseif ($null -ne $eventData.device) {
-        $tip.Text = "申请设备 $($eventData.device) ，请核对后输入手机上的六位确认码。"
+        $tip.Text = "配对后手机可远程执行命令。请输入六位确认码。`n申请设备 $($eventData.device)"
         $allow.Enabled = $code.Enabled = $true
         [void]$code.Focus()
       } else {
@@ -317,25 +335,6 @@ function Set-DeviceRows($list, [switch]$failed) {
   try {
     foreach ($phone in $list) {
       $row = $devices.DropDownItems.Add(("$($phone.label) · $($phone.pin.Substring(0,8))").Replace("&","&&"))
-      foreach ($ide in "Cursor","Codex") {
-        $review = $row.DropDownItems.Add("$ide 逐条审批")
-        $review.Checked = [bool]$phone.($ide + "Review")
-        $review.Tag = @{ device=$phone; ide=$ide }
-        $review.Add_Click({
-          $device = $this.Tag.device
-          $name = $this.Tag.ide
-          $mode = if ($this.Checked) { "off" } else { "on" }
-          $question = if ($this.Checked) { "关闭这台手机的 $name 逐条审批？" } else {
-            "允许这台手机查看 $name 当前待审批的终端命令，并逐条选择仅允许一次或跳过？授权持续到关闭或重新配对。"
-          }
-          if (Confirm-Choice "$question`n$($device.label)`n$($device.pin)") {
-            try { Show-Notice (Invoke-MobileCommand ($name.ToLowerInvariant() + "-review " + $device.pin + " " + $mode + " " + $device.created)) }
-            catch { Show-Notice $_.Exception.Message }
-            Start-DeviceRead
-          }
-        })
-      }
-      [void]$row.DropDownItems.Add("-")
       $revoke = $row.DropDownItems.Add("撤销配对")
       $revoke.Tag = $phone
       $revoke.Add_Click({
@@ -358,7 +357,7 @@ function Update-CourierMenu {
   $status.Text = "Courier v$version · $($status.Text)"
   $icon.Text = $status.Text
   $startItem.Enabled = !$tray.loading -and !$health -and !$watching
-  $restart.Enabled = $stopItem.Enabled = !$tray.pending -and (($health -and $health.busy -eq $false) -or (!$health -and $watching))
+  $restart.Enabled = !$tray.pending -and (($health -and $health.busy -eq $false) -or (!$health -and $watching))
   $updateItem.Enabled = !$tray.pending
   $deferred.Visible = [bool]$tray.pending -or [bool]$health.busy
   $deferred.Text = if (!$tray.pending) { "空闲后重启服务" } elseif ($tray.pending.action -eq "update") { "取消空闲后更新" } else { "取消空闲后重启" }
@@ -373,8 +372,12 @@ try {
   $pulse.Interval = 300
   $pulse.Add_Tick({ Update-TrayState })
   $icon.ContextMenuStrip = $menu
-  $status = $menu.Items.Add("Courier $version")
-  $status.Enabled = $false
+  $status = [Windows.Forms.ToolStripLabel]::new("Courier $version")
+  $status.Image = $tray.brand.ToBitmap()
+  $status.ImageAlign = [Drawing.ContentAlignment]::MiddleLeft
+  $status.TextAlign = [Drawing.ContentAlignment]::MiddleLeft
+  $status.Padding = [Windows.Forms.Padding]::new(5,3,4,3)
+  [void]$menu.Items.Add($status)
   $startItem = $menu.Items.Add("启动服务")
   $startItem.Add_Click({ try { Start-CourierService } catch { Show-Notice $_.Exception.Message } })
   $restart = $menu.Items.Add("重启服务")
@@ -388,13 +391,7 @@ try {
   $deferred = $menu.Items.Add("空闲后重启服务")
   $deferred.Add_Click({
     if ($tray.pending) { Set-IdleAction ""; return }
-    if (Confirm-Choice "当前任务结束后自动重启服务？退出托盘会取消预约。") { Set-IdleAction "restart" }
-  })
-  $stopItem = $menu.Items.Add("停止服务")
-  $stopItem.Add_Click({
-    if (Confirm-Choice "停止本机 Courier？手机和 IM 将断开。") {
-      try { Stop-CourierService } catch { Show-Notice $_.Exception.Message }
-    }
+    if (Confirm-Choice "当前任务结束后自动重启服务？退出 Courier 会取消预约。") { Set-IdleAction "restart" }
   })
   [void]$menu.Items.Add("-")
   $pairItem = $menu.Items.Add("配对二维码")
@@ -417,13 +414,32 @@ try {
     })
   }
   [void]$menu.Items.Add("-")
-  $quit = $menu.Items.Add("仅退出托盘")
-  $quit.Add_Click({ [Windows.Forms.Application]::ExitThread() })
+  $quit = $menu.Items.Add("退出 Courier")
+  $quit.Add_Click({
+    # The confirmation dialog pumps messages. Pause any pending idle action.
+    $pulse.Stop()
+    try {
+      if (Request-CourierExit) {
+        [Windows.Forms.Application]::ExitThread()
+        return
+      }
+    } catch { Show-Notice ("Courier 未退出，已保留托盘。`n" + $_.Exception.Message) }
+    $pulse.Start()
+  })
   $menu.Add_Opening({ Update-CourierMenu; $tray.nextCheck = 0 })
   Update-CourierMenu
   if ($SelfTest) {
     if (!(Test-Path -LiteralPath $launcher) -or !(Test-Path -LiteralPath "scripts\windows\tray-update.cjs") -or
-        $menu.Items.Count -ne 12 -or $updateItem.Text -ne "更新服务") { throw "托盘初始化失败。" }
+        !(Test-Path -LiteralPath "scripts\windows\stop-courier.ps1") -or $menu.Items.Count -ne 11 -or
+        $quit.Text -ne "退出 Courier" -or $updateItem.Text -ne "更新服务") { throw "托盘初始化失败。" }
+    if (!$status.Image -or $tray.brand.Width -ne 48 -or $tray.icons.Count -ne 4) { throw "Courier icon missing" }
+    foreach ($stateIcon in $tray.icons.Values) {
+      $sample = $stateIcon.ToBitmap()
+      try {
+        if ($sample.GetPixel(14,20).ToArgb() -ne $status.Image.GetPixel(14,20).ToArgb() -or
+            $sample.GetPixel(39,39).ToArgb() -eq $status.Image.GetPixel(39,39).ToArgb()) { throw "Tray icon or badge mismatch" }
+      } finally { $sample.Dispose() }
+    }
     & {
       # Only the test scope sees these service doubles.
       $test = @{ restart=0; update=0; reads=0 }
@@ -458,14 +474,31 @@ try {
       Receive-TrayHealth $idle
       Receive-TrayHealth $idle
       if ($test.update -ne 1 -or $tray.pending) { throw "update count" }
-      Set-DeviceRows -list @(@{label="test";pin=("a"*64);created=1;cursorReview=$true;codexReview=$false})
-      if ($devices.DropDownItems[0].DropDownItems.Count -ne 4) { throw "device menu" }
+      Set-DeviceRows -list @(@{label="test";pin=("a"*64);created=1})
+      $actions = $devices.DropDownItems[0].DropDownItems
+      if ($actions.Count -ne 1 -or $actions[0].Text -ne "撤销配对") { throw "device menu" }
+      $test.confirm = $false
+      $test.stops = 0
+      function Confirm-Choice($message) { return $test.confirm }
+      function Stop-CourierForExit { $test.stops++ }
+      Set-IdleAction "restart"
+      if ((Request-CourierExit) -or $test.stops -or !$tray.pending) { throw "cancelled exit" }
+      $test.confirm = $true
+      try { [void](Request-CourierExit); throw "live worker ignored" }
+      catch { if ($_.Exception.Message -notlike "后台仍在运行*") { throw } }
+      function Get-CourierStatus { return $null }
+      function Get-CourierWatch { return @{state="waiting"} }
+      try { [void](Request-CourierExit); throw "live supervisor ignored" }
+      catch { if ($_.Exception.Message -notlike "后台仍在运行*") { throw } }
+      function Get-CourierWatch { return $null }
+      if (!(Request-CourierExit) -or $tray.pending -or $test.stops -ne 3) { throw "full exit" }
     }
     Write-Output "Courier tray self-test OK"
     return
   }
   try { $acquired = $mutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $acquired = $true }
   if (!$acquired) { return }
+  $loadedMenu = [Threading.Mutex]::new($false, $menuMarker)
   $icon.Text = "Courier $version"
   $icon.Visible = $true
   $pulse.Start()
@@ -475,8 +508,10 @@ try {
   if ($pulse) { $pulse.Dispose() }
   $icon.Visible = $false
   $icon.Dispose()
+  if ($status -and $status.Image) { $status.Image.Dispose() }
   $menu.Dispose()
   if ($tray) { Close-TrayState }
+  if ($loadedMenu) { $loadedMenu.Dispose() }
   if ($acquired) { $mutex.ReleaseMutex() }
   $mutex.Dispose()
 }

@@ -16,7 +16,6 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
@@ -24,7 +23,9 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -252,7 +253,8 @@ fun Home(app: CourierApp) {
             verticalArrangement = Arrangement.spacedBy(14.dp)) {
             if (pcs.isEmpty()) item {
                 Column(Modifier.fillMaxWidth().background(Color(0xFF104B43), rounded).padding(24.dp)) {
-                    Icon(Icons.AutoMirrored.Filled.Send, null, tint = mint, modifier = Modifier.size(40.dp))
+                    Image(painterResource(R.drawable.courier_logo), contentDescription = "Courier",
+                        modifier = Modifier.size(48.dp).clip(RoundedCornerShape(12.dp)))
                     Spacer(Modifier.height(22.dp))
                     Text("连接第一台电脑", fontSize = 24.sp, fontWeight = FontWeight.Bold, color = Color.White)
                     Spacer(Modifier.height(12.dp))

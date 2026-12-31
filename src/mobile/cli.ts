@@ -46,8 +46,7 @@ async function main() {
   const fileRelay = join(mobileDir, "relay.json");
   if (action === "tray-list") {
     console.log(JSON.stringify({
-      devices: store.db.prepare("SELECT pin,label,created FROM devices ORDER BY created DESC").all()
-        .map(row => ({ ...row, cursorReview: store.canReviewCursor(String(row.pin)), codexReview: store.canReviewCodex(String(row.pin)) })),
+      devices: store.db.prepare("SELECT pin,label,created FROM devices ORDER BY created DESC").all(),
       active: store.history().filter(t => ["running","queued","tracking","question"].includes(t.status)).length
     }));
     return;
@@ -70,18 +69,7 @@ async function main() {
     return;
   }
   if (action === "list") {
-    console.table(store.db.prepare("SELECT pin,label,datetime(created/1000, 'unixepoch','localtime') AS paired FROM devices").all()
-        .map(row => ({ ...row, cursorReview: store.canReviewCursor(String(row.pin)), codexReview: store.canReviewCodex(String(row.pin)) })));
-    return;
-  }
-  if (action === "cursor-review" || action === "codex-review") {
-    const ide = action === "codex-review" ? "codex" : "cursor";
-    const mode = process.argv[4];
-    if (!pin || (mode !== "on" && mode !== "off")) throw new Error(action + " <手机完整指纹> on|off");
-    const paired = process.argv[5];
-    store.setReview(ide, pin, mode === "on", paired === undefined ? undefined : Number(paired));
-    const name = ide === "codex" ? "Codex" : "Cursor";
-    console.log(mode === "on" ? "已开启这台手机的 " + name + " 逐条审批。旧版手机请重新连接。" : "已关闭这台手机的 " + name + " 审批。");
+    console.table(store.db.prepare("SELECT pin,label,datetime(created/1000, 'unixepoch','localtime') AS paired FROM devices").all());
     return;
   }
   if (action === "revoke" && pin) {
@@ -94,7 +82,7 @@ async function main() {
     return;
   }
   const gui = action === "tray-pair";
-  if (!gui && action !== "pair" && action !== "enable") throw new Error("可用命令为 pair、enable、status、list、cursor-review <指纹> on|off、revoke <指纹>、disable、relay-import <本机配置文件>、relay-off");
+  if (!gui && action !== "pair" && action !== "enable") throw new Error("可用命令为 pair、enable、status、list、revoke <指纹>、disable、relay-import <本机配置文件>、relay-off");
   const host = mobileAddress() ?? "";
   const relay = forPhone(readRelay(fileRelay));
   if (!host && !relay) throw new Error("请连接 ZeroTier，或导入本机中转配置。");
@@ -126,7 +114,7 @@ async function main() {
         const rl = createInterface({ input: process.stdin, output: process.stdout });
         try {
           if (gui) console.log(JSON.stringify({device:req.label}));
-          const code = await rl.question(gui ? "" : "申请设备 " + req.label + "。请输入手机显示的六位确认码以授权，回车拒绝：",
+          const code = await rl.question(gui ? "" : "设备 " + req.label + " 配对后可下发任务和审批命令。请输入手机上的六位确认码，回车拒绝：",
             { signal: AbortSignal.any([cancel.signal, AbortSignal.timeout(Math.max(1, until - Date.now()))]) });
           const approved = store.approve(token, code.trim());
           if (gui) console.log(JSON.stringify({ approved }));

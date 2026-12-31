@@ -1,4 +1,4 @@
-﻿# Paper plane from ic_courier.xml. Clone before releasing the native HICON.
+﻿# Keep the supplied icon intact and draw the service status in its lower-right corner.
 Add-Type -AssemblyName System.Net.Http
 if (!("CourierTrayIcons" -as [type])) {
   Add-Type -ReferencedAssemblies System.Drawing -TypeDefinition @'
@@ -8,18 +8,14 @@ using System.Drawing.Drawing2D;
 using System.Runtime.InteropServices;
 public static class CourierTrayIcons {
   [DllImport("user32.dll")] private static extern bool DestroyIcon(IntPtr icon);
-  public static Icon Create(string color) {
-    using (var image = new Bitmap(48,48))
+  public static Icon Create(Icon logo, string color) {
+    using (var image = logo.ToBitmap())
     using (var g = Graphics.FromImage(image))
-    using (var baseColor = new SolidBrush(Color.FromArgb(18,74,67)))
-    using (var plane = new SolidBrush(Color.FromArgb(160,247,212)))
+    using (var rim = new SolidBrush(Color.FromArgb(7,65,63)))
     using (var dot = new SolidBrush(ColorTranslator.FromHtml(color))) {
       g.SmoothingMode = SmoothingMode.AntiAlias;
-      g.FillEllipse(baseColor,0,0,46,46);
-      g.FillPolygon(plane, new[]{new Point(5,21),new Point(37,9),new Point(26,38),new Point(20,26)});
-      g.FillPolygon(baseColor, new[]{new Point(18,27),new Point(31,15),new Point(23,28)});
-      g.FillEllipse(baseColor,27,27,21,21);
-      g.FillEllipse(dot,30,30,16,16);
+      g.FillEllipse(rim,30,30,18,18);
+      g.FillEllipse(dot,32,32,14,14);
       var handle = image.GetHicon();
       try { return (Icon)Icon.FromHandle(handle).Clone(); }
       finally { DestroyIcon(handle); }
@@ -36,15 +32,18 @@ function New-TrayState {
   $client = [Net.Http.HttpClient]::new($handler)
   $client.Timeout = [TimeSpan]::FromSeconds(2)
   $client.MaxResponseContentBufferSize = 65536
+  $brand = [Drawing.Icon]::new((Join-Path $PSScriptRoot "courier.ico"),48,48)
   return @{
     client=$client; pending=$null; idle=0; health=$null; watching=$false; loading=$true
     deviceJob=$null; deviceList=$null; nextCheck=0; reading=$null
-    icons=@{ starting=[CourierTrayIcons]::Create("#ACB9C1"); offline=[CourierTrayIcons]::Create("#FF554D")
-      running=[CourierTrayIcons]::Create("#38E884"); busy=[CourierTrayIcons]::Create("#FFBF24") }
+    brand=$brand
+    icons=@{ starting=[CourierTrayIcons]::Create($brand,"#ACB9C1"); offline=[CourierTrayIcons]::Create($brand,"#FF554D")
+      running=[CourierTrayIcons]::Create($brand,"#38E884"); busy=[CourierTrayIcons]::Create($brand,"#FFBF24") }
   }
 }
 function Close-TrayState {
   $tray.client.Dispose()
+  $tray.brand.Dispose()
   foreach ($value in $tray.icons.Values) { $value.Dispose() }
   if ($tray.deviceJob) { $tray.deviceJob.child.Dispose() }
 }

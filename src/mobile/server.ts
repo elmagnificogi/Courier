@@ -116,7 +116,8 @@ export async function serveMobile(store: MobileStore, host: string, port: number
   }, (_req, res) => { res.writeHead(404).end(); });
   server.maxConnections = 32;
   const wss = new WebSocketServer({ server, path: "/mobile/v1", maxPayload: 80000, perMessageDeflate: false });
-  const clients = new Map<WebSocket, string>();
+  const clients = new Map<WebSocket, { pin:string; paired:number }>();
+  const connected = (pin: string) => [...clients.values()].some(client => client.pin === pin);
   const transfers = new FileTransfers(store.dir);
   const files = new WeakMap<WebSocket, MobileFiles>();
   const active = new Set<string>();
@@ -135,8 +136,8 @@ export async function serveMobile(store: MobileStore, host: string, port: number
   let plan: Plan | undefined;
   const launches = new Map<string, number>();
   const allowed = (socket: WebSocket) => {
-    const pin = clients.get(socket);
-    return pin && store.authorized(pin);
+    const client = clients.get(socket);
+    return client && store.pairedAt(client.pin) === client.paired;
   };
   const broadcast = (event: object) => {
     for (const socket of clients.keys()) if (allowed(socket)) emit(socket, event);
@@ -160,7 +161,7 @@ export async function serveMobile(store: MobileStore, host: string, port: number
   function clearPlan() {
     const pin = plan?.pin;
     plan = undefined;
-    if (pin && ![...clients.values()].includes(pin)) browsers.delete(pin);
+    if (pin && !connected(pin)) browsers.delete(pin);
   }
   async function maintain(job:Plan) {
     if (!maintenance || maintaining || restarting || closed || !store.authorized(job.pin) || !canMaintain())
@@ -189,7 +190,7 @@ export async function serveMobile(store: MobileStore, host: string, port: number
   }
   const reasons = new Map<string, string>();
   const sendLanes = (socket: WebSocket) => {
-    const owner = clients.get(socket);
+    const owner = clients.get(socket)?.pin;
     if (!owner || !allowed(socket) || !streams.has(socket)) return;
     emit(socket, { type: "outbox", lanes: outbox.list().filter(l => l.owner === owner)
       .map(lane => ({ target: lane.target, session: lane.session, version: lane.version, title: lane.title,
@@ -229,7 +230,7 @@ export async function serveMobile(store: MobileStore, host: string, port: number
     return browser;
   };
   function toDevice(pin: string, message: object) {
-    for (const [socket, owner] of clients) if (pin === owner && allowed(socket)) emit(socket, message);
+    for (const [socket, owner] of clients) if (pin === owner.pin && allowed(socket)) emit(socket, message);
   }
   function show(pin: string, b: Browser, view: View, force = false) {
     if (closed || browsers.get(pin) !== b) return;
@@ -284,7 +285,7 @@ export async function serveMobile(store: MobileStore, host: string, port: number
         (!old || old.session !== view.session || old.projectKey !== view.projectKey || old.busy))
       b.codex?.rpc.prepareWriter?.();
     if ((view.cursorApproval || view.codexApproval) && old?.revision !== view.revision &&
-        [...clients].some(([socket, owner]) => owner === pin && allowed(socket) && socket.readyState === WebSocket.OPEN))
+        [...clients].some(([socket, owner]) => owner.pin === pin && allowed(socket) && socket.readyState === WebSocket.OPEN))
       logger.info((view.codexApproval ? "Codex" : "Cursor") + " approval notice sent to paired mobile connection");
     if (view.target === "codex:local" && !view.question && !view.questionHidden && !view.busy &&
         view.turnId && !view.readOnly && old?.revision !== view.revision)
@@ -796,7 +797,7 @@ export async function serveMobile(store: MobileStore, host: string, port: number
         const task = running.get(scopeOf(msg.target,msg.session));
         return view && task ? {view,task} : undefined;
       });
-      if (allowed(socket) && store.canReviewCodex(pin)) emit(socket,result);
+      if (allowed(socket)) emit(socket,result);
       return;
     }
     if (msg.type === "cursorReview") {
@@ -813,7 +814,7 @@ export async function serveMobile(store: MobileStore, host: string, port: number
         if (agent.info.agentWindow && view?.cursorApproval) return {view,task:live};
         return view && task ? {view,task} : undefined;
       });
-      if (allowed(socket) && store.canReviewCursor(pin)) emit(socket,result);
+      if (allowed(socket)) emit(socket,result);
       if (msg.action !== "inspect") void refresh(true).catch(() => undefined);
       return;
     }
@@ -1022,11 +1023,11 @@ export async function serveMobile(store: MobileStore, host: string, port: number
       if (agent instanceof LocalCodex) {
         if (view.session) writers.set(view.session, agent);
         const sender = lane?.owner ?? initiator;
-        agent.canReviewCommand = () => !!sender && !closed && store.canReviewCodex(sender);
+        agent.canReviewCommand = () => !!sender && !closed && store.authorized(sender);
         agent.onUnsupportedApproval = () => {
           const owner = lane?.owner ?? initiator;
           if (owner && !closed && writers.get(task.session) === agent)
-            toDevice(owner, { type: "notice", text: "Codex 请求了权限，Courier 未授权。请在电脑上核对任务结果。" });
+            toDevice(owner, { type: "notice", text: "本次 Codex 审批未通过，可能已超时或暂不支持手机处理。请在电脑上核对任务结果。" });
         };
         agent.onView = next => {
           if (closed || writers.get(next.session) !== agent) return;
@@ -1455,13 +1456,15 @@ export async function serveMobile(store: MobileStore, host: string, port: number
     if (params.get("stream") === "1") streams.set(socket, new TextStream(req.headers["x-courier-resume"]));
     const offset = Number(params.get("since"));
     const authorize = () => {
+      const paired = store.pairedAt(pin);
+      if (paired == null) return false;
       clearInterval(timer);
-      clients.set(socket, pin);
+      clients.set(socket, {pin, paired});
       browse(pin);
       emit(socket, { type: "ready", v: 1, version, maintenance: maintenanceText, scheduled:!!plan, name, pin: identity.pin, ...(host ? {} : { routes: paths.routes }),
         features: [...(streams.has(socket) ? ["fileSearch", "moveQueue", "fileResume", "queueActions", "queueReceipts", "receiptBatch", "switchAck", "reading", "outbox", "parallel", "tracking", "stream", "delivery", "usage", "historyDelta", "historyVersion", "pageAudit", "streamResume", "sessionResync", ...(local ? ["steer", "steerPosition", "queueSteer", "queueRestore"] : [])] : []), "history", "receipts", "delta", "files", "imagePreview", "codexProjects", ...(launch ? ["launchDesktop"] : []),
-          ...(local ? ["codexReviewSetup", ...(codexReviews.accessChange(socket,pin)?.enabled ? ["codexReview"] : [])] : []),
-          ...(access?.cursor ? ["cursorReviewSetup","agentReview", ...(reviews.accessChange(socket,pin)?.enabled ? ["cursorReview"] : [])] : []),
+          ...(local ? ["codexReview"] : []),
+          ...(access?.cursor ? ["cursorReview","agentReview"] : []),
           ...(launch && access?.cursor ? ["launchAgents"] : []), ...(maintenance ? ["restart", "idleMaintenance"] : []),
           ...(maintenance?.upgrade ? ["upgrade"] : [])] });
       if (streams.has(socket)) emit(socket, { type: "reading", rows: store.reading(pin) });
@@ -1469,16 +1472,15 @@ export async function serveMobile(store: MobileStore, host: string, port: number
       sendLanes(socket);
       void refresh(true);
       void replay(socket, Number.isSafeInteger(offset) && offset > 0 ? offset : 0).catch(() => socket.terminate());
+      return true;
     };
     socket.on("close", () => { clearInterval(timer); clients.delete(socket);
-      if (plan?.pin !== pin && ![...clients.values()].includes(pin)) browsers.delete(pin);
+      if (plan?.pin !== pin && !connected(pin)) browsers.delete(pin);
       void files.get(socket)?.close(); });
-    if (store.authorized(pin)) authorize();
-    else {
+    if (!authorize()) {
       emit(socket, { type: "unpaired" });
       timer = setInterval(() => {
-        if (store.authorized(pin)) authorize();
-        else if (Date.now() > deadline) socket.close(4003, "expired");
+        if (!authorize() && Date.now() > deadline) socket.close(4003, "expired");
       }, 750);
     }
     let count = 0, reads = 0, priority = 0, chunks = 0, previews = 0, reset = Date.now();
@@ -1554,18 +1556,7 @@ export async function serveMobile(store: MobileStore, host: string, port: number
         broadcast({ type: "maintenanceState", text: result });
       }
     }
-    for (const [socket,pin] of clients) {
-      if (!allowed(socket)) socket.close(4003, "revoked");
-      else {
-        if (local) {
-          const codexChange = codexReviews.accessChange(socket,pin);
-          if (codexChange) emit(socket,codexChange);
-        }
-        if (!access?.cursor) continue;
-        const change = reviews.accessChange(socket,pin);
-        if (change) emit(socket,change);
-      }
-    }
+    for (const socket of clients.keys()) if (!allowed(socket)) socket.close(4003, "revoked");
     void refresh(!!plan && !!plan.checks).catch(() => logger.warn("手机窗口刷新失败"));
   }, 2000);
   return { server, paths, idle: () => !plan && !maintaining && !restarting && idle(), close: () => {

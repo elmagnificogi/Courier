@@ -16,7 +16,7 @@ async function main() {
   const input = fromLink ? process.argv[2] : await cli.question("在手机点「配对 → 生成邀请链接 → 生成链接」，粘贴链接后按回车\n");
   const invite = parseInvitation(input);
   console.log("中转服务器 " + invite.host + ":" + invite.port);
-  console.log("绑定后，这台手机可读取本机 IDE 对话、访问共享文件并下发任务。仅使用你本人手机生成的邀请。");
+  console.log("绑定后，这台手机可读取本机 IDE 对话、访问共享文件、下发任务和审批命令。仅使用你本人手机生成的邀请。");
   console.log("请核对手机上显示的电脑名为 " + name + "。");
   if (fromLink && (await cli.question("输入 Y 继续，回车退出  ")).trim().toUpperCase() !== "Y") return;
   const store = new MobileStore();

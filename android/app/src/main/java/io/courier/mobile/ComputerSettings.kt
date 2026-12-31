@@ -53,10 +53,6 @@ internal fun ComputerSettings(app: CourierApp, back: () -> Unit) {
                         if (!pc.online && pc.lastOnline > 0) Label("最后在线  " + messageTime(pc.lastOnline))
                         Label("Courier " + pc.version.ifEmpty { if (pc.online) "电脑端未上报版本" else "尚未获取版本" } +
                             if (upgrade) "  ·  可更新至 " + release?.version else "")
-                        if (pc.online && ("cursorReviewSetup" in pc.features || "cursorReview" in pc.features ||
-                                pc.windows.any { it.ide.equals("cursor", true) })) {
-                            Label("Cursor 审批 · " + pc.cursorReviewHint(), if ("cursorReview" in pc.features) pine else muted)
-                        }
                         if (pc.maintenance.isNotEmpty()) Label(pc.maintenance, pine)
                         Row(Modifier.horizontalScroll(rememberScrollState())) {
                             TextButton({ name = pc.endpoint.name; dialog = "name" }) { Text("改名") }
@@ -71,10 +67,6 @@ internal fun ComputerSettings(app: CourierApp, back: () -> Unit) {
                                 FilterChip(pc.mode == mode, { app.setMode(pin, mode) }, { Text(mode.label) },
                                     enabled = pc.endpoint.paths(mode).isNotEmpty())
                             }
-                        }
-                        if (pc.online && "codexReviewSetup" in pc.features) {
-                            if ("codexReview" in pc.features) Label("Codex 审批 · 已开启逐条命令审批", pine)
-                            else Label("Codex 审批 · 可在电脑托盘的「管理配对设备」中授权本手机")
                         }
                         if (pc.endpoint.relay == null) Label("未配置中转，直连或扫码同步")
                         if (upgrade && "upgrade" !in pc.features) Label("请在电脑端手动更新或启用远程升级。")

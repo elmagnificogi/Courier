@@ -136,12 +136,21 @@ class ProtocolTest {
         assertNotNull(ReviewTarget.current(agents.copy(features = agents.features + "agentReview"), cursorNotice.target))
     }
 
-    @Test fun cursorReviewFollowsThisComputersGrantWithoutLosingThePendingTurn() {
+    @Test fun pairedPhoneCanReviewWithoutSeparateSetup() {
+        val pc = reviewPc().copy(features = setOf("cursorReview", "agentReview", "codexReview"))
+        assertNotNull(ReviewTarget.current(pc, cursorNotice.target))
+        val codex = cursorNotice.copy(target = "codex:local", codexApproval = true, cursorApproval = false, commandReview = true)
+        val codexPc = questionPc(codex).copy(features = pc.features)
+        assertNotNull(ReviewTarget.current(codexPc, codex.target))
+        assertNull(ReviewTarget.current(codexPc.disconnected("offline"), codex.target))
+    }
+
+    @Test fun legacyPcCanChangeReviewAccessWithoutLosingThePendingTurn() {
         val target = cursorNotice.target
         val waiting = reviewPc().copy(features = setOf("cursorReviewSetup", "files"))
         val enable = obj("type" to "cursorReviewAccess", "enabled" to true)
         assertNull(ReviewTarget.current(waiting, target))
-        assertTrue(waiting.cursorReviewHint().contains("管理配对设备"))
+        assertTrue(waiting.cursorReviewHint(cursorNotice).contains("更新"))
         val granted = waiting.update(enable)
         assertEquals(waiting.turns, granted.turns)
         assertTrue("files" in granted.features)
@@ -201,7 +210,7 @@ class ProtocolTest {
         assertNull(CommandReview.read(target, reply, "i", 100))
         assertNull(CommandReview.read(target, reply.put("challenge", pin), "other", 100))
         assertNull(CommandReview.read(target, reply.put("command", "a\u202eb"), "i", 100))
-        assertEquals("此手机未开通 Cursor 审批。", CommandReview.error("此手机未开通 Cursor 审批。"))
+        assertEquals("手机配对已失效，请重新连接。", CommandReview.error("手机配对已失效，请重新连接。"))
         assertFalse(CommandReview.error("unexpected value").contains("unexpected"))
     }
 

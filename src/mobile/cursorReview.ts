@@ -19,28 +19,16 @@ const stale = "审批已变化，请重新核对。";
 const expired = "审批已过期，请重新核对。";
 const submitted = "已提交过本次审批，请等待 Cursor 更新。";
 const uncertain = "无法确认 Cursor 是否收到操作，请核对原会话，勿重复提交。";
-const visibleErrors = new Set([stale, expired, submitted, "此手机未开通 Cursor 审批。", "正在核对审批，请稍候。",
+const unpaired = "手机配对已失效，请重新连接。";
+const visibleErrors = new Set([stale, expired, submitted, unpaired, "正在核对审批，请稍候。",
   "命令包含敏感信息或无法完整显示，请在 Cursor 核对。", "未匹配到当前审批的完整命令和按钮，请在 Cursor 核对。",
   "当前审批不支持手机处理，请在 Cursor 核对。"]);
 
 // Per TLS connection, not per device. No command text or decision is stored.
 export class CursorReviews {
   private readonly challenges = new WeakMap<object, Challenge>();
-  private readonly advertised = new WeakMap<object, boolean>();
   private readonly busy = new Set<string>();
   constructor(private readonly store: MobileStore, private readonly ide: "Cursor" | "Codex" = "Cursor") {}
-  private enabled(pin: string) {
-    return this.ide === "Cursor" ? this.store.canReviewCursor(pin) : this.store.canReviewCodex(pin);
-  }
-
-  // Only a UI hint. Every inspect and final decision still rechecks the database.
-  accessChange(channel: object, pin: string) {
-    const enabled = this.enabled(pin);
-    if (this.advertised.get(channel) === enabled) return;
-    this.advertised.set(channel,enabled);
-    this.challenges.delete(channel);
-    return {type:this.ide === "Cursor" ? "cursorReviewAccess" : "codexReviewAccess", enabled};
-  }
 
   async handle(channel: object, pin: string, msg: ReviewMessage, agent: Pick<NativeCursor,"reviewTerminal">,
     current: () => {view: View; task: Task} | undefined) {
@@ -51,8 +39,10 @@ export class CursorReviews {
     if (this.busy.has(msg.target)) throw new Error("正在核对审批，请稍候。");
     const prior = this.challenges.get(channel);
     this.challenges.delete(channel);
+    const paired = this.store.pairedAt(pin);
+    if (paired == null) throw new Error(unpaired);
     const check = () => {
-      if (!this.enabled(pin)) throw new Error("此手机未开通 " + this.ide + " 审批。");
+      if (this.store.pairedAt(pin) !== paired) throw new Error(unpaired);
       const pair = current();
       const flag = codex ? "codexApproval" : "cursorApproval";
       if (!pair || !pair.view[flag] || pair.view.readOnly || pair.view.minimized || !pair.view.busy ||
@@ -70,7 +60,7 @@ export class CursorReviews {
     try {
       const details = await agent.reviewTerminal(task, msg.action, (digest, key, commit) => {
         if (task !== check()) throw new Error(stale);
-        binding = sha(JSON.stringify([pin,task.id,msg.target,msg.session,msg.turnId,msg.revision,digest,key]));
+        binding = sha(JSON.stringify([pin,paired,task.id,msg.target,msg.session,msg.turnId,msg.revision,digest,key]));
         if (!inspect && binding !== prior?.binding) throw new Error(stale);
         if (commit) {
           // Claim before invoking the native button. A lost response must not

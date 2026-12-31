@@ -8,7 +8,7 @@
 
 1. 在 Android 8.0 或更新的手机上安装 [Courier-Android-vX.Y.Z.apk](https://github.com/elmagnificogi/Courier/releases/latest)。在电脑上[启动 Courier](desktop.md#第一次启动)。沿用默认的 `BRIDGE_BACKEND_MODE=cdp` 即可，无需配置机器人或打开 IDE 调试端口。
 2. 让手机和电脑加入同一个 ZeroTier 网络，确认两边都已授权并拿到虚拟 IP。只用中转的电脑，先[导入这台电脑的配置](relay.md#手动导入独立配置)。
-3. 电脑上右键托盘里的纸飞机，点「配对二维码」。用源码启动的，也可以在项目目录另开一个终端执行 `npm run mobile:pair`。二维码 **3 分钟**内有效。
+3. 电脑上右键托盘里的绿色 C 图标，点「配对二维码」。用源码启动的，也可以在项目目录另开一个终端执行 `npm run mobile:pair`。二维码 **3 分钟**内有效。
 4. 手机上点「配对」扫码。电脑上核对申请配对的手机型号，输入**手机显示的 6 位确认码**。手机上的「我的电脑」里能看到这台电脑在线，就可以[选会话发任务](mobile-tasks.md)了。
 
 终端里的二维码扫不出来，可以打开 `artifacts/mobile/pair.png`，或把终端输出的配对信息粘贴到手机里。二维码和配对信息都不要转发。
@@ -83,7 +83,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\windows\regist
 
 ## 管理授权
 
-配对后，手机能看这台电脑的可见会话、手机任务记录和共享文件，还能给本机代理发任务。只绑定自己控制的设备。[执行命令的审批权](mobile-tasks.md#逐条审批)需要单独开启。
+配对后，手机能看这台电脑的可见会话、手机任务记录和共享文件，也能下发任务和[逐条审批命令](mobile-tasks.md#逐条审批)。只绑定自己控制的设备。撤销配对会同时取消这些能力。
 
 在「设置 → 管理电脑」选「移除配对」，核对电脑名后确认。手机会清掉对应的配对、草稿、会话标记和离线缓存，电脑在线时还会尝试撤销授权。
 

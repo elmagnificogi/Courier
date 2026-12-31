@@ -28,4 +28,7 @@ else {
     New-Item -Path "$base\shell\open" | Out-Null
     New-Item -Path $open -Value $command | Out-Null
 }
+$icon = (Join-Path $PSScriptRoot 'courier.ico') + ',0'
+if (!(Test-Path -LiteralPath "$base\DefaultIcon")) { New-Item -Path "$base\DefaultIcon" | Out-Null }
+Set-Item -LiteralPath "$base\DefaultIcon" -Value $icon
 Write-Host 'Courier links enabled for this user.'

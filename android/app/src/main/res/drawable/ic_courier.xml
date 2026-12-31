@@ -1,5 +1,23 @@
-<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="48dp" android:height="48dp" android:viewportWidth="48" android:viewportHeight="48">
-    <path android:fillColor="#124A43" android:pathData="M0 0H48V48H0Z"/>
-    <path android:fillColor="#A0F7D4" android:pathData="M7,22L41,8L30,40L23,27L7,22Z"/>
-    <path android:fillColor="#124A43" android:pathData="M21,27L35,14L25,29Z"/>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp" android:height="24dp"
+    android:viewportWidth="1124" android:viewportHeight="1124">
+    <!-- A transparent silhouette for Android status icons and themed launchers. -->
+    <path android:fillColor="#FFFFFFFF" android:pathData="
+        M601,504
+        C597,491 644,452 644,420
+        Q644,401 617,401
+        C563,401 445,474 376,560
+        C307,647 327,720 445,720
+        C570,720 739,622 899,475
+        C919,458 926,462 913,482
+        C770,704 541,878 346,878
+        C232,877 158,826 158,722
+        C158,513 452,301 657,301
+        C734,301 774,323 774,365
+        C774,422 695,485 629,503
+        Q604,512 601,504 Z"/>
+    <path android:fillColor="#FFFFFFFF" android:pathData="
+        M860,449 L921,377 Q925,372 933,372 L1016,370
+        Q1027,370 1021,379 L980,440 Q978,443 974,443
+        L862,456 Q855,457 860,449 Z"/>
 </vector>

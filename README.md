@@ -1,4 +1,4 @@
-# Courier
+# <img src="docs/images/courier.jpg" alt="" width="42" height="42" align="absmiddle"> Courier
 
 Courier 让你在手机上接着用电脑里的 Codex 和 Cursor。
 
@@ -36,7 +36,7 @@ Codex 用本机已经登录的 Codex CLI。Cursor 在 Windows x64 上正常打�
 
 在 Android 8.0 或更新的手机上装好 [Courier APK](https://github.com/elmagnificogi/Courier/releases/latest)，让手机和电脑加入同一个 ZeroTier 网络。
 
-右键 Windows 托盘里的纸飞机，点「配对二维码」。也可以在 Courier 目录另开一个终端执行 `npm run mobile:pair`。
+右键 Windows 托盘里的绿色 C 图标，点「配对二维码」。也可以在 Courier 目录另开一个终端执行 `npm run mobile:pair`。
 
 ![Windows 托盘菜单中的「配对二维码」入口](docs/images/windows_tray.png)
 

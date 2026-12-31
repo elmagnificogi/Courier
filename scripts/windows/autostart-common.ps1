@@ -60,5 +60,6 @@ function Set-CourierStartupLink([string]$scriptPath = "", [string]$folder = [Env
   $link.TargetPath = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
   $link.Arguments = '-NoProfile -STA -WindowStyle Hidden -ExecutionPolicy Bypass -File "' + $scriptPath + '"'
   $link.WorkingDirectory = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
+  $link.IconLocation = (Join-Path $PSScriptRoot "courier.ico") + ",0"
   $link.Save()
 }

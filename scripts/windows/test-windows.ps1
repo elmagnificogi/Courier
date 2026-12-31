@@ -29,6 +29,8 @@ try {
   $testLink = Get-CourierStartupPath $dir
   Set-CourierStartupLink $trayFile $dir
   if (!(Test-Path -LiteralPath $testLink)) { throw "Missing shortcut" }
+  $startupLink = (New-Object -ComObject WScript.Shell).CreateShortcut($testLink)
+  if ($startupLink.IconLocation -notmatch 'courier\.ico,\s*0$') { throw "Startup icon missing" }
   Set-CourierStartupLink -folder $dir
   if (Test-Path -LiteralPath $testLink) { throw "Stale shortcut" }
   $foreign = (New-Object -ComObject WScript.Shell).CreateShortcut($testLink)
@@ -40,6 +42,36 @@ try {
   $refs = @("UIAutomationClient","UIAutomationTypes","WindowsBase") | ForEach-Object { "/reference:$framework\WPF\$_.dll" }
   & "$framework\csc.exe" /nologo /target:exe /platform:x64 /reference:System.Web.Extensions.dll @refs "/out:$dir\test.exe" "$PSScriptRoot\CursorWindow.cs"
   if ($LASTEXITCODE) { throw "Cursor UI Automation build failed" }
+  # A stale tray can display the current service version and still keep its old menu.
+  . (Join-Path $PSScriptRoot "tray-refresh.ps1")
+  $folder = Join-Path $dir "scripts\windows"
+  [void][IO.Directory]::CreateDirectory($folder)
+  $menuFile = Join-Path $folder "courier-tray.ps1"
+  $stateFile = Join-Path $folder "tray-state.ps1"
+  $iconFile = Join-Path $folder "courier.ico"
+  $marker = $null
+  try {
+    [IO.File]::WriteAllText($menuFile,"menu 1")
+    [IO.File]::WriteAllText($stateFile,"state 1")
+    [IO.File]::WriteAllText($iconFile,"icon 1")
+    $marker = [Threading.Mutex]::new($false, (Get-CourierTrayMenuMarker $dir))
+    if (!(Test-CourierTrayMenu $dir)) { throw "Matching tray not detected" }
+    [IO.File]::WriteAllText($menuFile,"menu 2")
+    if (Test-CourierTrayMenu $dir) { throw "Stale menu accepted" }
+    [IO.File]::WriteAllText($menuFile,"menu 1")
+    [IO.File]::WriteAllText($stateFile,"state 2")
+    if (Test-CourierTrayMenu $dir) { throw "Stale tray state accepted" }
+    [IO.File]::WriteAllText($stateFile,"state 1")
+    [IO.File]::WriteAllText($iconFile,"icon 2")
+    if (Test-CourierTrayMenu $dir) { throw "Stale tray icon accepted" }
+  } finally {
+    if ($marker) { $marker.Dispose() }
+    [IO.File]::Delete($menuFile)
+    [IO.File]::Delete($stateFile)
+    [IO.File]::Delete($iconFile)
+    [IO.Directory]::Delete($folder)
+    [IO.Directory]::Delete((Join-Path $dir "scripts"))
+  }
   & $trayFile -SelfTest
   Write-Output "Windows logon, shortcut migration, native helper, tray and idle actions passed"
 } finally {

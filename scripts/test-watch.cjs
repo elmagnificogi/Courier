@@ -3,7 +3,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
-const { spawn } = require("node:child_process");
+const { spawn, execFileSync } = require("node:child_process");
 const { once } = require("node:events");
 const { setTimeout: delay } = require("node:timers/promises");
 
@@ -73,13 +73,13 @@ async function test() {
   try {
     fs.mkdirSync(file("dist"));
     fs.mkdirSync(file("scripts/windows"), {recursive:true});
-    for (const name of ["courier-watch.cjs", "launch-background.ps1"])
+    for (const name of ["courier-watch.cjs", "launch-background.ps1", "tray-refresh.ps1", "watch-control.ps1", "stop-courier.ps1"])
       fs.copyFileSync(path.join(__dirname, "windows", name), file("scripts/windows/" + name));
     fs.writeFileSync(file("run.cjs"), 'require("./scripts/windows/courier-watch.cjs").watch(true,' +
       '{startup:1400,interval:100,timeout:120,misses:3,stable:60000,backoff:[100,250,600,1200]})');
     fs.writeFileSync(file("dist/index.js"), worker);
-    // A detached tray stub exits immediately, like the user's "exit tray"
-    // command. Health polls must not turn into an unconditional respawn loop.
+    // The detached stub exits immediately. Health polls must not cause
+    // an unconditional respawn loop.
     fs.writeFileSync(file("scripts/windows/courier-tray.ps1"), [
       "param([switch]$TrayOnly)",
       'if (!$TrayOnly -or ![IO.File]::Exists($env:COURIER_NODE)) { exit 2 }',
@@ -140,8 +140,20 @@ async function test() {
         const background = launch(false, oneShot);
         await until(() => read("tmp/courier-watch.json").includes('"running"'));
         await delay(500);
-        stop();
-        await until(() => background.exitCode === 0);
+        // The tray's explicit exit uses the local stop script, including while busy.
+        if (oneShot) {
+          mode("busy");
+          await until(() => read("seen") === "busy");
+          const attempts = count();
+          execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+            "-File", file("scripts/windows/stop-courier.ps1")], {cwd:dir, windowsHide:true, timeout:15000});
+          await until(() => background.exitCode === 0);
+          assert.equal(read("tmp/courier-watch.json"), "");
+          assert.equal(count(), attempts);
+        } else {
+          stop();
+          await until(() => background.exitCode === 0);
+        }
         if (!oneShot) fs.unlinkSync(preference);
         assert.equal(trayCount(), 4);
       }

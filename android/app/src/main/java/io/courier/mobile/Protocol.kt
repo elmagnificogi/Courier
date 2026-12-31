@@ -218,16 +218,15 @@ internal data class ReviewTarget private constructor(val pin: String, val target
         "target" to target, "session" to session, "turnId" to turnId, "revision" to revision, "action" to action)
 }
 
-internal fun Pc.cursorReviewHint(turn: Turn? = null): String = when {
+internal fun Pc.cursorReviewHint(turn: Turn): String = when {
     !online -> "等待电脑重新连接"
-    turn != null && !live(turn.target) -> "等待当前会话同步"
-    turn != null && "agentReview" !in features && windows.any { it.target == turn.target && it.agentWindow } ->
+    !live(turn.target) -> "等待当前会话同步"
+    "agentReview" !in features && windows.any { it.target == turn.target && it.agentWindow } ->
         "此版本不支持 Agents 审批，请更新电脑端 Courier。"
-    turn?.readOnly == true -> "请切回正在运行的 Cursor 会话。"
-    turn?.minimized == true -> "请先还原 Cursor 窗口。"
-    "cursorReview" in features -> if (turn == null) "已开启逐条审批" else "尚未匹配到当前命令，正在等待同步。"
-    "cursorReviewSetup" in features -> "这台手机尚未授权。请在该电脑的 Courier 托盘中选择「管理配对设备 → 本手机 → Cursor 逐条审批」。"
-    else -> "电脑未提供手机审批。请更新并重启该电脑的 Courier，再核对手机授权。"
+    turn.readOnly -> "请切回正在运行的 Cursor 会话。"
+    turn.minimized -> "请先还原 Cursor 窗口。"
+    "cursorReview" in features -> "尚未匹配到当前命令，正在等待同步。"
+    else -> "电脑未提供手机审批，请更新并重启电脑端 Courier。"
 }
 
 internal enum class ReviewChoice(val action: String, val label: String) {
@@ -245,7 +244,7 @@ internal class CommandReview private constructor(val target: ReviewTarget, val c
     }
 
     companion object {
-        private val errors = setOf("此手机未开通 Cursor 审批。", "审批已变化，请重新核对。", "审批已过期，请重新核对。",
+        private val errors = setOf("手机配对已失效，请重新连接。", "审批已变化，请重新核对。", "审批已过期，请重新核对。",
             "命令包含敏感信息或无法完整显示，请在 Cursor 核对。", "未匹配到当前审批的完整命令和按钮，请在 Cursor 核对。",
             "已提交过本次审批，请等待 Cursor 更新。", "无法确认 Cursor 是否收到操作，请核对原会话，勿重复提交。",
             "当前审批不支持手机处理，请在 Cursor 核对。", "正在核对审批，请稍候。")
@@ -469,6 +468,7 @@ data class Pc(val endpoint: Endpoint, val status: String = "正在连接", val o
                 code = "", synced = emptySet(), firstSnapshot = true, sessions = emptyMap(),
                 controlId = "", controlOk = false)
         }
+        // Older PCs can still change their advertised capabilities while connected.
         "codexReviewAccess" -> if (!online || "codexReviewSetup" !in features) this
             else copy(features = if (m.opt("enabled") == true) features + "codexReview" else features - "codexReview")
         "cursorReviewAccess" -> if (!online || "cursorReviewSetup" !in features) this
