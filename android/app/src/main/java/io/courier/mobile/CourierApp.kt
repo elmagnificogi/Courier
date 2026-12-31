@@ -346,8 +346,8 @@ class CourierApp : Application() {
     internal fun updateRoute() = pcs.values.filter { it.mode != RouteMode.DIRECT && it.endpoint.relay != null }
         .maxByOrNull { it.lastOnline }?.endpoint?.relay
     internal val updates by lazy { ReleaseChecks(preferences, ::updateRoute) }
-    internal val desktopUpdates get() = updates.release?.let { release ->
-        pcs.values.any { release.desktopUpdate(it.version) }
+    internal val hasUpdate get() = updates.release?.let { release ->
+        release.phoneUpdate(BuildConfig.VERSION_NAME) || pcs.values.any { release.desktopUpdate(it.version) }
     } == true
     internal var invitation by mutableStateOf<PendingInvite?>(null)
 

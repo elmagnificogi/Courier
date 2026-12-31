@@ -10,14 +10,17 @@ import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.activity.compose.BackHandler
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -102,7 +105,7 @@ data class AppSettings(
 data class TaskAlert(val title: String, val text: String)
 
 @Composable
-private fun SettingsGroup(title: String, content: @Composable ColumnScope.() -> Unit) {
+internal fun SettingsGroup(title: String, content: @Composable ColumnScope.() -> Unit) {
     Text(title, Modifier.padding(start = 8.dp, top = 18.dp, bottom = 8.dp),
         color = pine, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
     Surface(color = Color.White, shape = rounded) { Column(content = content) }
@@ -169,18 +172,32 @@ private fun SyncDiagnostics(app: CourierApp, back: () -> Unit) {
     }
 }
 
+private enum class SettingsPage { Computers, Updates, Diagnostics }
+
+@Composable
+private fun SettingsLink(title: String, detail: String, update: Boolean = false, open: () -> Unit) {
+    Row(Modifier.fillMaxWidth().clickable(role = Role.Button, onClick = open)
+        .padding(horizontal = 18.dp, vertical = 16.dp), verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(title, Modifier.weight(1f), color = ink, fontWeight = FontWeight.Medium)
+        if (update) UpdateDot()
+        Label(detail, if (update) pine else muted)
+        Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, Modifier.size(20.dp), tint = muted)
+    }
+}
+
 @Composable
 fun SettingsScreen(app: CourierApp, back: () -> Unit) {
-    var diagnostics by remember { mutableStateOf(false) }
-    if (diagnostics) {
-        BackHandler { diagnostics = false }
-        SyncDiagnostics(app) { diagnostics = false }
-        return
-    }
-    var managing by remember { mutableStateOf(false) }
-    if (managing) {
-        BackHandler { managing = false }
-        ComputerSettings(app) { managing = false }
+    var page by rememberSaveable { mutableStateOf<SettingsPage?>(null) }
+    val scroll = rememberScrollState()
+    page?.let { current ->
+        val close = { page = null }
+        BackHandler(onBack = close)
+        when (current) {
+            SettingsPage.Computers -> ComputerSettings(app, close)
+            SettingsPage.Updates -> UpdateSettings(app, close)
+            SettingsPage.Diagnostics -> SyncDiagnostics(app, close)
+        }
         return
     }
     val settings = app.settings
@@ -194,17 +211,17 @@ fun SettingsScreen(app: CourierApp, back: () -> Unit) {
             IconButton(back) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "返回") }
             Text("设置", fontSize = 22.sp, fontWeight = FontWeight.Bold)
         }
-        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState())
+        Column(Modifier.fillMaxWidth().verticalScroll(scroll)
             .padding(start = 16.dp, end = 16.dp, bottom = 28.dp)) {
-            SettingsGroup("电脑与版本") {
-                TextButton({ managing = true }, Modifier.fillMaxWidth()) {
-                    if (app.desktopUpdates) {
-                        UpdateDot()
-                        Spacer(Modifier.width(8.dp))
+            Surface(Modifier.padding(top = 12.dp), color = Color.White, shape = rounded) {
+                Column {
+                    SettingsLink("电脑管理", "${app.pcs.size} 台") { page = SettingsPage.Computers }
+                    HorizontalDivider(Modifier.padding(horizontal = 18.dp), color = fog)
+                    val update = app.hasUpdate
+                    SettingsLink("版本与更新", if (update) "有可用更新" else "v" + BuildConfig.VERSION_NAME, update) {
+                        page = SettingsPage.Updates
                     }
-                    Text("管理电脑 · " + app.pcs.size)
                 }
-                UpdateSettings(app)
             }
             SettingsGroup("显示") {
                 Option("隐藏 IP 地址", "电脑列表只显示名称和连接状态", settings.hideIp) {
@@ -272,7 +289,7 @@ fun SettingsScreen(app: CourierApp, back: () -> Unit) {
                     TextButton({ app.clearCache() }) { Text("清除离线缓存") }
                 }
             }
-            TextButton({ diagnostics = true }, Modifier.padding(start = 12.dp)) { Text("同步诊断") }
+            TextButton({ page = SettingsPage.Diagnostics }, Modifier.padding(start = 12.dp)) { Text("同步诊断") }
             SettingsGroup("任务提醒") {
                 Option("提问和审批提醒", "有问题待回答，或 Cursor、Codex 等待审批时通知", settings.questionAlerts) {
                     app.updateSettings(settings.copy(questionAlerts = it))

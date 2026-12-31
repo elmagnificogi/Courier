@@ -201,7 +201,7 @@ fun Home(app: CourierApp) {
             Button(onClick = { pairing = true }, contentPadding = PaddingValues(horizontal = 14.dp)) {
                 Icon(Icons.Default.Add, null); Text("配对")
             }
-            val hasUpdate = app.updates.release?.phoneUpdate(BuildConfig.VERSION_NAME) == true || app.desktopUpdates
+            val hasUpdate = app.hasUpdate
             IconButton({ settingsOpen = true }) {
                 BadgedBox(badge = { if (hasUpdate) UpdateDot() }) {
                     Icon(Icons.Default.Settings, if (hasUpdate) "设置，有可用更新" else "设置", tint = pine)

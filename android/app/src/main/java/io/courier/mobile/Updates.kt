@@ -6,11 +6,19 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.provider.Settings
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.core.content.FileProvider
 import kotlinx.coroutines.*
 import okhttp3.Call
@@ -46,6 +54,8 @@ internal class ReleaseChecks(private val prefs: SharedPreferences, private val r
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     var release by mutableStateOf(Release.decode(prefs.getString("latestRelease", null)))
         private set
+    var lastSuccess by mutableLongStateOf(prefs.getLong("lastReleaseSuccess", 0))
+        private set
     var checking by mutableStateOf(false)
         private set
     var problem by mutableStateOf("")
@@ -69,7 +79,8 @@ internal class ReleaseChecks(private val prefs: SharedPreferences, private val r
                         coroutineContext.ensureActive()
                         cached?.takeIf { release?.let { old -> newer(old.version, it.version) } != true } ?: throw e
                     }
-                prefs.edit().putString("latestRelease", fresh.encode()).apply()
+                lastSuccess = System.currentTimeMillis()
+                prefs.edit().putString("latestRelease", fresh.encode()).putLong("lastReleaseSuccess", lastSuccess).apply()
                 release = fresh
             } catch (e: Exception) {
                 coroutineContext.ensureActive()
@@ -205,7 +216,7 @@ private suspend fun download(app: CourierApp, release: Release, progress: (Strin
 }
 
 @Composable
-internal fun UpdateSettings(app: CourierApp) {
+internal fun UpdateSettings(app: CourierApp, back: () -> Unit) {
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
     var busy by remember { mutableStateOf("") }
@@ -214,57 +225,110 @@ internal fun UpdateSettings(app: CourierApp) {
     val checks = app.updates
     val release = checks.release
     var ready by remember(release) { mutableStateOf<File?>(null) }
-    fun action(label: String, block: suspend () -> Unit) {
+    fun install(release: Release) {
         if (busy.isNotEmpty()) return
-        busy = label
+        busy = if (ready == null) "正在连接更新源…" else "准备安装…"
         problem = ""
         job = scope.launch {
-            try { block() }
-            catch (e: Exception) {
+            try {
+                val cached = ready
+                val file = if (cached != null && withContext(Dispatchers.IO) { cached.exists() }) cached
+                    else download(app, release) { busy = it }.also { ready = it }
+                if (!context.packageManager.canRequestPackageInstalls()) {
+                    context.startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                        Uri.parse("package:" + context.packageName)))
+                    problem = "允许安装后，请再次点击安装。"
+                } else {
+                    val uri = FileProvider.getUriForFile(context, context.packageName + ".updates", file)
+                    context.startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(uri, "application/vnd.android.package-archive")
+                        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
+                }
+            } catch (e: Exception) {
                 coroutineContext.ensureActive()
                 problem = if (e is IllegalStateException) e.message.orEmpty() else "无法下载或读取安装包，请稍后再试。"
             } finally { busy = ""; job = null }
         }
     }
-    Column(Modifier.padding(horizontal = 18.dp, vertical = 10.dp)) {
-        Label("手机端 " + BuildConfig.VERSION_NAME + (release?.let { "  ·  最新正式版 " + it.version } ?: ""))
-        TextButton({
-            problem = ""
-            ready = null
-            checks.check(manual = true)
-        }, enabled = busy.isEmpty() && !checks.checking) {
-            if (release?.phoneUpdate(BuildConfig.VERSION_NAME) == true) {
-                UpdateDot()
-                Spacer(Modifier.width(8.dp))
-            }
-            Text(if (checks.checking) "检查中…" else "检查手机和电脑更新")
+    Column(Modifier.fillMaxSize()) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            IconButton(back) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "返回") }
+            Text("版本与更新", fontSize = 21.sp, fontWeight = FontWeight.Bold)
         }
-        if (checks.problem.isNotBlank()) Label(checks.problem, rust)
-        if (release != null) {
-            if (newer(release.version, BuildConfig.VERSION_NAME)) {
-                if (release.apkHash == null) Label("此版本没有可校验的 APK。")
-                else if (busy.isNotEmpty()) Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
-                    Label(busy, modifier = Modifier.weight(1f))
-                    TextButton({ job?.cancel() }) { Text("取消") }
-                } else TextButton({
-                    action(if (ready == null) "正在连接更新源…" else "准备安装…") {
-                        val cached = ready
-                        val file = if (cached != null && withContext(Dispatchers.IO) { cached.exists() }) cached
-                            else download(app, release) { busy = it }.also { ready = it }
-                        if (!context.packageManager.canRequestPackageInstalls()) {
-                            context.startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-                                Uri.parse("package:" + context.packageName)))
-                            problem = "允许安装后，请再次点击安装。"
-                        } else {
-                            val uri = FileProvider.getUriForFile(context, context.packageName + ".updates", file)
-                            context.startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(uri, "application/vnd.android.package-archive")
-                                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
-                        }
+        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState())
+            .padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 28.dp)) {
+            Surface(color = Color.White, shape = rounded) {
+                Row(Modifier.fillMaxWidth().padding(start = 18.dp, end = 10.dp, top = 12.dp, bottom = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(release?.let { "正式版 " + it.version } ?: "尚未获取正式版", fontWeight = FontWeight.SemiBold)
+                        if (release != null) Label(if (checks.lastSuccess > 0) "上次检查 " + messageTime(checks.lastSuccess)
+                            else "上次保存的版本")
+                        if (checks.problem.isNotBlank()) Label(checks.problem, rust)
                     }
-                }, enabled = busy.isEmpty() && !checks.checking) { Text(if (ready == null) "下载安装包" else "安装更新") }
-            } else Label("手机端暂无更新")
-            if (app.pcs.isNotEmpty()) Label("在管理电脑中查看各台电脑的版本和升级选项。")
+                    TextButton({
+                        problem = ""
+                        checks.check(manual = true)
+                    }, enabled = busy.isEmpty() && !checks.checking) {
+                        Text(if (checks.checking) "检查中…" else "检查更新")
+                    }
+                }
+            }
+            SettingsGroup("手机端") {
+                Column(Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 14.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (release?.phoneUpdate(BuildConfig.VERSION_NAME) == true) UpdateDot()
+                        Text("已安装 " + BuildConfig.VERSION_NAME, fontWeight = FontWeight.Medium)
+                    }
+                    when {
+                        busy.isNotEmpty() -> Row(verticalAlignment = Alignment.CenterVertically) {
+                            Label(busy, modifier = Modifier.weight(1f))
+                            TextButton({ job?.cancel() }) { Text("取消") }
+                        }
+                        release == null -> Unit
+                        release.phoneUpdate(BuildConfig.VERSION_NAME) -> TextButton(
+                            { install(release) }, enabled = !checks.checking
+                        ) { Text(if (ready == null) "下载 " + release.version else "安装更新") }
+                        newer(release.version, BuildConfig.VERSION_NAME) -> Label("此版本没有可校验的 APK。")
+                        newer(BuildConfig.VERSION_NAME, release.version) -> Label("已安装版本高于上次查到的正式版")
+                        else -> Label("已是最新版本")
+                    }
+                    if (problem.isNotBlank()) Label(problem, rust)
+                }
+            }
+            SettingsGroup("电脑端") {
+                val computers = app.settings.ordered(app.pcs.values)
+                if (computers.isEmpty()) Label("尚未配对电脑", modifier = Modifier.fillMaxWidth().padding(18.dp))
+                computers.forEachIndexed { index, pc ->
+                    key(pc.endpoint.pin) {
+                        if (index > 0) HorizontalDivider(Modifier.padding(horizontal = 18.dp), color = fog)
+                        ComputerVersion(app, pc, release)
+                    }
+                }
+            }
         }
-        if (problem.isNotBlank()) Label(problem, rust)
+    }
+}
+
+@Composable
+private fun ComputerVersion(app: CourierApp, pc: Pc, release: Release?) {
+    val upgrade = release?.desktopUpdate(pc.version) == true
+    Column(Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 14.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (upgrade) UpdateDot()
+            Text(pc.endpoint.name, Modifier.weight(1f), fontWeight = FontWeight.Medium)
+            Label(if (pc.online) "在线" else "离线", if (pc.online) pine else muted)
+        }
+        Label(when {
+            pc.version.isBlank() -> if (pc.online) "电脑端未上报版本" else "尚未获取版本"
+            !pc.online -> "上次连接 " + pc.version
+            else -> "已安装 " + pc.version
+        } + if (upgrade) "  ·  可更新至 " + release?.version else "")
+        if (pc.maintenance.isNotBlank()) Label(pc.maintenance, pine)
+        if (upgrade && pc.online && !pc.scheduled && "upgrade" !in pc.features) {
+            Label("请在电脑端手动更新或启用远程升级。")
+        }
+        MaintenanceButton(app, pc, MaintenanceAction.Upgrade)
     }
 }
