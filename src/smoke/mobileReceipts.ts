@@ -7,6 +7,7 @@ import { WebSocket } from "ws";
 import type { CursorFrame } from "../mobile/cursorUIA";
 import type { View } from "../mobile/desktop";
 import { ActiveWriterError, CodexRpc, LocalCodex } from "../mobile/localCodex";
+import { CodexQueues } from "../mobile/codexQueue";
 import { NativeCursor } from "../mobile/nativeCursor";
 import { serveMobile } from "../mobile/server";
 import { MobileStore, type Task } from "../mobile/store";
@@ -48,7 +49,12 @@ export async function testMobileReceipts(root:string, pin:string, tls:{key:strin
   const invite = store.issue();
   assert.ok(store.approve(invite,store.claim(invite,pin,"test")!));
   const ca = (await store.identity()).cert;
-  const reader = new CodexRpc("unused");
+  // Never let a developer's queue_1.sqlite mask an unimplemented mock RPC.
+  const home = join(root, "queue-ack");
+  class ReceiptReader extends CodexRpc {
+    override readonly queues = new CodexQueues(this, home, home);
+  }
+  const reader = new ReceiptReader("unused");
   const agent = new LocalCodex(reader,store);
   const thread = { id:randomUUID(), name:"queue", cwd:root };
   const text = "继续", target = agent.info.target, id = randomUUID();
@@ -60,6 +66,7 @@ export async function testMobileReceipts(root:string, pin:string, tls:{key:strin
   const blocked = new Promise<void>(resolve => { release = resolve; });
   reader.call = async <T>(method:string) => {
     if (method === "thread/list") return {data:[thread]} as T;
+    if (method === "thread/queue/list") return {data:[]} as T;
     if (method === "thread/read") { await blocked; return {thread} as T; }
     assert.equal(method,"thread/turns/list");
     return {data:submits && ++probes >= 2 ? [latest,old] : [old]} as T;
