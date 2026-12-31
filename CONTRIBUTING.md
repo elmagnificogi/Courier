@@ -1,14 +1,14 @@
 # Contributing to Courier
 
-Thanks for your interest in contributing to Courier. This document covers the basics.
+[Run Courier from source](README.md#从源码启动) · [Configure an IDE](docs/config.md) · [Build the Android app](docs/mobile.md#从源码构建) · [Build the relay](docs/relay.md#部署一台新的中转服务器)
 
 ## Getting Started
 
 1. Fork the repository
 2. Clone your fork locally
-3. Install dependencies: `npm install`
-4. Copy `.env.example` to `.env` and configure for your IDE
-5. Run in dev mode: `npm run dev`
+3. Use Node.js 22.13 or newer and run `npm ci --include=dev`.
+4. For a bot or a custom IDE configuration, choose a [sample configuration](docs/config.md#配置文件) and copy it to `.env`. Keep credentials out of Git.
+5. Run `npm run dev` and check [the local health endpoint](http://127.0.0.1:8787/health). Restart after editing the source.
 
 ## Development Workflow
 
@@ -25,6 +25,17 @@ npm run typecheck
 # Full verify (lint + typecheck + build)
 npm run verify
 ```
+
+### Focused checks
+
+| What changed | What to run from the repository root |
+| --- | --- |
+| Routing, menus or permissions | `npm run test:smoke` |
+| Mobile service | `npm run test:mobile` |
+| Windows supervisor or updater | `node scripts/test-watch.cjs` or `node scripts/test-upgrade.cjs` |
+| Invitations | Build the relay for your local OS first, then run `npm run test:invite -- <path-to-relay-binary>` |
+| Relay connection | Use [a separate test route](docs/relay.md#数据流和诊断) with `npm run test:relay -- <test-config-path>` |
+| Release | `npm run verify:release` runs `verify`, `test:smoke` and `scan:secrets`. Use `npm run scan:secrets` to check tracked files separately. |
 
 ## Before Submitting a PR
 
@@ -43,7 +54,9 @@ npm run verify
 
 ## Architecture Notes
 
-- **Platform adapters** (`src/platform/`, `src/telegram/`) handle inbound messages and route them through `CommandRouter`
+- [src/index.ts](src/index.ts) starts the Windows supervisor or loads [src/service.ts](src/service.ts), which starts the worker.
+- The platform adapters in `src/platform/` and `src/telegram/` receive messages. See [CommandRouter](src/platform/CommandRouter.ts) for shared commands and [localIm.ts](src/platform/localIm.ts) for local Codex and Cursor sessions.
+- [src/mobile/](src/mobile/) handles pairing, the phone protocol, local clients and stored tasks. [TaskFlow.ts](src/tasks/TaskFlow.ts) defines task states shared across clients.
 - **BridgeService** (`src/bridge/`) orchestrates IDE operations — don't put platform-specific logic here
 - **CDP clients** (`src/cdp/`, `src/cursor/`, `src/windsurf/`) handle IDE-specific automation
 - **Security** (`src/security/`) — inbound prompt filtering and outbound secret redaction
@@ -51,17 +64,17 @@ npm run verify
 ## Adding a New Platform Adapter
 
 1. Create `src/platform/YourService.ts`
-2. Wire it into `src/index.ts` (follow the Discord/Email pattern)
+2. For an outbound connection, follow Discord or email in [src/service.ts](src/service.ts). For HTTP callbacks, register the route in [HealthServer.ts](src/health/HealthServer.ts).
 3. Route commands through the shared `CommandRouter`
-4. Add env vars to `src/config.ts` (zod schema) and `.env.example`
-5. Update the README Platform Adapters table
+4. Add configuration keys to the schema in [src/config.ts](src/config.ts) and the relevant `.env.*.example` files.
+5. Document setup and permissions in [docs/im.md](docs/im.md). Add any new callback to [docs/http.md](docs/http.md).
 
 ## Adding a New Command
 
 1. Add the handler to `BridgeService` if it requires IDE interaction
 2. Add routing in `CommandRouter.handle()`
 3. Add Telegram-specific handling in `TelegramBotService` if needed
-4. Update the README Commands table
+4. Update the relevant help text, smoke tests and [command guide](docs/commands.md).
 
 ## Selector Changes
 
@@ -76,7 +89,7 @@ If an IDE update breaks selectors:
 
 - Include your IDE name and version (visible in `/diag` output)
 - Include the output of `/diag` if it's a selector or CDP issue
-- Include relevant bridge log output (set `LOG_LEVEL=debug` for verbose logs)
+- Include relevant bridge log output (set `LOG_LEVEL=debug` for verbose logs). Remove secrets and personal data before posting.
 
 ## License
 
