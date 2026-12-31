@@ -630,7 +630,63 @@ async function testPendingQuestion() {
   }
 }
 
+async function testAgentsSidebar() {
+  const info={target:"cursor:uia-list",ide:"cursor" as const,title:"Cursor Agents",agentWindow:true};
+  const rows=[
+    {key:"agent:one:a",title:"Active",project:"One"},
+    {key:"agent:one:b",title:"Other",project:"One"},
+    {key:"agent:two:c",title:"Other",project:"Two"}
+  ];
+  const frame=(key:string,title:string):CursorFrame=>({
+    stamp:sha(key),tabId:key,tab:title,tabs:[{key,title,selected:true}],prompt:"",text:"",
+    question:"",choices:[],selected:[],busy:false,stop:false,submit:false,freeform:false,
+    available:true,minimized:false,hint:""
+  });
+  let current=frame("original","Active"), lists=0, switched=0, wrong=false;
+  const agent=new NativeCursor(info,async(op,stamp,index,key)=>{
+    if(op==="sessions"){lists++;return {...current,sidebar:rows};}
+    if(op==="read")return current;
+    assert.equal(op,"switch");
+    assert.equal(index,-1);
+    assert.equal(stamp,current.stamp);
+    switched++;
+    const chosen=rows.find(r=>r.key===key)!;
+    return current=frame("rebuilt-"+switched,wrong?"Unexpected":chosen.title);
+  },undefined,undefined,{find:async()=>undefined});
+  const before=await agent.view();
+  const list=await agent.sessions();
+  assert.equal(list.length,3);
+  assert.equal(list[0]?.key,before.session);
+  assert.ok(list[0]?.selected);
+  assert.equal(new Set(list.map(s=>s.key)).size,3);
+  const other=list.find(r=>r.project==="Two")!;
+  await assert.rejects(agent.switch(before.revision,rows[2]!.key));
+  await assert.rejects(agent.switch(sha("outdated"),other.key));
+  assert.equal(switched,0);
+  await agent.switch(before.revision,other.key);
+  const opened=await agent.view();
+  assert.equal(opened.session,other.key);
+  assert.equal(opened.title,"Other");
+  assert.equal((await agent.sessions()).filter(r=>r.selected)[0]?.key,other.key);
+  assert.equal(lists,1);
+  await agent.switch(opened.revision,before.session);
+  const back=await agent.view();
+  assert.equal(back.session,before.session);
+  assert.notEqual(back.tabKey,before.tabKey);
+  current={...current,busy:true};
+  await assert.rejects(agent.switch(back.revision,other.key));
+  assert.equal(switched,2);
+  current={...current,busy:false};
+  wrong=true;
+  await assert.rejects(agent.switch(back.revision,other.key),/未能确认/);
+  assert.notEqual((await agent.view()).session,other.key);
+  await agent.sessions();
+  assert.equal(lists,2);
+  agent.close();
+}
+
 export async function testNativeCursor() {
+  await testAgentsSidebar();
   await testStalledCursorTurn();
   await testPendingQuestion();
   await Promise.all([testAgentsLateResult("steps"), testAgentsLateResult("receipt"), testAgentsLateResult("tool"),

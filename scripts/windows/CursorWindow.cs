@@ -158,6 +158,9 @@ partial class CursorWindow {
         Require(Valid(h.handle,h.pid),"Cursor 窗口已变化。");
         var root=E.FromHandle(h.handle);
         Require(root.Current.ProcessId==h.pid,"Cursor 窗口已变化。");
+        return CachedTree(root);
+    }
+    static E CachedTree(E root) {
         var cache=new CacheRequest{TreeScope=TreeScope.Subtree,TreeFilter=Automation.RawViewCondition};
         foreach(var prop in new[]{E.ClassNameProperty,E.NameProperty,E.ControlTypeProperty,E.IsEnabledProperty,E.IsOffscreenProperty,E.IsPasswordProperty})
             cache.Add(prop);
@@ -176,7 +179,8 @@ partial class CursorWindow {
         public bool busy,stop,thinking,submit,freeform,minimized,available,keyboardAvailable;
         public string[] choices=new string[0];
         public int[] selected=new int[0];
-        public object[] tabs=new object[0];
+        public object[] tabs=new object[0],sidebar;
+        [ScriptIgnore] public E sidebarRoot;
         [ScriptIgnore] public E[] options=new E[0],tabNodes=new E[0];
         public int[] freeformGroups,customAnswered=new int[0];
         public int freeformGroup;
@@ -302,6 +306,7 @@ partial class CursorWindow {
     static Frame InspectAgents(Host host,List<E> all) {
         var f=new Frame();
         f.usageLabel=UsageLabel(all);
+        f.sidebarRoot=Only(all.Where(x=>Has(x,"ui-sidebar")));
         var tabs=all.Where(x=>x.Cached.ControlType==ControlType.TabItem&&Has(x,"ui-tab-system-tab")).ToArray();
         var active=Only(tabs.Where(Selected))??Only(tabs);
         f.tabNodes=tabs;
@@ -848,6 +853,152 @@ partial class CursorWindow {
         ready.sendTiming=new {fillMs=filled,buttonMs=clock.ElapsedMilliseconds-filled,checks};
         return ready;
     }
+    // Agents replaces the single active tab when a different sidebar chat is
+    // opened. Only the labelled chat trigger is navigable. Its neighbours
+    // include "new chat", pin and archive buttons.
+    class AgentChat {
+        public string key,title,project;
+        [ScriptIgnore] public E trigger;
+    }
+    static E ProjectHeader(E section) {
+        var head=Only(Walk(section).Where(x=>Has(x,"ui-sidebar-section-head")));
+        return Only(Walk(head).Where(x=>Has(x,"ui-sidebar-menu-button-trigger")&&x.Cached.ControlType==ControlType.Button));
+    }
+    static IEnumerable<AgentChat> ProjectChats(E section,string prefix,string project) {
+        foreach(var item in Walk(section).Where(x=>Has(x,"ui-sidebar-menu-item")&&x.Cached.ControlType==ControlType.ListItem)) {
+            var trigger=Only(Walk(item).Where(x=>x.Cached.ControlType==ControlType.Button&&Has(x,"ui-sidebar-menu-button-trigger")));
+            var title=Name(trigger);
+            if(title.Length==0 || title.Length>512 || !trigger.Cached.IsEnabled)continue;
+            var label=Only(Walk(trigger).Where(x=>Has(x,"ui-sidebar-menu-button-label")));
+            if(label==null || Read(label)!=title)continue;
+            yield return new AgentChat{key=prefix+Hash(prefix,title),title=title,project=project,trigger=trigger};
+        }
+    }
+    static string ProjectPrefix(Host host,E head) {
+        return "agent:"+Hash(host.target,Id(head),Name(head))+":";
+    }
+    // The UIA nodes of a collapsed project's children are destroyed. Read
+    // them only on explicit list requests, and restore the original state.
+    static void WithProject(Host host,E section,E head,bool expand,Action<E> visit) {
+        var pattern=Pattern<ExpandCollapsePattern>(head,ExpandCollapsePattern.Pattern);
+        if(!expand || pattern==null || pattern.Current.ExpandCollapseState!=ExpandCollapseState.Collapsed) {
+            visit(section);return;
+        }
+        Require(Valid(host.handle,host.pid)&&!IsIconic(host.handle)&&head.Current.Name==head.Cached.Name,
+            "项目列表已变化，请重新打开会话列表。");
+        try {
+            pattern.Expand();
+            for(int n=0;n<4;n++) {
+                Thread.Sleep(65);
+                var current=CachedTree(section);
+                var header=ProjectHeader(current);
+                Require(header!=null&&Id(header)==Id(head)&&Name(header)==Name(head),"项目已变化，请重新打开会话列表。");
+                if(n==3 || Walk(current).Any(x=>Has(x,"ui-sidebar-section-content-clip")&&Walk(x).Any(y=>Has(y,"ui-sidebar-menu-item")))) {
+                    visit(current);return;
+                }
+            }
+        } finally {
+            if(pattern.Current.ExpandCollapseState==ExpandCollapseState.Expanded)pattern.Collapse();
+        }
+    }
+    static ExpandCollapsePattern SidebarToggle(Host host,bool show) {
+        string label=show?@"^(Show Sidebar|显示侧栏|显示侧边栏|展开侧边栏)$":@"^(Hide Sidebar|隐藏侧栏|隐藏侧边栏|收起侧边栏)$";
+        var button=Only(Shown(Snapshot(host)).Where(x=>Has(x,"ui-icon-button")&&x.Cached.ControlType==ControlType.Button&&
+            x.Cached.IsEnabled&&Regex.IsMatch(Name(x),label,RegexOptions.IgnoreCase)));
+        if(button==null||button.Current.Name!=button.Cached.Name||button.Current.IsOffscreen)return null;
+        return Pattern<ExpandCollapsePattern>(button,ExpandCollapsePattern.Pattern);
+    }
+    static bool CanBrowse(Frame f) {
+        return f.available&&!f.minimized&&!f.busy&&f.question==""&&f.formState==""&&string.IsNullOrEmpty(f.reviewKey);
+    }
+    static Frame WithSidebar(Host host,Frame before,Func<Frame,Frame> action) {
+        if(before.sidebarRoot!=null||!CanBrowse(before))
+            return action(before);
+        var show=SidebarToggle(host,true);
+        if(show==null||show.Current.ExpandCollapseState!=ExpandCollapseState.Collapsed)return action(before);
+        try {
+            show.Expand();
+            for(int n=0;n<10;n++) {
+                Thread.Sleep(70);
+                var current=Inspect(host);
+                Require(current.stamp==before.stamp,"Cursor 会话已变化，请刷新后重试。");
+                if(current.sidebarRoot!=null&&Walk(current.sidebarRoot).Any(x=>Has(x,"ui-sidebar-section")))return action(current);
+            }
+            return action(before);
+        } finally {
+            if(Valid(host.handle,host.pid)&&!IsIconic(host.handle)) {
+                var hide=SidebarToggle(host,false);
+                if(hide!=null&&hide.Current.ExpandCollapseState==ExpandCollapseState.Expanded)hide.Collapse();
+            }
+        }
+    }
+    static object[] AgentSessions(Host host,Frame f) {
+        var rows=new List<AgentChat>();
+        var clock=Stopwatch.StartNew();
+        foreach(var section in Walk(f.sidebarRoot).Where(x=>Has(x,"ui-sidebar-section"))) {
+            try {
+                var head=ProjectHeader(section);
+                if(Name(head)=="")continue;
+                string prefix=ProjectPrefix(host,head);
+                // Leave time for restoration before the UIA worker's 9s deadline.
+                bool expand=CanBrowse(f)&&clock.ElapsedMilliseconds<4500;
+                WithProject(host,section,head,expand,node=>rows.AddRange(ProjectChats(node,prefix,Name(head))));
+            } catch (ElementNotAvailableException) { /* Project closed while listing. */ }
+              catch (InvalidOperationException) { /* Inaccessible project. */ }
+        }
+        // Don't guess between same-title siblings. Do not serialize UIA nodes.
+        return rows.GroupBy(row=>row.key).Where(g=>g.Count()==1).Take(500).Select(g=>(object)g.First()).ToArray();
+    }
+    static Frame OpenAgentChat(Host h,Frame before,string key) {
+        const string changed="会话列表已变化，请重新打开会话列表。";
+        Require(CanBrowse(before),changed);
+        var section=Only(Walk(before.sidebarRoot).Where(x=>Has(x,"ui-sidebar-section")&&
+            key.StartsWith(ProjectPrefix(h,ProjectHeader(x)),StringComparison.Ordinal)));
+        var head=ProjectHeader(section);
+        Require(head!=null,changed);
+        string prefix=ProjectPrefix(h,head);
+        Frame opened=null;
+        WithProject(h,section,head,true,node=>{
+            Require(ProjectPrefix(h,ProjectHeader(node))==prefix,changed);
+            bool scrolled=false;
+            for(int i=0;i<12;i++){
+                var current=Inspect(h);
+                Require(CanBrowse(current)&&current.stamp==before.stamp,changed);
+                var project=Only(Walk(current.sidebarRoot).Where(x=>Has(x,"ui-sidebar-section")&&
+                    ProjectPrefix(h,ProjectHeader(x))==prefix));
+                var candidates=ProjectChats(project,prefix,Name(head)).Where(x=>x.key==key).Take(2).ToArray();
+                Require(candidates.Length<2,changed);
+                if(candidates.Length==0){Thread.Sleep(60);continue;}
+                var chat=candidates[0];
+                var trigger=chat.trigger;
+                if(trigger.Current.IsOffscreen){
+                    if(i>=3&&!scrolled){
+                        var scroll=Pattern<ScrollItemPattern>(trigger,ScrollItemPattern.Pattern);
+                        if(scroll!=null)scroll.ScrollIntoView();
+                        scrolled=true;
+                    }
+                    Thread.Sleep(60);continue;
+                }
+                Require(trigger.Current.IsEnabled&&trigger.Current.Name==trigger.Cached.Name&&
+                    trigger.Current.ClassName==trigger.Cached.ClassName&&Valid(h.handle,h.pid)&&!IsIconic(h.handle),changed);
+                var toggle=Pattern<TogglePattern>(trigger,TogglePattern.Pattern);
+                Require(toggle!=null,"此版本的 Cursor Agents 未提供可识别的会话切换控件。");
+                toggle.Toggle();
+                // Never toggle twice, even if the workbench is slow to load.
+                for(int j=0;j<22;j++){
+                    Thread.Sleep(100);
+                    var after=Inspect(h);
+                    if(after.available&&after.tab==chat.title&&after.stamp!=before.stamp&&after.tabId!=before.tabId){
+                        opened=after;return;
+                    }
+                }
+                throw new Fault("未能确认 Cursor Agents 已切换到所选会话，请刷新会话列表。");
+            }
+            throw new Fault(changed);
+        });
+        return opened;
+    }
+
     static object Dispatch(Request r) {
         var windows=Windows();
         if(r.op=="list")return windows;
@@ -876,8 +1027,14 @@ partial class CursorWindow {
         var h=windows.SingleOrDefault(i=>i.target==r.target);
         Require(h!=null,"Cursor 窗口已关闭。");
         var f=Inspect(h,r.op=="review"&&r.review!=null?r.review.commandHash:null);
+        if(r.op=="sessions"){
+            if(h.agentWindow)return WithSidebar(h,f,frame=>{frame.sidebar=AgentSessions(h,frame);return frame;});
+            return f;
+        }
         if(r.op=="read"){f.keyboardAvailable=KeyboardAvailable();return f;}
         Require(f.stamp==r.expected,"窗口、会话或选项已变化，请重新核对。");
+        if(r.op=="switch"&&h.agentWindow&&r.text!=null&&r.text.StartsWith("agent:",StringComparison.Ordinal))
+            return WithSidebar(h,f,frame=>OpenAgentChat(h,frame,r.text));
         if(r.op=="review"){
             Require(r.review!=null && !string.IsNullOrEmpty(f.reviewKey),"没有与命令完全匹配的审批。");
             if(r.review.action=="inspect")return new {reviewKey=f.reviewKey,agentCommand=f.agentCommand};

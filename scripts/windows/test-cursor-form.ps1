@@ -20,7 +20,8 @@ $question = Get-FormSource 'class Frame {' 'static Frame InspectAgents('
 $draft = Get-FormSource 'static string Draft(' 'static T Pattern<T>('
 $canFill = Get-FormSource 'static bool CanFill(' 'static void SetEmptyEditor('
 $review = Get-FormSource 'static string CommandHash(' 'static Frame Inspect(Host host'
-$send = Get-FormSource 'static bool SameDraftContext(' 'static object Dispatch(Request'
+$send = Get-FormSource 'static bool SameDraftContext(' 'class AgentChat {'
+$sidebar = Get-FormSource 'class AgentChat {' 'static string ProjectPrefix('
 $tests = @'
 using System;
 using System.Collections.Generic;
@@ -37,7 +38,7 @@ public static class CursorFormTest {
     static readonly JavaScriptSerializer Json = new JavaScriptSerializer();
     static string Hash(params object[] values) {return Json.Serialize(values);}
     static string Id(E e) {return e==null?"":e.id.ToString();}
-    enum ControlType { Group, Text, Button, Edit }
+    enum ControlType { Group, Text, Button, Edit, ListItem }
     class ElementNotAvailableException : Exception {}
     class E {
         static int nextId;
@@ -127,7 +128,28 @@ public static class CursorFormTest {
         return frame;
     }
     static void Check(bool ok,string message) { if(!ok)throw new Exception(message); }
+    static void TestProjectChats() {
+        var headerButton=new E("ui-sidebar-menu-button-trigger"){Name="Project",ControlType=ControlType.Button};
+        var header=new E("ui-sidebar-section-head",headerButton);
+        var chat=new E("ui-sidebar-menu-button-trigger",new E("ui-sidebar-menu-button-label",Text("Chat"))){
+            Name="Chat",ControlType=ControlType.Button};
+        var item=new E("ui-sidebar-menu-item",chat,new E("ui-icon-button"){Name="Archive",ControlType=ControlType.Button}){ControlType=ControlType.ListItem};
+        var placeholder=new E("ui-sidebar-menu-item",Text("No chats")){ControlType=ControlType.ListItem};
+        var section=new E("ui-sidebar-section",header,item,placeholder);
+        Check(ProjectHeader(section)==headerButton,"Sidebar project header");
+        var row=ProjectChats(section,"a","Project").Single();
+        Check(row.title=="Chat"&&row.trigger==chat&&row.project=="Project"&&!Json.Serialize(row).Contains("trigger"),
+            "Only the chat trigger is selectable");
+        Check(ProjectChats(section,"b","Other").Single().key!=row.key,"Scope chat to project");
+        chat.Name="Changed";
+        Check(!ProjectChats(section,"a","Project").Any(),"Stale trigger");
+        chat.Name="Chat";
+        chat.IsEnabled=false;
+        Check(!ProjectChats(section,"a","Project").Any(),"Disabled trigger");
+        Console.WriteLine("PASS: Agents sidebar chat triggers, project identity and placeholder exclusions");
+    }
     public static void Run() {
+        TestProjectChats();
         TestSubmit();
         Check(ThinkingStatus(new E("composer-thinking", Text("\u6b63\u5728\u601d\u8003\u2026"))),"Chinese thinking state");
         Check(ThinkingStatus(new E("agent-status"){Name="Thinking..."}),"English thinking state");
@@ -349,6 +371,6 @@ public static class CursorFormTest {
     }
 }
 '@
-$source = $tests.Replace('// PRODUCTION_CODE', ($form + $walk + $draft + $canFill + $question + $review + $send))
+$source = $tests.Replace('// PRODUCTION_CODE', ($form + $walk + $draft + $canFill + $question + $review + $send + $sidebar))
 Add-Type -TypeDefinition $source -Language CSharp -ReferencedAssemblies @('System.Core', 'System.Web.Extensions')
 [CursorFormTest]::Run()

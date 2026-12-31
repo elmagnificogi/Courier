@@ -48,7 +48,9 @@ function prepare(root, release) {
   const source = fs.existsSync(path.join(root,".git"));
   const managed = ["src","scripts","dist","package.json","package-lock.json","tsconfig.json"];
   if (source && execFileSync("git",["status","--porcelain","--",...managed],{cwd:root,windowsHide:true,encoding:"utf8"}).trim()) {
-    const previous = old.version === "0.8.1" ? "20655e6e0a70a612c23bbfc8db9bde0bf0316a4176b9841c6c7b54b48415eb3b" :
+    const previous = old.version === "0.8.3" ? "5a345298aa2bcff84e027385358786298ace7b6d4cc3b960f90661b7cc52a2ea" :
+      old.version === "0.8.2" ? "69750cfa0c87cb97fc10aed457faed4481537f80c34421a418a2d2047256c1b9" :
+      old.version === "0.8.1" ? "20655e6e0a70a612c23bbfc8db9bde0bf0316a4176b9841c6c7b54b48415eb3b" :
       old.version === "0.8.0" ? "6dcbb32d8143f86fa42e025f7c1bac1f45a0b1e0d04ae8fa38d9ada1d3e8d703" :
       old.version === "0.7.16" ? "5c6e002872a32642bcac952aa9441a676abfe125824f885b7bc7cacb7a33a08e" :
       old.version === "0.7.15" ? "ca6e65e4c69bdb0c7275501b3568d72a51f9f68be05bc983c25bd76287cf60b9" :

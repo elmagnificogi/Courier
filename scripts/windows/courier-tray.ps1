@@ -350,12 +350,11 @@ function Set-DeviceRows($list, [switch]$failed) {
 function Update-CourierMenu {
   $health = $tray.health
   $watching = $tray.watching
-  $status.Text = if (!$health -and $watching) { "看护中 · 等待服务启动" } elseif (!$health) { "服务未连接" } elseif ($health.busy) { "服务运行中 · 有任务" } else { "服务运行中 · 端口 $port" }
-  if ($tray.loading) { $status.Text = "正在连接服务…" }
+  $status.Text = "Courier v$version"
+  $detail = if ($tray.loading) { "正在连接服务…" } elseif (!$health -and $watching) { "看护中 · 等待服务启动" } elseif (!$health) { "服务未连接" } elseif ($health.busy) { "服务运行中 · 有任务" } else { "服务运行中 · 端口 $port" }
+  $icon.Text = "$($status.Text) · $detail"
   $kind = if ($tray.loading) { "starting" } elseif (!$health) { "offline" } elseif ($health.busy) { "busy" } else { "running" }
   if ($tray.kind -ne $kind) { $icon.Icon = $tray.icons[$kind]; $tray.kind = $kind }
-  $status.Text = "Courier v$version · $($status.Text)"
-  $icon.Text = $status.Text
   $startItem.Enabled = !$tray.loading -and !$health -and !$watching
   $restart.Enabled = !$tray.pending -and (($health -and $health.busy -eq $false) -or (!$health -and $watching))
   $updateItem.Enabled = !$tray.pending
@@ -372,7 +371,7 @@ try {
   $pulse.Interval = 300
   $pulse.Add_Tick({ Update-TrayState })
   $icon.ContextMenuStrip = $menu
-  $status = [Windows.Forms.ToolStripLabel]::new("Courier $version")
+  $status = [Windows.Forms.ToolStripLabel]::new()
   $status.Image = $tray.brand.ToBitmap()
   $status.ImageAlign = [Drawing.ContentAlignment]::MiddleLeft
   $status.TextAlign = [Drawing.ContentAlignment]::MiddleLeft
@@ -451,12 +450,12 @@ try {
       $idle = @{ busy=$false }
       if ($logs.DropDownItems.Count -ne 2 -or $logs.DropDownItems[1].Tag -ne (Join-Path $root "tmp\courier-watch.log")) { throw "log menu" }
       Receive-TrayHealth @{busy=$false;version="12.34.56"}
-      if ($icon.Text -notlike "Courier v12.34.56 *" -or $status.Text -ne $icon.Text) { throw "live version" }
+      if ($status.Text -ne "Courier v12.34.56" -or $icon.Text -ne "Courier v12.34.56 · 服务运行中 · 端口 $port") { throw "live version" }
       Receive-TrayHealth @{busy=$false;version="1.0.0"}
-      if ($icon.Text -notlike "Courier v1.0.0 *") { throw "rollback version" }
+      if ($status.Text -ne "Courier v1.0.0" -or $icon.Text -notlike "Courier v1.0.0 *") { throw "rollback version" }
       Receive-TrayHealth @{busy=$true}
       if ($version -ne (Get-Content -LiteralPath "package.json" -Encoding UTF8 -Raw | ConvertFrom-Json).version) { throw "legacy version" }
-      if ($tray.kind -ne "busy" -or !$deferred.Available -or $restart.Enabled) { throw "busy menu" }
+      if ($status.Text -ne "Courier v$version" -or $tray.kind -ne "busy" -or !$deferred.Available -or $restart.Enabled) { throw "busy menu" }
       Set-IdleAction "restart"
       Receive-TrayHealth $idle
       Receive-TrayHealth $null

@@ -5,7 +5,7 @@ import { TextSecurityGuard } from "../security/TextSecurityGuard";
 import { logger } from "../logger";
 import type { View, WindowInfo } from "./desktop";
 import { sha, type Task } from "./store";
-import { CursorDesktopRequired, CursorNotSubmitted, type CursorCall, type CursorFrame } from "./cursorUIA";
+import { CursorDesktopRequired, CursorNotSubmitted, type AgentChat, type CursorCall, type CursorFrame } from "./cursorUIA";
 import { CursorHistory, type CursorRecord, type Transcript } from "./cursorHistory";
 import { draftNotices, receiptCandidates, recoverAgentsTask } from "./agentsHistory";
 import { AgentsCatalog } from "./agentsCatalog";
@@ -62,6 +62,15 @@ export class NativeCursor {
   private formState = "";
   private hookView?: { session:string; revision:string; hooks:CursorHooks };
   private ongoing: Promise<CursorFrame> | undefined;
+  // An Agents sidebar selection creates a new UIA tab. Keep the phone's
+  // original session key for drafts and receipts, never for the UIA stamp.
+  private readonly aliases = new Map<string,string>();
+  private readonly sidebar = new Map<string,AgentChat>();
+  private sidebarUntil = 0;
+  private listing: Promise<CursorFrame> | undefined;
+
+  private sessionKey(key: string) { return this.aliases.get(key) ?? key; }
+
   constructor(readonly info:WindowInfo, private readonly call:CursorCall, history?:CursorHistory,
     private readonly lastTask?:()=>Task | undefined,
     private readonly agents: (Pick<AgentsCatalog,"find"> & Partial<Pick<AgentsCatalog,"invalidate">>) | undefined = info.agentWindow ? new AgentsCatalog() : undefined) {
@@ -140,7 +149,7 @@ export class NativeCursor {
     if (this.agents) {
       const selected = f.tabs.filter(t=>t.selected);
       const tab = activeTab(f);
-      const session = selected[0]?.key;
+      const session = selected[0] && this.sessionKey(selected[0].key);
       if (this.agentRow?.tab !== tab || this.agentRow.session !== session ||
           this.agentRow.row.title !== f.tab) this.agentRow = undefined;
       if (!tab || !session || selected.length !== 1 || selected[0]?.title !== f.tab ||
@@ -208,7 +217,7 @@ export class NativeCursor {
     const match=await this.match(f);
     const tab=f.tabs.find(t=>t.selected);
     // Preserve the live Agents tab key used by paired phones and persisted queues.
-    const session=(!this.agents && match?.record.id) || tab?.key || sha(target+f.tab);
+    const session=(!this.agents && match?.record.id) || (tab && this.sessionKey(tab.key)) || sha(target+f.tab);
     const turn=match && this.withProgress(session, match.turn);
     const staleUI=match && "staleUI" in match && match.staleUI;
     const prompt=clean((!staleUI && f.prompt)||turn?.prompt||"").slice(0,16000);
@@ -278,6 +287,7 @@ export class NativeCursor {
     await this.ongoing?.catch(()=>undefined);
     if (this.closed || this.pending) throw new Error(stale);
     this.history.invalidate();
+    this.sidebarUntil=0;
     this.agents?.invalidate?.();
     this.lastCheck.clear();
     if (!this.tracking) this.agentRow = undefined;
@@ -387,10 +397,38 @@ export class NativeCursor {
       busy:false,stop:false,submit:false,question:"",choices:[]};
   }
 
+  private async sessionFrame() {
+    if (!this.info.agentWindow || this.tracking || this.pending || this.closed || Date.now()<this.sidebarUntil)
+      return this.inspect();
+    // Only an explicit picker request may enumerate folded projects.
+    this.listing ??= this.call("sessions").finally(()=>{this.listing=undefined;});
+    return this.listing;
+  }
+
   async sessions() {
-    const f=await this.inspect();
+    const f=await this.sessionFrame();
     const project=this.info.agentWindow ? "Cursor Agents" : this.history.project;
-    const tabs=f.tabs.map(t=>({...t,selected:!this.archive&&t.selected,title:clean(t.title),project:"已打开 · "+project}));
+    const tabs=f.tabs.map(t=>({key:this.sessionKey(t.key),selected:!this.archive&&t.selected,title:clean(t.title),project:"已打开 · "+project}));
+    if (this.info.agentWindow && !f.minimized) {
+      const rows=f.sidebar ?? Array.from(this.sidebar.values());
+      const prior=new Map(Array.from(this.sidebar,([key,row])=>[row.key,key]));
+      const counts=new Map<string,number>();
+      for (const row of rows) counts.set(row.title,(counts.get(row.title) ?? 0)+1);
+      this.sidebar.clear();
+      for (const row of rows) {
+        const opened=f.tabs.filter(t=>t.title===row.title);
+        // A title alone cannot disambiguate identical chats across projects.
+        const unique=opened.length===1 && counts.get(row.title)===1;
+        const key=unique ? this.sessionKey(opened[0]!.key) : prior.get(row.key) ?? sha(row.key);
+        this.sidebar.set(key,row);
+      }
+      if (f.sidebar) this.sidebarUntil=f.available && !f.busy && f.sidebar.length ? Date.now()+30000 : 0;
+      for (const [key,row] of this.sidebar) {
+        const opened=tabs.find(t=>t.key===key);
+        if (opened) opened.project="已打开 · "+clean(row.project);
+        else tabs.push({key,title:clean(row.title),project:clean(row.project),selected:false});
+      }
+    }
     if (!tabs.some(t=>t.selected)) tabs.unshift({key:"live",title:"返回当前 Cursor 窗口",project,selected:!this.archive});
     const history=await this.history.list(true).catch(()=>[]);
     return tabs.concat(history.map(r=>({key:"history:"+r.id,title:r.title,project:"历史记录 · "+project,selected:this.archive===r.id})));
@@ -421,11 +459,28 @@ export class NativeCursor {
         const after=await this.call("new",f.stamp);
         if(after.stamp===f.stamp)throw new Error("未确认新对话已打开，请检查 Cursor。");
       }else{
-        const index=f.tabs.findIndex(t=>t.key===key);
-        if(index<0)throw new Error(stale);
-        if(!f.tabs[index]!.selected) {
-          const after=await this.call("switch",f.stamp,index,key);
-          if(!after.tabs.some(t=>t.selected&&t.key===key))throw new Error("无法确认标签是否已切换，请检查 Cursor 窗口。");
+        const index=f.tabs.findIndex(t=>this.sessionKey(t.key)===key);
+        if(index<0) {
+          const row=this.sidebar.get(key);
+          if(!this.info.agentWindow || !row || !f.available || f.question || f.formState || f.reviewKey || this.tracking) throw new Error(stale);
+          // The phone can choose only a key from the enumerated window. The
+          // helper rechecks the project and unique trigger before clicking.
+          try {
+            const after=await this.call("switch",f.stamp,-1,row.key);
+            const selected=after.tabs.filter(t=>t.selected);
+            if(!after.available || after.minimized || selected.length!==1 || selected[0]!.title!==row.title ||
+               after.tab!==row.title || after.stamp===f.stamp || activeTab(after)===activeTab(f))
+              throw new Error("未能确认 Cursor Agents 已切换，请刷新会话列表。");
+            for(const old of this.aliases.keys()) if(!after.tabs.some(t=>t.key===old)) this.aliases.delete(old);
+            this.aliases.set(selected[0]!.key,key);
+            this.agentRow=undefined;
+          } catch(error) {
+            this.sidebarUntil=0;
+            throw error;
+          }
+        }else if(!f.tabs[index]!.selected) {
+          const after=await this.call("switch",f.stamp,index,f.tabs[index]!.key);
+          if(!after.tabs.some(t=>t.selected&&this.sessionKey(t.key)===key))throw new Error("无法确认标签是否已切换，请检查 Cursor 窗口。");
         }
       }
       this.archive="";

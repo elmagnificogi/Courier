@@ -7,6 +7,14 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [0.8.4] - 2026-12-31
+
+- Windows 托盘菜单顶部只显示 Courier 图标和版本号。将鼠标悬停在托盘图标上仍可查看运行状态。
+
+## [0.8.3] - 2026-12-31
+
+- 修复 Cursor Agents 只列出顶部标签的问题。手机和 IM 可从侧栏项目选择会话，切换后核对实际打开的标签。已有安卓 0.8.2 的用户只需更新电脑端。
+
 ## [0.8.2] - 2026-12-31
 
 - 更新 Courier 标志，安卓主题图标和通知栏同步采用新版轮廓。

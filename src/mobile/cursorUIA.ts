@@ -15,7 +15,9 @@ export class CursorNotSubmitted extends Error {}
 export class CursorDesktopRequired extends CursorNotSubmitted {}
 
 export interface NativeTab { key: string; title: string; selected: boolean }
+export interface AgentChat { key: string; title: string; project: string }
 export interface CursorFrame {
+  sidebar?: AgentChat[] | null;
   thinking?: boolean;
   usageLabel?: string;
   pendingDraft?: boolean;
@@ -31,7 +33,7 @@ export interface CursorFrame {
   available: boolean; minimized: boolean; hint: string; tabs: NativeTab[];
 }
 export interface ReviewControl { action: "inspect" | "allowOnce" | "deny"; commandHash: string; key: string }
-export type Operation = "read" | "choose" | "reply" | "submit" | "switch" | "new" | "stop" | "restore" | "send" | "review";
+export type Operation = "read" | "sessions" | "choose" | "reply" | "submit" | "switch" | "new" | "stop" | "restore" | "send" | "review";
 export type CursorCall = (op: Operation, expected?: string, index?: number, text?: string, stoppedPrompt?: string,
   review?: ReviewControl, beforeWrite?: () => void) => Promise<CursorFrame>;
 
