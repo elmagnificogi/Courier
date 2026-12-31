@@ -11,6 +11,9 @@ import { codexApprovalNotice, LocalCodex } from "./localCodex";
 import { claimLocalTask, queueBoundary, localTasksActive } from "../tasks/localOwnership";
 import { MobileStore, name, recoveryTask, sha, Task } from "./store";
 import { openLocalAccess } from "./localAccess";
+import { AgentsCatalog } from "./agentsCatalog";
+import { CursorHooks } from "./cursorHooks";
+import { draftReceipt } from "./agentsHistory";
 import { NativeCursor } from "./nativeCursor";
 import { CursorNotSubmitted } from "./cursorUIA";
 import { CursorHistory, type Transcript } from "./cursorHistory";
@@ -89,7 +92,7 @@ export async function serveMobile(store: MobileStore, host: string, port: number
   launch = process.platform === "win32" && discover === listWindows ? launchDesktop : undefined,
   maintenance: Maintenance | undefined = discover === listWindows ? computerMaintenance() : undefined,
   reader?: LocalCodex,
-  localAccess?: PhoneAccess) {
+  localAccess?: PhoneAccess, agentRecords = new AgentsCatalog()) {
   const identity = await store.identity();
   const access = localAccess ?? (discover === listWindows ? openLocalAccess() : undefined);
   const local = reader ?? access?.codex(store);
@@ -500,7 +503,8 @@ export async function serveMobile(store: MobileStore, host: string, port: number
       }).catch(() => undefined);
     }
     if (!preserveTime) task.at = Date.now();
-    if (task.provisional || task.failure === "unconfirmed") recoverUntil = Date.now()+60000;
+    if (task.provisional || task.failure === "unconfirmed" || draftReceipt(task) ||
+        (task.status === "interrupted" && !task.detached && hasAgentBinding(task))) recoverUntil = Date.now()+60000;
     // Only the first verified client receipt, never the phone's enqueue
     // request, a replay, or a local "sending" event. No message data in logs.
     const client = task.target === "codex:local" ? "Codex" : native.has(task.target) ? "Cursor" : undefined;
@@ -715,16 +719,16 @@ export async function serveMobile(store: MobileStore, host: string, port: number
           task.text = "已结束跟踪。";
         }
         delete task.queue;
-        save({ ...task, status: "interrupted" });
+        save({ ...task, status: "interrupted", detached:true });
       } else {
-        const recovered = recoveryTask(task);
+        const recovered = recoveryTask(task, hasAgentBinding(task));
         if (task.status !== "interrupted" || !recovered || queued.has(scopeOf(task.target,task.session)) ||
             running.has(scopeOf(task.target, task.session))) throw new Error("没有可安全恢复的轮次。");
         if (recovered.queue && local) {
           reservations.set(task.session, claimLocalTask(task));
           save(recovered);
           follow(recovered);
-        } else if (recovered.cursorProject) {
+        } else if (recovered.cursorProject || hasAgentBinding(recovered)) {
           save(recovered);
           watchCursor(recovered);
         } else throw new Error("本机接入不可用。");
@@ -1153,12 +1157,16 @@ export async function serveMobile(store: MobileStore, host: string, port: number
       delete task.liveForm;
       delete task.waitingForDesktop;
       task.awaitingReceipt = false;
+      if (monitor?.signal.aborted && task.status==="interrupted") task.detached=true;
       if (task.queue) {
         save(task);
         if (release) reservations.set(task.session, release);
         release = undefined;
         follow(task, true);
-      } else if (task.status === "interrupted" && !replyTimedOut && !monitor?.signal.aborted && task.turnId && task.cursorProject) {
+      } else if (task.status === "interrupted" && !task.detached && task.turnId &&
+          ((!replyTimedOut && task.cursorProject) || hasAgentBinding(task))) {
+        if (!task.cursorProject && (task.text===missingReply("Cursor") || task.text===missingReply("Cursor",false)))
+          task.text = awaitingReply("Cursor");
         task.status = "tracking";
         save(task);
         watchCursor(task);
@@ -1237,10 +1245,19 @@ export async function serveMobile(store: MobileStore, host: string, port: number
     return !!approval;
   }
 
+  function hasAgentBinding(task:Task) {
+    return !task.cursorProject && task.target.startsWith("cursor:uia-") && !!task.turnId &&
+      !!store.sync.binding(task.id,task.turnId);
+  }
+
   // Read only the exact transcript/turn observed before a tab change or restart.
   function watchCursor(task: Task) {
-    if (!task.cursorProject || !task.turnId) return;
-    const history = new CursorHistory("Courier - " + task.cursorProject + " - Cursor");
+    if (!task.turnId) return;
+    const binding = !task.cursorProject && store.sync.binding(task.id,task.turnId);
+    if (!task.cursorProject && !binding) return;
+    const history = new CursorHistory(binding ? "" : "Courier - " + task.cursorProject + " - Cursor");
+    let stableSince=0;
+    const hooks=binding && task.submittedAt ? new CursorHooks(task.submittedAt) : undefined;
     cursorWatch.set(task.id, task);
     let misses = 0;
     let lostForm = 0;
@@ -1249,25 +1266,28 @@ export async function serveMobile(store: MobileStore, host: string, port: number
       if (closed || cursorWatch.get(task.id) !== task) return;
       let pending: string | undefined;
       let approval: CursorApproval | undefined;
-      const turn = await history.list().then(async rows => {
-        const row = rows.find(r => r.id === task.session);
+      const record = binding ? agentRecords.bound(task.title,binding)
+        : history.list().then(rows => rows.find(r => r.id === task.session));
+      const turn = await record.then(async row => {
         if (!row) return;
-        const latest = await history.read(row);
+        let latest = await history.read(row);
         if (latest.turnId !== task.turnId) return history.findTurn(row, task.turnId!);
+        if (hooks && latest.prompt===task.prompt) latest=await hooks.apply(row.id,latest);
         if (!latest.ended) {
           const live = views.get(task.target);
           if (live?.session === task.session && live.turnId === task.turnId && live.question && !live.readOnly) {
             pending = [live.question, ...live.choices].join("\n");
-          } else {
+          } else if (!binding) {
             const input = pendingCursorInput(task, latest);
             if (input?.kind === "approval") approval = input;
             else pending = input?.text;
           }
         }
-        return approval || pending ? latest : cursorLiveTurn(task, latest);
+        return binding || approval || pending ? latest : cursorLiveTurn(task, latest);
       }).catch(() => undefined);
       if (closed || cursorWatch.get(task.id) !== task) return;
-      if (!turn || turn.turnId !== task.turnId) {
+      if (!turn || turn.turnId !== task.turnId || (binding && turn.prompt!==task.prompt)) {
+        stableSince=0;
         if (++misses >= 10) {
           cursorWatch.delete(task.id);
           syncApproval(task, undefined, "tracking");
@@ -1277,12 +1297,14 @@ export async function serveMobile(store: MobileStore, host: string, port: number
       } else {
         misses = 0;
         if (syncApproval(task, approval, "tracking")) {
+          stableSince=0;
           lostForm = 0;
           emptySince = undefined;
           setTimeout(poll, 3000).unref();
           return;
         }
         if (pending) {
+          stableSince=0;
           lostForm = 0;
           emptySince = undefined;
           if (task.status !== "question" || task.text !== pending) {
@@ -1305,18 +1327,25 @@ export async function serveMobile(store: MobileStore, host: string, port: number
           task.text = turn.text || awaitingReply("Cursor");
           if (!turn.ended) save(task);
         }
+        // Some migrated Agents logs have no end event. Only settle actual
+        // assistant text after a quiet interval, never tool summaries.
+        const live=views.get(task.target);
+        if (!binding || hooks?.active || turn.ended || turn.stepsOnly || turn.pendingTool || !turn.text.trim() ||
+            task.text!==turn.text || (live && live.turnId===turn.turnId && live.busy)) stableSince=0;
+        else stableSince ||= Date.now();
         if (turn.ended && !turn.stopped && !turn.failed && (!turn.text.trim() || turn.stepsOnly)) {
           if (emptySince === undefined) {
             emptySince = Date.now();
             task.text = awaitingReply("Cursor");
             save(task);
-          } else if (Date.now() - emptySince >= replyGraceMs) {
+          } else if (Date.now() - emptySince >= (binding ? 60000 : replyGraceMs)) {
             cursorWatch.delete(task.id);
             save({ ...task, text: missingReply("Cursor"), status: "interrupted" });
             return;
           }
-        } else if (turn.ended) {
+        } else if (turn.ended || (stableSince && Date.now()-stableSince>=15000)) {
           cursorWatch.delete(task.id);
+          if (!turn.ended) task.provisional=true;
           const text = turn.text || (turn.stopped ? "任务已停止。" : "Cursor 已接收，但执行失败。");
           save({ ...task, text, status: turn.stopped ? "stopped" : turn.failed ? "failed" : "done",
             ...(turn.failed ? { failure: "execution" as const } : {}) });
@@ -1502,8 +1531,10 @@ export async function serveMobile(store: MobileStore, host: string, port: number
     catch { /* An IM request already owns the thread. Recover without another submission. */ }
     follow(task);
   }
-  for (const task of store.history()) if (task.status === "tracking" && task.cursorProject && !task.queue) watchCursor(task);
-  const recovering = store.history().filter(t=>t.failure === "unconfirmed" || t.provisional);
+  for (const task of store.history()) if (task.status === "tracking" && !task.queue &&
+      (task.cursorProject || hasAgentBinding(task))) watchCursor(task);
+  const recovering = store.history().filter(t=>t.failure === "unconfirmed" || t.provisional || draftReceipt(t) ||
+    (t.status==="interrupted" && !t.detached && hasAgentBinding(t)));
   if (recovering.some(t=>t.target.startsWith("cursor:uia-"))) recoverUntil = Date.now()+60000;
   if (local) void (async () => {
     for (const task of recovering) {

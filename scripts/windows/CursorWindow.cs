@@ -158,6 +158,8 @@ partial class CursorWindow {
         public string reviewKey;
         [ScriptIgnore] public string agentCommand;
         public string usageLabel="";
+        public bool pendingDraft;
+        public object sendTiming;
         [ScriptIgnore] public E allowOnce,skipOnce;
         public string stamp="",tab="",tabId="",prompt="",question="",hint="",text="",messageKey="",editorKey="";
         public string formState="";
@@ -296,10 +298,15 @@ partial class CursorWindow {
         f.tabNodes=tabs;
         f.tabs=tabs.Select(x=>(object)new{key=Hash(Id(x),Name(x)),title=Name(x),selected=x==active}).ToArray();
         f.tab=Name(active);
+        // 3.37.7 exposes the editor and submit control under this container,
+        // without the old wrapper. Scope both to the same unique composer.
         var inputs=all.Where(x=>Has(x,"ui-prompt-input")).ToArray();
+        if(inputs.Length==0)inputs=all.Where(x=>Has(x,"ui-prompt-input__container")).ToArray();
         var input=Only(inputs);
         var scope=Shown(input).ToList();
         var logs=all.Where(x=>Has(x,"mg-transcript-scroller")).ToArray();
+        bool react=logs.Length==0;
+        if(react)logs=all.Where(x=>Has(x,"composer-react-transcript-root")).ToArray();
         var log=Only(logs);
         var editor=Only(scope.Where(x=>x.Cached.ControlType==ControlType.Edit&&Has(x,"ui-prompt-input-editor__input")));
         f.editor=editor;
@@ -331,12 +338,19 @@ partial class CursorWindow {
         }
         var nodes=log!=null?Walk(log).ToList():all;
         var human=nodes.FindLastIndex(x=>Has(x,"agent-transcript-row-human")||
+            (react&&log!=null&&Has(x,"ui-agent-transcript-human-bubble"))||
             (log!=null&&x.Cached.ControlType==ControlType.Group&&Regex.IsMatch(Name(x),@"^(你|用户|You|User)$")));
         if(human>=0){
             f.prompt=ReadPrompt(nodes[human]);
             f.messageKey=Hash(host.target,Id(nodes[human]));
         }
-        var blocks=nodes.Skip(human+1).Where(x=>Has(x,"agent-transcript-row-markdown")).Select(Read).Where(t=>t.Length>0);
+        // React also mirrors the last reply in a status region and renders
+        // tool details with markdown. Read only top-level assistant paragraphs.
+        var tailNodes=nodes.Skip(human+1);
+        var blocks=react&&log!=null
+            ? tailNodes.Where(x=>Has(x,"composer-react-virtual-plane-row")&&x.CachedChildren!=null)
+                .SelectMany(x=>x.CachedChildren.Cast<E>()).Where(x=>Has(x,"ui-markdown__paragraph")).Select(Read).Where(t=>t.Length>0)
+            : tailNodes.Where(x=>Has(x,"agent-transcript-row-markdown")).Select(Read).Where(t=>t.Length>0);
         f.text=string.Join("\n\n",blocks);
         if(f.tab.Length==0)f.tab=f.prompt.Length>0?f.prompt.Substring(0,Math.Min(90,f.prompt.Length)):"Cursor Agents";
         f.context=Hash(host.target,f.tabId,Id(input),Id(editor),Id(log),f.tab,Id(f.halt),f.busy,
@@ -766,6 +780,63 @@ partial class CursorWindow {
             (before.tab.Length>0 && before.context==ready.context && ready.prompt.Length>0 &&
              ready.prompt==stoppedPrompt);
     }
+    // The Agents composer can still expose the voice/disabled button after
+    // the text provider has already accepted the draft. Retry reads only.
+    static Frame SubmitDraft(Host h,Frame before,Request r) {
+        var clock=Stopwatch.StartNew();
+        Fill(h,before,r.text,-1,r.stoppedPrompt);
+        long filled=clock.ElapsedMilliseconds;
+        int checks=0;
+        Frame ready;
+        for(;;) {
+            ready=Inspect(h);
+            checks++;
+            Require(ready.available && ready.editor!=null && Automation.Compare(before.editor,ready.editor) &&
+                Valid(h.handle,h.pid) && !IsIconic(h.handle) && before.tabId==ready.tabId,
+                "Cursor 输入窗口已变化，未点击发送。");
+            var draft=Draft(Value(ready.editor));
+            if(h.agentWindow && draft=="" && ready.messageKey!="" && ready.messageKey!=before.messageKey) {
+                // The editor consumed the draft on its own. The caller must
+                // verify a fresh message on this tab. Never click again.
+                break;
+            }
+            Require(!ready.busy && ready.question=="" && SameDraftContext(before,ready,r.stoppedPrompt) &&
+                draft==Draft(r.text),"Cursor 对话或草稿已变化，未发送。");
+            var button=ready.run;
+            bool enabled=false;
+            try {
+                enabled=button!=null && button.Cached.IsEnabled && button.Current.IsEnabled && !button.Current.IsOffscreen &&
+                    button.Current.Name==button.Cached.Name && button.Current.ClassName==button.Cached.ClassName;
+            } catch(ElementNotAvailableException) {
+                // The composer replaced its voice/send control between UIA reads.
+            }
+            if(enabled) {
+                long readyAt=clock.ElapsedMilliseconds;
+                r.submitAttempted=true;
+                Invoke(button);
+                long clicked=clock.ElapsedMilliseconds;
+                Thread.Sleep(50);
+                Frame after;
+                try { after=Inspect(h); }
+                catch(ElementNotAvailableException) {
+                    // The click already happened. A pre-click frame is never a
+                    // receipt; let the caller look for the new turn normally.
+                    after=ready;
+                }
+                after.sendTiming=new {fillMs=filled,buttonMs=readyAt-filled,checks,invokeMs=clicked-readyAt,
+                    readMs=clock.ElapsedMilliseconds-clicked};
+                return after;
+            }
+            if(clock.ElapsedMilliseconds-filled>=2500 || checks>=14) {
+                Require(h.agentWindow,"找不到 Cursor 发送按钮，已保留草稿。");
+                ready.pendingDraft=true;
+                break;
+            }
+            Thread.Sleep(Math.Min(250,checks*50));
+        }
+        ready.sendTiming=new {fillMs=filled,buttonMs=clock.ElapsedMilliseconds-filled,checks};
+        return ready;
+    }
     static object Dispatch(Request r) {
         var windows=Windows();
         if(r.op=="list")return windows;
@@ -862,21 +933,11 @@ partial class CursorWindow {
         }else if(r.op=="new"&&!f.busy) {
             Invoke(f.create);
         }else if(r.op=="send"&&f.available&&!f.busy&&f.question=="") {
-            Fill(h,f,r.text,-1,r.stoppedPrompt);
-            var ready=Inspect(h);
-            Require(ready.available && !ready.busy && ready.question=="" && SameDraftContext(f,ready,r.stoppedPrompt) &&
-                ready.editor!=null && Automation.Compare(f.editor,ready.editor) && Valid(h.handle,h.pid) &&
-                !IsIconic(h.handle) && Draft(Value(ready.editor))==Draft(r.text),
-                "Cursor 对话或草稿已变化，未发送。");
-            Require(ready.run!=null,"找不到 Cursor 发送按钮，已保留草稿。");
-            r.submitAttempted=true;
-            Invoke(ready.run);
+            return SubmitDraft(h,f,r);
         }else throw new Fault("当前会话不支持此操作。");
-        Thread.Sleep(r.op=="send"?50:180);
+        Thread.Sleep(180);
         var result=Inspect(h);
-        // For send, the caller also checks the native transcript. Don't
-        // block that read waiting for the accessibility tree to catch up.
-        for(int i=0;i<4 && result.stamp==f.stamp && r.op!="reply" && r.op!="send";i++){
+        for(int i=0;i<4 && result.stamp==f.stamp && r.op!="reply";i++){
             Thread.Sleep(150);
             result=Inspect(h);
         }

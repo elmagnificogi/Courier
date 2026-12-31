@@ -126,6 +126,49 @@ async function testAgentDelivery() {
   }));
 }
 
+// Replay the monitor PC: Agents never exposes Stop; steps keep appearing
+// beyond the 9 s empty-final grace. Use real polling and a synthetic window.
+async function testAgentsLateResult(scenario:"steps"|"tool"|"receipt") {
+  const repeat=scenario==="receipt";
+  const info={target:"cursor:uia-slow",ide:"cursor" as const,title:"Cursor Agents",agentWindow:true};
+  const frame:CursorFrame={stamp:"old",tab:"Orders",tabs:[{key:"tab",title:"Orders",selected:true}],
+    tabId:"fixed",messageKey:"previous",prompt:repeat?"continue":"old",text:"old reply",busy:false,stop:false,
+    submit:false,freeform:false,question:"",choices:[],selected:[],hint:"",available:true,minimized:false};
+  const row={id:"pinned",title:frame.tab,file:"test.jsonl",time:1};
+  const history=new CursorHistory("");
+  let sends=0, reads=0, sentAt=0;
+  history.read=async()=>{
+    // Keep the previous identical prompt visible beyond the old 14 s deadline.
+    if(!sends || (repeat && Date.now()-sentAt<15000))
+      return {turnId:"previous",prompt:frame.prompt,text:"old reply",at:1,ended:true,failed:false};
+    const step=Math.min(3,1+Math.floor(reads/4)), done=repeat || reads>=12;
+    const tool=scenario==="tool";
+    return {turnId:"received",prompt:"continue",text:done?"late reply":tool?"checking\n\n› step":"› step "+step,at:Date.now(),
+      ended:done,failed:false,...(done?{}:tool?{pendingTool:true as const}:{stepsOnly:true as const})};
+  };
+  const agent=new NativeCursor(info,async op=>{
+    if(op==="send") { sends++; sentAt=Date.now(); return {...frame,pendingDraft:!repeat}; }
+    assert.equal(op,"read");
+    if(sends) reads++;
+    return frame; // UIA lags the verified on-disk message for this whole turn
+  },history,undefined,{find:async()=>row});
+  const updates:string[]=[];
+  const controller=new AbortController();
+  const timeout=setTimeout(()=>controller.abort(),20000);
+  try {
+    const result=await agent.send((await agent.view()).revision,"continue",{
+      signal:controller.signal,onProgress:e=>{ updates.push(e.display ?? ""); }
+    });
+    assert.equal(sends,1);
+    assert.equal(result.metadata?.status,"delivered");
+    assert.equal(result.metadata?.turnId,"received");
+    assert.equal(result.text,"late reply");
+    assert.equal((await agent.view()).text,"late reply");
+    assert.deepEqual(updates,repeat?["late reply"]:scenario==="tool"?["checking\n\n› step","late reply"]:
+      ["› step 1","› step 2","› step 3","late reply"]);
+  } finally {clearTimeout(timeout);agent.close();}
+}
+
 async function testCursorReceipt() {
   await Promise.all(["late", "empty", "cleared", "steps", "approval"].map(async scenario => {
     const history = new CursorHistory("demo - Cursor");
@@ -573,7 +616,8 @@ async function testPendingQuestion() {
 export async function testNativeCursor() {
   await testStalledCursorTurn();
   await testPendingQuestion();
-  await Promise.all([testAgentDelivery(), testCursorBinding(), testCursorReceipt(), testLockedCursor(), testAgentsHistory()]);
+  await Promise.all([testAgentsLateResult("steps"), testAgentsLateResult("receipt"), testAgentsLateResult("tool"),
+    testAgentDelivery(), testCursorBinding(), testCursorReceipt(), testLockedCursor(), testAgentsHistory()]);
   const content = (role:string,text:string) => JSON.stringify({role,message:{content:[{type:"text",text}]}});
   const log = [
     content("user","<user_query>earlier</user_query>"),content("assistant","unrelated"),
@@ -584,6 +628,10 @@ export async function testNativeCursor() {
   ].join("\n");
   const transcript=readTranscript(log,4);
   assert.equal(readTranscript(log.split("\n").slice(0,4).join("\n"),4).stepsOnly,true);
+  const tool=JSON.stringify({role:"assistant",message:{content:[{type:"tool_use",name:"Read"}]}});
+  const pendingLog=log.split("\n").slice(0,5).join("\n")+"\n"+tool;
+  assert.equal(readTranscript(pendingLog,4).pendingTool,true);
+  assert.equal(readTranscript(pendingLog+"\n"+content("assistant","done"),5).pendingTool,undefined);
   assert.deepEqual(transcript,{prompt:"test",text:"› 读取文件\n\ncomplete",at:4,ended:true,failed:false,turnId:transcript.turnId});
   assert.ok(transcript.turnId);
   const prefix = log.split("\n").slice(0,2).join("\n")+"\n";

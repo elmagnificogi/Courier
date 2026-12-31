@@ -2,6 +2,7 @@ import { lstat, readdir } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { sha } from "./store";
 import { AgentsHistory } from "./agentsHistory";
 import type { CursorRecord } from "./cursorHistory";
 
@@ -107,6 +108,18 @@ export class AgentsCatalog {
     } finally { db.close(); }
   }
 
+  // Restore a read-only watch only for the exact validated transcript that
+  // produced the receipt. A title or the newest same-named chat isn't proof.
+  async bound(title:string, proof:string) {
+    if (!proof) return;
+    const matches = (r:CursorRecord) => r.title===title && sha(JSON.stringify([r.id,r.file]))===proof;
+    const row = await this.find(title,undefined,async rows=>{
+      const valid=rows.filter(matches);
+      return valid.length===1 ? valid[0] : undefined;
+    });
+    return row && matches(row) ? row : undefined;
+  }
+
   async find(title:string, issue?:(reason:string)=>void,
     select?:(candidates:readonly CursorRecord[])=>Promise<CursorRecord | undefined>): Promise<CursorRecord|undefined> {
     if (!title || /^(Cursor Agents|New (Chat|Agent)|新建聊天|新对话|新建智能体)$/i.test(title)) {
@@ -114,37 +127,6 @@ export class AgentsCatalog {
       return;
     }
     const stores = await this.readers();
-    if (!stores.length) {
-      let cached = this.legacy;
-      if (cached?.title !== title || cached.until <= Date.now()) {
-        let reason = "";
-        const records = await this.legacyRecords(title, value=>{reason=value;});
-        cached = {title,records:records ?? [],issue:reason,until:Date.now()+5000};
-        this.legacy = cached;
-      }
-      if (!cached.records.length) { issue?.(cached.issue); return; }
-      // Cache metadata only. A new turn can arrive at any time, and a cached
-      // directory must not redirect a lookup through a replacement link.
-      const candidates: CursorRecord[] = [];
-      for (const record of cached.records) {
-        let dir = dirname(record.file);
-        while (dir !== this.home) {
-          if (!(await directory(dir)) || dirname(dir) === dir) {
-            issue?.("Cursor 会话目录已变化，请重新同步");
-            return;
-          }
-          dir = dirname(dir);
-        }
-        const info = await lstat(record.file).catch(()=>undefined);
-        if (!info?.isFile() || !info.size) { issue?.("Cursor 会话没有可用的正文记录"); return; }
-        candidates.push({...record,time:info.mtimeMs});
-      }
-      if (candidates.length === 1) return candidates[0];
-      const row = await select?.(candidates);
-      if (row && candidates.includes(row)) return row;
-      issue?.(select ? "同名会话中未找到唯一回执，请核对原会话后重新同步" : "有多个同名 Cursor 会话");
-      return;
-    }
     let found:CursorRecord|undefined;
     let reason = "";
     let matches = 0;
@@ -160,7 +142,41 @@ export class AgentsCatalog {
       }
       if (record) found = record;
     }
-    if (!found) issue?.(indexedIssue || reason || "无法核对 Agents 会话索引");
-    return found;
+    if (found) return found;
+    // 3.37 can have an empty daemon projection for a live desktop chat.
+    // Do not override a positive, ambiguous or unreadable indexed match.
+    if (matches) { issue?.(indexedIssue || reason); return; }
+    let cached = this.legacy;
+    if (cached?.title !== title || cached.until <= Date.now()) {
+      let reason = "";
+      const records = await this.legacyRecords(title, value=>{reason=value;});
+      cached = {title,records:records ?? [],issue:reason,until:Date.now()+5000};
+      this.legacy = cached;
+    }
+    if (!cached.records.length) { issue?.(reason || cached.issue); return; }
+    // Cache metadata only. A new turn can arrive at any time, and a cached
+    // directory must not redirect a lookup through a replacement link.
+    const candidates: CursorRecord[] = [];
+    for (const record of cached.records) {
+      for (const store of stores) if (!await store.permitsDesktopRecord(record.id,title)) {
+        issue?.("Agents 索引与会话记录不一致"); return;
+      }
+      let dir = dirname(record.file);
+      while (dir !== this.home) {
+        if (!(await directory(dir)) || dirname(dir) === dir) {
+          issue?.("Cursor 会话目录已变化，请重新同步");
+          return;
+        }
+        dir = dirname(dir);
+      }
+      const info = await lstat(record.file).catch(()=>undefined);
+      if (!info?.isFile() || !info.size) { issue?.("Cursor 会话没有可用的正文记录"); return; }
+      candidates.push({...record,time:info.mtimeMs});
+    }
+    if (candidates.length === 1) return candidates[0];
+    const row = await select?.(candidates);
+    if (row && candidates.includes(row)) return row;
+    issue?.(select ? "同名会话中未找到唯一回执，请核对原会话后重新同步" : "有多个同名 Cursor 会话");
+    return;
   }
 }

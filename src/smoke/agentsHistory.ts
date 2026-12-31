@@ -1,6 +1,6 @@
 import { strict as assert } from "node:assert";
 import { randomUUID } from "node:crypto";
-import { appendFileSync, mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, readFileSync, mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import type { AddressInfo } from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
 import { WebSocket } from "ws";
@@ -14,6 +14,8 @@ import { AgentsCatalog } from "../mobile/agentsCatalog";
 import type { CursorFrame } from "../mobile/cursorUIA";
 import { CursorHistory } from "../mobile/cursorHistory";
 import { NativeCursor } from "../mobile/nativeCursor";
+import { createRequire } from "node:module";
+import { CursorHooks } from "../mobile/cursorHooks";
 import { readyForNext, queueReason } from "../mobile/outbox";
 import { MobileStore, sha, type Task } from "../mobile/store";
 
@@ -130,6 +132,64 @@ export async function testAgentsPhone(root:string, pin:string, tls:{key:string;c
   console.log("mobile: consecutive Agents sends, repeated text, reconnect, resync and stale tab guard passed");
 }
 
+async function testCursorHooks(home:string) {
+  const config=join(home,".cursor","hooks.json");
+  const dir=join(home,".cursor","courier-hooks","events");
+  mkdirSync(join(home,".cursor"),{recursive:true});
+  const existing={version:1,hooks:{stop:[{command:"existing-hook"}]}};
+  writeFileSync(config,JSON.stringify(existing));
+  const bridge=createRequire(__filename)("../../scripts/windows/cursor-hooks.cjs");
+  bridge.configure(home,true);
+  bridge.configure(home,true);
+  assert.equal(JSON.parse(readFileSync(config,"utf8")).hooks.stop.length,2);
+  const id=randomUUID(), generation_id=randomUUID();
+  const start=Date.now()-1000;
+  const prompt="匹配独立测试", text="测试结果";
+  const post=(hook_event_name:string,args:object={},at=start+50)=>bridge.observe({conversation_id:id,
+    generation_id,hook_event_name,tool_input:"private command",user_email:"private account",...args},dir,at);
+  const turn={turnId:"new",at:Date.now(),prompt,text,ended:false,failed:false};
+  const hooks=new CursorHooks(start,dir);
+  hooks.listen(id);
+  try {
+    post("beforeSubmitPrompt",{prompt});
+    await hooks.wait(3000,AbortSignal.timeout(4000));
+    assert.equal((await hooks.apply(id,turn)).ended,false);
+    assert.equal(hooks.active,true);
+    assert.equal(hooks.phase,"beforeSubmitPrompt");
+    post("preToolUse");
+    post("postToolUse");
+    await hooks.refresh(id,prompt);
+    assert.equal(hooks.phase,"postToolUse");
+    post("stop",{generation_id:randomUUID(),status:"aborted"});
+    assert.equal((await hooks.apply(id,turn)).ended,false);
+    post("afterAgentResponse",{text});
+    assert.equal((await hooks.apply(id,turn)).ended,false);
+    post("stop",{status:"completed"});
+    assert.equal((await hooks.apply(id,{...turn,stepsOnly:true})).ended,false);
+    assert.equal((await hooks.apply(id,{...turn,text:"different"})).ended,false);
+    assert.equal((await hooks.apply(id,turn)).ended,true);
+    assert.equal((await hooks.apply(id,{...turn,turnId:"another"})).ended,false);
+    assert.equal((await new CursorHooks(start+100,dir).apply(id,turn)).ended,false);
+    assert.equal((await new CursorHooks(start,dir).apply(id,{...turn,prompt:"different"})).ended,false);
+    assert.equal((await new CursorHooks(start,dir).apply(randomUUID(),turn)).ended,false);
+    const saved=readFileSync(join(dir,sha(id)+".json"),"utf8");
+    for(const secret of [id,generation_id,prompt,text,"private command","private account"]) assert.ok(!saved.includes(secret));
+    for (const status of ["aborted","error"]) {
+      const generation_id=randomUUID();
+      post("beforeSubmitPrompt",{generation_id,prompt},start+150);
+      post("stop",{generation_id,status},start+200);
+      const stopped=await new CursorHooks(start+100,dir).apply(id,turn);
+      assert.ok(status==="error"?stopped.failed:stopped.stopped);
+      assert.ok(!(await hooks.apply(id,turn)).ended);
+    }
+    writeFileSync(join(dir,sha(id)+".json"),"{");
+    assert.deepEqual(await hooks.apply(id,turn),turn);
+    bridge.configure(home,false);
+    assert.deepEqual(JSON.parse(readFileSync(config,"utf8")),existing);
+    console.log("mobile: Cursor Hooks identity, tool progress, stop, privacy and configuration preservation passed");
+  } finally { hooks.close(); }
+}
+
 async function testLegacyCatalog(home: string) {
   const roaming = join(home,"roaming");
   const config = join(roaming,"Cursor","User","globalStorage");
@@ -156,6 +216,21 @@ async function testLegacyCatalog(home: string) {
     catalog.invalidate();
     assert.equal((await catalog.find(title))?.file,file);
     assert.equal((await catalog.find(title))?.file,file);
+    // Desktop 3.37.7 supplies the name in state.vscdb and a blank daemon title.
+    const id=file.slice(-42,-6);
+    const daemonDir=join(home,".grok","agent-host-daemon","sessions",id);
+    mkdirSync(daemonDir,{recursive:true});
+    const db2=new DatabaseSync(join(daemonDir,"session.sqlite"));
+    try {
+      db2.exec("CREATE TABLE ItemTable(key TEXT PRIMARY KEY,value TEXT)");
+      db2.prepare("INSERT INTO ItemTable VALUES(?,?)").run("agentHost:sessionManifest",JSON.stringify({sessionId:id}));
+      const projection=db2.prepare("INSERT OR REPLACE INTO ItemTable VALUES(?,?)");
+      for (const data of [{title:null},{title:null,isArchived:true},{title:"Different"},{title:null}]) {
+        projection.run("agentHost:listingProjection",JSON.stringify(data));
+        catalog.invalidate();
+        assert.equal((await catalog.find(title))?.file,!data.title&&!data.isArchived?file:undefined);
+      }
+    } finally { db2.close(); }
     const second = add(title);
     catalog.invalidate();
     assert.equal(await catalog.find(title),undefined);
@@ -229,6 +304,7 @@ export async function testAgentsHistory() {
     JSON.stringify({role:"assistant",message:{content:[{type:"thinking",thinking:"private"},{type:"tool_result",content:"raw"}]}})+"\n"+
     line("assistant",answer);
   try {
+    await testCursorHooks(join(home,"hooks"));
     await testLegacyCatalog(join(home,"legacy"));
     const log = add(title);
     add(title,project,true);
@@ -274,11 +350,53 @@ export async function testAgentsHistory() {
       startedAt:minute+10000,at:minute+25000,status:"failed",failure:"unconfirmed",text:"unconfirmed"};
     const cursor = new CursorHistory("");
     const row = (await history.find(title))!;
+    const proof=sha(JSON.stringify([row.id,row.file]));
+    assert.equal((await catalog.bound(title,proof))?.id,row.id);
+    assert.equal(await catalog.bound(title,sha("other")),undefined);
     const receipts = await cursor.receiptHistory(row,task.startedAt!);
+    // Emulate a service restart with no live Cursor window and a newer
+    // conversation in front. The watcher may only read the bound old turn.
+    const lab=join(home,"restart");
+    const saved=new MobileStore(lab);
+    const archivedTurn={...task,id:randomUUID(),status:"running" as const,turnId:view.turnId!,text:"",awaitingReceipt:false};
+    delete archivedTurn.failure;
+    saved.save(archivedTurn,proof);
+    saved.db.close();
+    const reopened=new MobileStore(lab);
+    reopened.interrupt();
+    assert.equal(reopened.task(archivedTurn.id)?.status,"tracking");
+    const originalLogText=readFileSync(log,"utf8");
+    appendFileSync(log,JSON.stringify({type:"turn_ended",status:"success"})+"\n"+pair(minute+10000,"another turn"));
+    const service=await serveMobile(reopened,"127.0.0.1",0,async()=>[],undefined,undefined,undefined,undefined,undefined,catalog);
+    try {
+      for(let i=0;i<100 && reopened.task(archivedTurn.id)?.status==="tracking";i++) await delay(25);
+      assert.equal(reopened.task(archivedTurn.id)?.status,"done");
+      assert.equal(reopened.task(archivedTurn.id)?.text,"received");
+      assert.equal(reopened.task(archivedTurn.id)?.turnId,view.turnId);
+    } finally {
+      service.close();
+      reopened.db.close();
+      writeFileSync(log,originalLogText);
+    }
     const fixed=recoverAgentsTask(task,view,receipts);
     assert.equal(fixed?.text,"received");
     assert.equal(fixed?.status,"done");
     assert.equal(fixed?.failure,undefined);
+    const complete={...receipts.turns[0]!,ended:true};
+    const prior=receipts.turns[1]!;
+    const interrupted:Task={...task,status:"interrupted",turnId:complete.turnId!};
+    delete interrupted.failure;
+    const exact={turns:[complete,prior],next:""};
+    assert.equal(recoverAgentsTask(interrupted,view,exact)?.status,"done");
+    assert.equal(recoverAgentsTask({...interrupted,detached:true},view,exact),undefined);
+    assert.equal(recoverAgentsTask(interrupted,view,receipts)?.provisional,true);
+    assert.equal(recoverAgentsTask(interrupted,view,{turns:[{...complete,ended:false,pendingTool:true}],next:""}),undefined);
+    const draft:Task={...task,failure:"delivery",text:"找不到 Cursor 发送按钮，已保留草稿。",
+      submittedAt:minute,previousTurn:prior.turnId!};
+    assert.equal(recoverAgentsTask(draft,view,exact)?.status,"done");
+    assert.equal(recoverAgentsTask({...draft,previousTurn:"other"},view,exact),undefined);
+    assert.equal(recoverAgentsTask({...draft,text:"stale tab"},view,exact),undefined);
+    assert.equal(recoverAgentsTask(draft,view,receipts),undefined);
     const lane={owner:"phone",target:info.target,session:view.session,title,version:"v",after:task.id,turn:"",revision:"",items:[]};
     assert.ok(!readyForNext(lane,view,task));
     assert.match(queueReason(lane,task,view),/电脑已收上一项/);

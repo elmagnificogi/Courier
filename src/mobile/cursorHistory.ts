@@ -13,12 +13,12 @@ const clean = (s: string) => TextSecurityGuard.sanitizeOutbound(s);
 const labels = new Map([["Shell","执行命令"],["Read","读取文件"],["Grep","搜索"],["WebSearch","搜索资料"],
   ["Write","写入文件"],["StrReplace","修改文件"],["ReadLints","检查代码"]]);
 export interface CursorRecord { id: string; title: string; file: string; time: number }
-export interface Transcript { stepsOnly?: true; prompt: string; text: string; ended: boolean; failed: boolean; stopped?: boolean; at: number; startedAt?: number; finishedAt?: number; turnId?: string }
+export interface Transcript { lastReplyDigest?: string; pendingTool?: true; stepsOnly?: true; prompt: string; text: string; ended: boolean; failed: boolean; stopped?: boolean; at: number; startedAt?: number; finishedAt?: number; turnId?: string }
 
 // Only public assistant text and safe step summaries. Never include raw tool data.
 export function readTranscript(lines: string, at: number, offset = 0): Transcript {
-  let startedAt = 0, finishedAt = 0, hasReply = false;
-  let prompt = "", ended = false, failed = false, stopped = false, turnId = "";
+  let startedAt = 0, finishedAt = 0, hasReply = false, pendingTool = false;
+  let prompt = "", ended = false, failed = false, stopped = false, turnId = "", lastReply = "";
   const output: string[] = [];
   for (const line of lines.split("\n")) {
     const position = offset;
@@ -48,16 +48,20 @@ export function readTranscript(lines: string, at: number, offset = 0): Transcrip
             const key = row.uuid ?? row.message?.id ?? row.id;
             turnId = createHash("sha256").update(typeof key === "string" && key ? key : position + ":" + line).digest("hex");
             output.length = 0;
-            hasReply = false;
+            hasReply = pendingTool = false;
+            lastReply = "";
             ended = failed = stopped = false;
           }
         } else if (prompt && row.role === "assistant") {
           finishedAt = timestamp(row.timestamp ?? row.createdAt) || finishedAt;
           if (block?.type === "text" && typeof block.text === "string" && block.text.trim()) {
-            output.push(block.text.trim());
+            lastReply = block.text.trim();
+            output.push(lastReply);
             hasReply = true;
+            pendingTool = false;
           }
           if (block?.type === "tool_use") {
+            pendingTool = true;
             let label = labels.get(block.name);
             if (block.name === "Shell") label = commandLabel(block.input?.command);
             if (["Write","StrReplace"].includes(block.name)) {
@@ -71,6 +75,8 @@ export function readTranscript(lines: string, at: number, offset = 0): Transcrip
     } catch { /* A single incomplete line does not invalidate the preceding snapshot. */ }
   }
   return { prompt: clean(prompt).slice(0,16000), text: clean(output.join("\n\n")).slice(-120000), ended, failed, ...(stopped ? { stopped } : {}), at, turnId,
+    ...(lastReply && !ended ? {lastReplyDigest:createHash("sha256").update(lastReply.replace(/\r\n?/g,"\n")).digest("hex")} : {}),
+    ...(pendingTool && !ended ? {pendingTool:true} : {}),
     ...(!hasReply && output.length ? { stepsOnly: true } : {}),
     ...(startedAt ? { startedAt } : {}), ...(finishedAt ? { finishedAt } : {}) };
 }

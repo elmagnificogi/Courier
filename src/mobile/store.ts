@@ -1,3 +1,4 @@
+import { draftNotices } from "./agentsHistory";
 import { SessionJournal } from "./sessionJournal";
 import { ReplyImages } from "./replyImages";
 import { DatabaseSync } from "node:sqlite";
@@ -48,6 +49,7 @@ export interface Task {
   cursorProgress?: boolean;
   codexApproval?: boolean;
   cursorProject?: string;
+  detached?: boolean;
   images?: string[];
   artifacts?: Array<{ name: string; key: string; size: number; at: number }>;
   turnId?: string;
@@ -56,12 +58,13 @@ export interface Task {
   at: number;
 }
 
-export function recoveryTask(task: Task): Task | undefined {
+export function recoveryTask(task: Task, boundAgent = false): Task | undefined {
   if (!task.session || !task.turnId) return;
   if (task.target === "codex:local") return { ...task, status: "tracking", awaitingReceipt: false, liveForm: false,
     ...(task.codexApproval ? { codexApproval: false, text: "" } : {}),
     queue: { turn: task.turnId, after: "", digest: "", since: task.startedAt ?? task.at } };
-  if (task.cursorProject) return { ...task, status: "tracking", awaitingReceipt: false, liveForm: false,
+  if (task.cursorProject || (boundAgent && task.target.startsWith("cursor:uia-")))
+    return { ...task, status: "tracking", awaitingReceipt: false, liveForm: false, detached:false,
     cursorApproval: false, cursorProgress: false,
     text: task.liveForm && !(task.cursorApproval && task.cursorProgress) ? "" : task.text };
 }
@@ -277,6 +280,7 @@ export class MobileStore {
     const row = this.db.prepare(`SELECT data FROM tasks WHERE json_extract(data,'$.target')=?
       AND json_extract(data,'$.session')=? AND (
         (json_extract(data,'$.status')='done' AND length(json_extract(data,'$.turnId'))>0)
+        OR (json_extract(data,'$.status') IN ('tracking','interrupted') AND id IN (SELECT task FROM cursor_bindings))
         OR (json_extract(data,'$.status')='failed' AND json_extract(data,'$.failure')='unconfirmed'))
       ORDER BY (json_extract(data,'$.status')='done') DESC, seq DESC LIMIT 1`).get(target,session);
     return row && JSON.parse(String(row.data));
@@ -290,8 +294,12 @@ export class MobileStore {
     return this.db.prepare(`SELECT data FROM tasks WHERE json_extract(data,'$.target')=?
       AND json_extract(data,'$.session')=? AND
       ((json_extract(data,'$.status')='failed' AND json_extract(data,'$.failure')='unconfirmed') OR
-       (json_extract(data,'$.status')='done' AND json_extract(data,'$.provisional')=1))
-      ORDER BY seq DESC`).all(target,session).map(r=>JSON.parse(String(r.data)) as Task);
+       (json_extract(data,'$.status')='done' AND json_extract(data,'$.provisional')=1) OR
+       (json_extract(data,'$.status')='interrupted' AND coalesce(json_extract(data,'$.detached'),0)=0
+         AND id IN (SELECT task FROM cursor_bindings)) OR
+       (json_extract(data,'$.status')='failed' AND json_extract(data,'$.failure')='delivery'
+         AND json_extract(data,'$.submittedAt')>0 AND json_extract(data,'$.text') IN (?,?)))
+      ORDER BY seq DESC`).all(target,session,...draftNotices).map(r=>JSON.parse(String(r.data)) as Task);
   }
 
   // Re-read after I/O. Neither a later completion nor another phone can claim the same turn twice.
@@ -345,7 +353,7 @@ export class MobileStore {
         continue;
       }
       if (task.status === "running" || (task.status === "question" && task.awaitingReceipt === false && task.liveForm)) {
-        const resume = recoveryTask(task);
+        const resume = recoveryTask(task, !!task.turnId && !!this.sync.binding(task.id,task.turnId));
         if (!resume && task.session && task.startedAt && (task.target.startsWith("cursor:uia-") ||
             task.target === "codex:local") && task.submittedAt !== 0) {
           this.save({ ...task, status:"failed", failure:"unconfirmed", awaitingReceipt:false,

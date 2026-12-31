@@ -17,6 +17,8 @@ export class CursorDesktopRequired extends CursorNotSubmitted {}
 export interface NativeTab { key: string; title: string; selected: boolean }
 export interface CursorFrame {
   usageLabel?: string;
+  pendingDraft?: boolean;
+  sendTiming?: {fillMs:number;buttonMs:number;checks:number;invokeMs?:number;readMs?:number};
   reviewKey?: string; agentCommand?: string;
   formState?: string;
   freeformGroups?: number[] | null; freeformGroup?: number; customAnswered?: number[];
@@ -82,9 +84,9 @@ export class CursorUIA {
       const exe = await this.executable;
       if (this.closed) throw new Error("Cursor 连接已关闭。");
       const worker = this.worker ??= this.start(exe);
-      // Sending may need UIA SetValue, up to 5 s of literal input and two read-backs.
+      // Include the bounded composer readiness checks as well as typing and read-back.
       const sending = "op" in command && command.op === "send";
-      const timer = setTimeout(() => worker.child.kill(), sending ? 15000 : 9000);
+      const timer = setTimeout(() => worker.child.kill(), sending ? 20000 : 9000);
       try {
         beforeWrite?.();
         worker.child.stdin.write(JSON.stringify(command) + "\n");

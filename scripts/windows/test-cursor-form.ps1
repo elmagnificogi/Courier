@@ -20,10 +20,12 @@ $question = Get-FormSource 'class Frame {' 'static Frame InspectAgents('
 $draft = Get-FormSource 'static string Draft(' 'static T Pattern<T>('
 $canFill = Get-FormSource 'static bool CanFill(' 'static void SetEmptyEditor('
 $review = Get-FormSource 'static string CommandHash(' 'static Frame Inspect(Host host'
+$send = Get-FormSource 'static bool SameDraftContext(' 'static object Dispatch(Request'
 $tests = @'
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -36,10 +38,15 @@ public static class CursorFormTest {
     static string Hash(params object[] values) {return Json.Serialize(values);}
     static string Id(E e) {return e==null?"":e.id.ToString();}
     enum ControlType { Group, Text, Button, Edit }
+    class ElementNotAvailableException : Exception {}
     class E {
         static int nextId;
         public readonly int id=++nextId;
         public E Cached { get { return this; } }
+        public E Current { get {
+            if(ClassName=="removed")throw new ElementNotAvailableException();
+            return this;
+        } }
         public ControlType ControlType;
         public string Name="", ClassName="";
         public bool IsOffscreen, IsPassword, IsEnabled=true;
@@ -68,7 +75,50 @@ public static class CursorFormTest {
         if(e.IsPassword)throw new Exception("Attempted to inspect a password");
         return p==ValuePattern.Pattern ? e.Value as T : null;
     }
+    class Host { public bool agentWindow=true; public int handle,pid; }
+    class Request { public string text="hello",stoppedPrompt; public bool submitAttempted; }
+    class Automation { public static bool Compare(E a, E b) {return a==b;} }
+    class Thread { public static void Sleep(int n) {} }
+    static Func<Frame> sample;
+    static int clicks,writes;
+    static Frame Inspect(Host h) { return sample(); }
+    static void Fill(Host h, Frame f, string text, int slot, string old) { writes++; }
+    static string Value(E field) { return field.Value.Value; }
+    static void Invoke(E button) { clicks++; }
+    static void Require(bool ok,string msg) { if(!ok)throw new InvalidOperationException(msg); }
+    static bool Valid(int handle,int pid) { return true; }
+    static bool IsIconic(int handle) { return false; }
     // PRODUCTION_CODE
+    static void TestSubmit() {
+        foreach (var mode in new[]{"slow","missing","changed","tab","consumed","disabled","replaced","redraw"}) {
+            int reads=0;
+            clicks=writes=0;
+            var request=new Request();
+            var editor=Field();
+            editor.Value.Value=request.text;
+            var original=new Frame{available=true,tabId="A",stamp="original",editor=editor};
+            sample=delegate {
+                reads++;
+                var frame=new Frame{available=true,tabId="A",stamp="original",editor=editor};
+                if(reads>=3) {
+                    if(mode=="changed")editor.Value.Value="changed draft";
+                    if(mode=="tab")frame.tabId="B";
+                    if(mode=="consumed"){editor.Value.Value="";frame.messageKey="fresh";}
+                    if(mode=="redraw"&&clicks>0)throw new ElementNotAvailableException();
+                    if(mode!="missing")frame.run=new E(mode=="replaced"&&reads==3?"removed":"send"){IsEnabled=mode!="disabled"};
+                }
+                return frame;
+            };
+            try {
+                var result=SubmitDraft(new Host(),original,request);
+                Check(mode!="changed"&&mode!="tab","Changed input was accepted");
+                Check(result.pendingDraft==(mode=="missing"||mode=="disabled"),"Incorrect draft status");
+            } catch(InvalidOperationException) {Check(mode=="changed"||mode=="tab","Unexpected rejection");}
+            Check(reads>=3 && reads<=14 && writes==1 && clicks==(mode=="slow"||mode=="replaced"||mode=="redraw"?1:0) &&
+                request.submitAttempted==(clicks==1),"Submission bounds "+mode);
+        }
+        Console.WriteLine("PASS: delayed, disabled, replaced, missing and consumed draft; redraw, changed tab/draft; at most one click");
+    }
     static E Text(string value) { return new E("") {ControlType=ControlType.Text,Name=value}; }
     static E Field() {return new E(Form+"-freeform-input"){ControlType=ControlType.Edit,Value=new ValuePattern()};}
     static Frame Inspect(E form) {
@@ -78,6 +128,7 @@ public static class CursorFormTest {
     }
     static void Check(bool ok,string message) { if(!ok)throw new Exception(message); }
     public static void Run() {
+        TestSubmit();
         var usage=new E("transition-colors duration-100 hover:text-[var(--cursor-text-primary)]", Text("Auto: 21% used"));
         var rows=new List<E>{Text("99% used"),new E("composer-context-usage-indicator",Text("80% used")),usage};
         Check(UsageLabel(rows)=="Auto: 21% used","Expected only the usage status bar");
@@ -293,6 +344,6 @@ public static class CursorFormTest {
     }
 }
 '@
-$source = $tests.Replace('// PRODUCTION_CODE', ($form + $walk + $draft + $canFill + $question + $review))
+$source = $tests.Replace('// PRODUCTION_CODE', ($form + $walk + $draft + $canFill + $question + $review + $send))
 Add-Type -TypeDefinition $source -Language CSharp -ReferencedAssemblies @('System.Core', 'System.Web.Extensions')
 [CursorFormTest]::Run()

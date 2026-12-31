@@ -6,6 +6,14 @@ import type { CursorRecord, Transcript } from "./cursorHistory";
 import type { View } from "./desktop";
 import type { Task } from "./store";
 
+// Only this narrow pre-click failure can follow a composer consuming its
+// draft. Focus, access and stale-tab rejections never qualify for recovery.
+export const draftNotices = ["找不到 Cursor 发送按钮，已保留草稿。","Cursor 发送按钮未就绪，已保留草稿。"] as const;
+export function draftReceipt(task: Task) {
+  return task.target.startsWith("cursor:uia-") && task.status==="failed" && task.failure==="delivery" &&
+    !!task.submittedAt && !task.turnId && draftNotices.some(text=>task.text===text);
+}
+
 // Some transcripts only timestamp a user message to the minute. Missing
 // timestamps or a truncated interval cannot rule out another identical turn.
 export function receiptCandidates(task: Task, history: {turns: Transcript[]; next: string}, until: number) {
@@ -23,7 +31,9 @@ export function receiptCandidates(task: Task, history: {turns: Transcript[]; nex
 
 export function recoverAgentsTask(task: Task, view: View, history: { turns: Transcript[]; next: string }): Task | undefined {
   const follow = task.status === "done" && task.provisional;
-  if ((!follow && (task.status !== "failed" || task.failure !== "unconfirmed")) || !task.startedAt ||
+  const interrupted = task.status === "interrupted" && !!task.turnId && !task.detached;
+  const draft = draftReceipt(task);
+  if ((!follow && !interrupted && !draft && (task.status !== "failed" || task.failure !== "unconfirmed")) || !task.startedAt ||
       task.target !== view.target || task.session !== view.session || task.title !== view.title ||
       !view.turnId || view.busy || view.question || view.questionHidden || view.readOnly ||
       history.turns[0]?.turnId !== view.turnId) return;
@@ -43,6 +53,10 @@ export function recoverAgentsTask(task: Task, view: View, history: { turns: Tran
       turn.failed || turn.stopped || turn.stepsOnly || (task.turnId && task.turnId !== turn.turnId)) return;
   if (turn.turnId === view.turnId && (view.failed || view.stopped || view.prompt !== turn.prompt ||
       view.startedAt !== turn.startedAt || !view.text.endsWith(turn.text))) return;
+  // Do not clear a draft error for a streaming step or a later unrelated send.
+  if (draft && (!turn.ended || !task.previousTurn || history.turns[1]?.turnId !== task.previousTurn ||
+      turn.turnId !== view.turnId || turn.startedAt < Math.floor(task.submittedAt!/1000)*1000)) return;
+  if (!turn.ended && turn.pendingTool) return;
   if (turn.turnId === task.previousTurn || (follow && !turn.ended &&
       (task.text === turn.text || task.text.startsWith(turn.text)))) return;
   const recovered: Task = { ...task, status:"done", turnId:turn.turnId, text:turn.text,
@@ -103,6 +117,24 @@ export class AgentsHistory {
       const title = row.title.trim();
       this.entries.set(id, {stamp,title});
       return title;
+    } finally { db.close(); }
+  }
+
+  // Some desktop sessions have a manifest but no title in the daemon yet.
+  // Never fall back through an archived, mismatched or malformed projection.
+  async permitsDesktopRecord(id:string,title:string) {
+    if (!uuid.test(id)) return false;
+    const dir=join(this.root,"sessions",id);
+    const stat=await lstat(dir).catch(e=>{if (e.code!=="ENOENT") throw e;});
+    if (!stat) return true;
+    if (!stat.isDirectory()) return false;
+    const file=join(dir,"session.sqlite");
+    if (!(await lstat(file).catch(()=>undefined))?.isFile()) return false;
+    const db = new DatabaseSync(file,{readOnly:true,timeout:25});
+    try {
+      const manifest=db.prepare("SELECT json_extract(value,'$.sessionId') AS id FROM ItemTable WHERE key='agentHost:sessionManifest'").get();
+      const row=db.prepare("SELECT json_extract(value,'$.title') AS title,json_extract(value,'$.isArchived') AS archived FROM ItemTable WHERE key='agentHost:listingProjection'").get();
+      return manifest?.id===id && !!row && !row.archived && (!row.title || row.title===title);
     } finally { db.close(); }
   }
 

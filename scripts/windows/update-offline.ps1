@@ -1,4 +1,4 @@
-﻿param([string]$InstallDir)
+﻿param([string]$InstallDir, [switch]$EnableCursorHooks)
 $ErrorActionPreference = "Stop"
 $package = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot "..\..")).Path
 $version = (Get-Content -LiteralPath (Join-Path $package "package.json") -Raw -Encoding UTF8 | ConvertFrom-Json).version
@@ -90,6 +90,9 @@ $legacyTray = !(Test-Path -LiteralPath $stateScript) -or !(Select-String -Litera
 Write-Host "Courier $($old.version) -> $version"
 if ($legacyTray) { Write-Host "如检测到本目录的旧托盘，将一并重启托盘并取消其空闲预约。" }
 Write-Host "原安装目录  $root"
+if ($EnableCursorHooks) {
+  Write-Host "更新成功后将为当前用户启用 Cursor Hooks，保留已有钩子。只在本机保存事件状态与摘要。"
+}
 Write-Host "服务短暂重启，保留配对、配置和队列。无需关闭 Cursor。"
 if (Test-Path -LiteralPath ".git") { Write-Host "检测到 Git 工作区。更新将作为未提交的本地代码变更保留。" }
 if ((Read-Host "核对目录后输入 Y 更新，其他键取消") -ne "Y") { exit 0 }
@@ -100,6 +103,10 @@ $env:COURIER_LOG_FILE = Join-Path $root "tmp\courier-autostart.log"
 $updateStarted = Get-Date
 & $node (Join-Path $PSScriptRoot "offline-update.cjs") $root $watch.id
 if ($LASTEXITCODE) { exit $LASTEXITCODE }
+if ($EnableCursorHooks) {
+  & $node (Join-Path $root "scripts\windows\cursor-hooks.cjs") --install
+  if ($LASTEXITCODE) { throw "Courier 已更新，Cursor Hooks 安装失败，仍可用原有方式同步。" }
+}
 if ($legacyTray) {
   try { Restart-LegacyCourierTray }
   catch { Write-Warning "服务已更新。托盘未能自动刷新，请在托盘选择「仅退出托盘」，然后从原目录重新打开托盘。" }

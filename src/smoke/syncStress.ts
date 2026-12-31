@@ -55,6 +55,17 @@ export function testSyncStress(root:string) {
   assert.ok(!late.provisional && db.canRecover(found,late));
   db.save(late);
   assert.ok(!db.canRecover(found,late));
+  const tracked:Task={...sample,session:"agents",id:"track",status:"running",turnId:"bound",awaitingReceipt:false};
+  db.save(tracked,sha("record"));
+  db.save({...tracked,status:"interrupted"});
+  assert.equal(db.pendingReceipts(target,"agents")[0]?.id,tracked.id);
+  db.save({...tracked,status:"interrupted",detached:true});
+  assert.deepEqual(db.pendingReceipts(target,"agents"),[]);
+  const rejected:Task={...sample,session:"agents",id:"draft",status:"failed",failure:"delivery",text:"stale tab"};
+  db.save(rejected);
+  assert.deepEqual(db.pendingReceipts(target,"agents"),[]);
+  db.save({...rejected,text:"找不到 Cursor 发送按钮，已保留草稿。"});
+  assert.equal(db.pendingReceipts(target,"agents")[0]?.id,"draft");
   const prior = db.task("lost")!;
   db.save({...prior,id:"duplicate"});
   assert.ok(!db.canRecover(prior,{...prior,turnId:"maybe"}));
