@@ -120,7 +120,7 @@ func (b *broker) authenticate(c net.Conn) (string, byte, error) {
 	switch req[0] {
 	case 'H', 'D':
 		secret = cred.PCKey
-	case 'C', 'M', 'U':
+	case 'C', 'M', 'U', 'P':
 		secret = cred.PhoneKey
 	default:
 		return "", 0, denied
@@ -135,7 +135,7 @@ func (b *broker) authenticate(c net.Conn) (string, byte, error) {
 	if !hmac.Equal(mac.Sum(nil), req[17:]) {
 		return "", 0, denied
 	}
-	if role := req[0]; role == 'M' || role == 'U' || role == 'D' {
+	if role := req[0]; role == 'M' || role == 'U' || role == 'P' || role == 'D' {
 		if b.updates != nil {
 			b.updates.send(c, role, key)
 		}

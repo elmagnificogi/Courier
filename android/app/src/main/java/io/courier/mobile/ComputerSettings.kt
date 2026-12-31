@@ -41,10 +41,13 @@ internal fun ComputerSettings(app: CourierApp, back: () -> Unit) {
                 }
                 Surface(shape = rounded, color = Color.White) {
                     Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text(pc.endpoint.name, fontWeight = FontWeight.Bold, fontSize = 18.sp)
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text(pc.endpoint.name, Modifier.weight(1f), fontWeight = FontWeight.Bold, fontSize = 18.sp)
+                            Label(pc.desktopVersionLabel)
+                        }
                         Label(pc.connectionLabel, if (pc.online) pine else muted)
                         if (!pc.online && pc.lastOnline > 0) Label("最后在线  " + messageTime(pc.lastOnline))
-                        if (pc.maintenance.isNotEmpty()) Label(pc.maintenance, pine)
+                        MaintenanceStatus(pc)
                         Row(Modifier.horizontalScroll(rememberScrollState())) {
                             TextButton({ name = pc.endpoint.name; dialog = "name" }) { Text("改名") }
                             TextButton({ move(-1) }, enabled = index > 0) { Text("上移") }
@@ -62,6 +65,7 @@ internal fun ComputerSettings(app: CourierApp, back: () -> Unit) {
                         if (pc.endpoint.relay == null) Label("未配置中转，直连或扫码同步")
                         Row(Modifier.horizontalScroll(rememberScrollState())) {
                             MaintenanceButton(app, pc, MaintenanceAction.Restart)
+                            MaintenanceButton(app, pc, MaintenanceAction.Upgrade, checkFirst = true)
                             TextButton({ dialog = "remove" }) { Text("移除配对", color = rust) }
                         }
                     }
@@ -84,28 +88,67 @@ internal enum class MaintenanceAction(val command: String, val label: String) {
 }
 
 @Composable
-internal fun MaintenanceButton(app: CourierApp, pc: Pc, requested: MaintenanceAction) {
-    if (!pc.online) return
-    // Each service has a single maintenance reservation, shared by restart and update.
-    val action = if (pc.scheduled) MaintenanceAction.Cancel else requested
+internal fun MaintenanceStatus(pc: Pc) {
+    if (pc.maintenance.isNotBlank()) Label(pc.maintenance, pine)
+    if (pc.scheduled && !pc.canCancelMaintenance) Label("由其他手机预约")
+    if (pc.scheduled && pc.maintenanceWait.isNotBlank()) Label(pc.maintenanceWait)
+}
+
+internal fun Pc.maintenanceFor(requested: MaintenanceAction): MaintenanceAction? {
+    if (!online) return null
+    if (!scheduled) return requested
+    if (!canCancelMaintenance) return null
+    val owner = if (maintenanceAction == "upgrade") MaintenanceAction.Upgrade else MaintenanceAction.Restart
+    return MaintenanceAction.Cancel.takeIf { requested == owner }
+}
+
+@Composable
+internal fun MaintenanceButton(app: CourierApp, pc: Pc, requested: MaintenanceAction, checkFirst: Boolean = false) {
+    val action = pc.maintenanceFor(requested) ?: return
     val cancel = action == MaintenanceAction.Cancel
     val update = action == MaintenanceAction.Upgrade
-    if (!cancel && action.command !in pc.features) return
-    val version = if (update) app.updates.release?.takeIf { it.desktopUpdate(pc.version) }?.version ?: return else null
-    val scope = rememberCoroutineScope()
+    val checks = app.updates
+    val release = if (update) checks.release else null
+    val version = release?.takeIf { it.desktopUpdate(pc.version) }?.version
+    val supported = cancel || action.command in pc.features
+    if ((!supported || update && version == null) && !(update && checkFirst)) return
+    val scope = app.transferScope
     var busy by remember { mutableStateOf(false) }
-    var confirm by remember(action, version) { mutableStateOf(false) }
-    TextButton({ confirm = true }, enabled = !busy) { Text(action.label) }
+    var confirm by remember(action, pc.version, pc.features) { mutableStateOf(false) }
+    TextButton({
+        if (update && checkFirst && supported) checks.check(manual = true)
+        confirm = true
+    }, enabled = !busy) { Text(action.label) }
     if (!confirm) return
-    var idle by remember { mutableStateOf("idleMaintenance" in pc.features && !cancel) }
+    val message = when {
+        !update -> null
+        !supported -> "这台电脑未提供远程更新。Windows 发布版从 0.9.3 起默认开启。旧版本或已关闭的电脑可设置 COURIER_ALLOW_UPDATE=1 并重启服务。Git 源码安装请在电脑上更新。"
+        checks.checking -> "正在检查 Courier 正式版…"
+        checks.problem.isNotEmpty() && checkFirst && version == null -> checks.problem
+        release == null -> "暂时无法获取正式版，请稍后再试。"
+        pc.version.isBlank() -> "这台电脑未上报版本，请先在电脑端更新。"
+        !release.desktop -> "正式版 ${release.version} 暂无可校验的电脑端更新包。"
+        version == null -> "当前版本 ${pc.version}，正式版 ${release.version}，暂无可用更新。"
+        else -> null
+    }
+    if (message != null) {
+        AlertDialog(onDismissRequest = { confirm = false }, title = { Text(pc.endpoint.name + " · 更新服务") },
+            text = { Text(message) }, confirmButton = { TextButton({ confirm = false }) { Text("关闭") } })
+        return
+    }
+    var idle by remember(action, version) { mutableStateOf("idleMaintenance" in pc.features && !cancel) }
     AlertDialog(onDismissRequest = { confirm = false },
         title = { Text(pc.endpoint.name + when {
             cancel -> " · 取消预约"
-            update -> " · 更新至 " + version
+            update -> " · 更新服务"
             else -> " · 重启 Courier"
         }) },
         text = { Column {
             if (cancel) Text(pc.maintenance) else {
+                if (update) {
+                    Text("Courier ${pc.version} → $version")
+                    if (checks.cached) Label("使用上次查到的版本，电脑会再次核对正式版。")
+                }
                 if ("idleMaintenance" in pc.features) Row(verticalAlignment = Alignment.CenterVertically) {
                     Checkbox(idle, { idle = it })
                     Text(if (update) "空闲后更新" else "空闲后重启")

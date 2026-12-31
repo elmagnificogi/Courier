@@ -79,6 +79,7 @@ internal class RecentHistory(
     private val wallTime: () -> Long = System::currentTimeMillis,
     private val retentionDays: () -> Int? = { null },
     private val changed: (String) -> Unit = {},
+    private val priority: (String) -> SessionRank? = { null },
     private val request: suspend (HistoryKey, JSONObject) -> JSONObject
 ) {
     private data class Head(val id: String, val prompt: String?, val busy: Boolean, val end: Long,
@@ -96,8 +97,14 @@ internal class RecentHistory(
             val time = wallTime()
             pages.entries.removeAll { time - it.value.savedAt !in 0L..days * 86_400_000L }
         }
+        if (pages.size <= 12 && pages.values.sumOf { it.page.weight } <= 2_000_000) return
+        pages.entries.removeAll { it.value.page.weight > 2_000_000 }
+        // LinkedHashMap iteration breaks ties by least recent use.
+        val ranks = pages.keys.map { it.pin }.distinct().associateWith(priority)
+        val score = pages.keys.associateWith { ranks[it.pin]?.invoke(it.target, it.session) ?: 0 }
+        val candidates = pages.keys.sortedBy { score.getValue(it) }.iterator()
         while (pages.size > 12 || pages.values.sumOf { it.page.weight } > 2_000_000)
-            pages.remove(pages.keys.first())
+            pages.remove(candidates.next())
     }
 
     private fun entry(key: HistoryKey): Entry? {
@@ -207,7 +214,7 @@ internal class RecentHistory(
         pending.remove(key)
         val base = entry(key)?.page
         val except = base?.copy(version = "", stamps = base.stamps.filterValues { it.id != turn.turnId })
-        return fetch(key, head(turn), except, true).await()
+        return fetch(key, head(turn), except, true, verifyShrink = true).await()
     }
 
     suspend fun latest(pin: String, turn: Turn, delta: Boolean, verify: Boolean = false): HistoryPage {
@@ -219,7 +226,8 @@ internal class RecentHistory(
         return fetch(key, head, cached?.page, delta).await()
     }
 
-    private fun fetch(key: HistoryKey, head: Head, base: HistoryPage?, delta: Boolean, reportSource: Boolean = false): Deferred<HistoryPage> {
+    private fun fetch(key: HistoryKey, head: Head, base: HistoryPage?, delta: Boolean, reportSource: Boolean = false,
+                      verifyShrink: Boolean = false): Deferred<HistoryPage> {
         lateinit var job: Deferred<HistoryPage>
         job = scope.async(start = CoroutineStart.LAZY) {
             try {
@@ -257,6 +265,18 @@ internal class RecentHistory(
                     }
                 }
                 if (pending[key]?.result === job) {
+                    // Cursor can rewrite the index while still showing a live turn.
+                    // A version authenticates that read, not its completeness. Keep
+                    // the old page until a second read confirms a single new turn.
+                    if (base != null && base.rows.isNotEmpty() && page.source == "cursor" &&
+                        key.target.startsWith("cursor:uia-") && page.next.isEmpty() &&
+                        (page.rows.isEmpty() && (head.busy || !head.prompt.isNullOrBlank() ||
+                            !head.body.isNullOrBlank() || head.id.isNotEmpty()) ||
+                         page.rows.singleOrNull()?.id == head.id && base.rows.any { it.id != head.id } &&
+                            !reportSource && !verifyShrink)) {
+                        pages[key]?.let { pages[key] = it.copy(head = null) }
+                        return@async base.copy(degraded = true)
+                    }
                     // A temporary task-only fallback cannot supersede native history.
                     if (base != null && (base.source != "tasks" && page.source == "tasks" ||
                             base.rows.isNotEmpty() && page.rows.none { it.hasContent() } && !page.confirmedEmpty(head.id))) {

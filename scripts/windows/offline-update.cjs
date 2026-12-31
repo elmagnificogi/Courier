@@ -48,7 +48,15 @@ function prepare(root, release) {
   const source = fs.existsSync(path.join(root,".git"));
   const managed = ["src","scripts","dist","package.json","package-lock.json","tsconfig.json"];
   if (source && execFileSync("git",["status","--porcelain","--",...managed],{cwd:root,windowsHide:true,encoding:"utf8"}).trim()) {
-    const previous = old.version === "0.9.0" ? "b400c74ff453931775ffbc4b76519110a063ec3e52b684d866a386081ebd0d36" :
+    const previous = old.version === "0.9.8" ? "4ba816929487a737c4f30cd73676abe711b7ab6082311a2b6b77609ed9b53665" :
+      old.version === "0.9.7" ? "a153a163f7b2bffbf0ca0a11a0d3980ad5f8c48cddc5f992510cf10feb7cf3ff" :
+      old.version === "0.9.6" ? "1fe523ec3aebd85800894b42eed0d02495c226e72fe78af31fe36b5c7bd74500" :
+      old.version === "0.9.5" ? "79c1b10f5e576e0b8624bd6619041e00cf57750c5cdebe15701c54d6c3aeaf9d" :
+      old.version === "0.9.4" ? "630f0c6fa57113d2cc09a3425d2b2349a687074328bf09c08e1117fe74f981cb" :
+      old.version === "0.9.3" ? "a2d2c4ec038eb85f284082b4ae0cb0015b5e610f44fb9bea5de0cd94e25120b8" :
+      old.version === "0.9.2" ? "8913f4d8617310999e25933191a8a7087e5fea92d1d68c654bfc7e90e8c1c30b" :
+      old.version === "0.9.1" ? "0bfab6cbe55112245b2665d06366f7e5fd44edcade3cf14f4678780bf33253e0" :
+      old.version === "0.9.0" ? "b400c74ff453931775ffbc4b76519110a063ec3e52b684d866a386081ebd0d36" :
       old.version === "0.8.9" ? "b9352039a5e9c3437ab04e5ca472ffb6aa9a50e2c36fcd0ed4d2389b8138a6b4" :
       old.version === "0.8.8" ? "06a6244d65f6ae7689a71293e952d4f2ee84f259933c887e359013fc19902b89" :
       old.version === "0.8.7" ? "99e1a099c1dfb6c93ffa46819deaa1fbf524e8a65ec96e4574955ccceaca3ac7" :
@@ -115,7 +123,7 @@ async function update(root, id) {
     const watch = read("courier-watch");
     if (!response.ok || !health.ok || health.service !== "courier" || health.busy !== false || watch.id !== id ||
         watch.state !== "running" || read("courier-service").pid !== service.pid)
-      throw Error("服务忙或状态有变化，请在空闲时再更新。");
+      throw Error(health.busyReason ? health.busyReason + "，请在空闲时再更新。" : "服务忙或状态有变化，请在空闲时再更新。");
   };
   await check();
   const args = job.source ? ["--import","tsx","src/mobile/cli.ts"] : ["dist/mobile/cli.js"];

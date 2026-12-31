@@ -40,11 +40,30 @@ class CourierApp : Application() {
     private val worker = Executors.newSingleThreadExecutor()
     private val saved by lazy { getSharedPreferences("computers", MODE_PRIVATE) }
     private val notifications by lazy { getSystemService(NotificationManager::class.java) }
+    internal val fileCancellations = FileCancellations(
+        { pin -> preferences.getString("fileCancels.$pin", null) },
+        { pin, value -> preferences.edit().putString("fileCancels.$pin", value).apply() })
+    private val cancelRetries = mutableMapOf<String, Runnable>()
+    internal fun flushCancellations(pin: String, justAdded: String? = null) {
+        cancelRetries.remove(pin)?.let { main.removeCallbacks(it) }
+        val socket = links[pin]?.socket ?: return
+        if (pcs[pin]?.online != true || "fileResume" !in pcs[pin]?.features.orEmpty()) return
+        val batch = justAdded?.let { listOf(it) } ?: fileCancellations.pending(pin).take(12)
+        if (batch.isEmpty()) return
+        for (id in batch) {
+            if (!socket.send(obj("type" to "file", "op" to "cancel", "id" to id, "transfer" to id).toString())) break
+        }
+        val retry = Runnable { flushCancellations(pin) }
+        cancelRetries[pin] = retry
+        main.postDelayed(retry, 12_000)
+    }
+
     internal val cache by lazy { OfflineCache(this) }
     internal val syncHealth = SyncHealth()
     internal val usageCache = UsageCache(transferScope, request = ::request)
     internal val recentHistory = RecentHistory(transferScope, SystemClock::elapsedRealtime,
         retentionDays = { settings.cacheDays.takeIf { settings.cacheEnabled } },
+        priority = { pin -> pcs[pin]?.let { cacheRank(it) } },
         changed = { pin -> if (settings.cacheEnabled) cache.schedule(pin) }) { key, message ->
         fun current() = pcs[key.pin]?.let { pc ->
             val turn = pc.turns[key.target]
@@ -138,7 +157,9 @@ class CourierApp : Application() {
             withTimeout(12000) { fresh.await() }
             val pc = current()
             val turn = pc.turns.getValue(target).copy(historyOrigin = "")
-            pcs[pin] = pc.copy(turns = pc.turns + (target to turn), sessions = pc.sessions - target)
+            pcs[pin] = pc.copy(turns = pc.turns + (target to turn), staleSessions = pc.staleSessions + target,
+                sessionVersions = pc.sessionVersions - target, sessionRequests = pc.sessionRequests - target,
+                sessionOffsets = pc.sessionOffsets - target)
             val page = if (turn.session.isNotBlank() && "history" in pc.features)
                 recentHistory.resync(pin, turn) else null
             val latest = current()
@@ -199,6 +220,7 @@ class CourierApp : Application() {
     }
 
     private fun disconnected(pin: String) {
+        cancelRetries.remove(pin)?.let { main.removeCallbacks(it) }
         usageCache.disconnect(pin)
         recentHistory.disconnect(pin)
         refreshingViews.filterKeys { it.first == pin }.values.forEach { it.completeExceptionally(LinkLost()) }
@@ -274,7 +296,13 @@ class CourierApp : Application() {
         usageCache.clear()
         cache.configure(settings, clear = notify)
         pcs.toMap().forEach { (pin, pc) ->
-            if (!pc.online) pcs[pin] = pc.copy(turns = emptyMap(), windows = emptyList(), tasks = emptyList(), sequence = 0)
+            if (!pc.online) pcs[pin] = pc.copy(turns = emptyMap(), windows = emptyList(), tasks = emptyList(), sequence = 0,
+                sessions = emptyMap(), sessionVersions = emptyMap(), sessionSavedAt = emptyMap(), stableLists = emptyMap(), staleSessions = emptySet())
+            else if (pc.staleSessions.isNotEmpty()) pcs[pin] = pc.copy(
+                sessions = pc.sessions - pc.staleSessions, sessionSavedAt = pc.sessionSavedAt - pc.staleSessions,
+                stableLists = pc.stableLists - pc.staleSessions, sessionOffsets = pc.sessionOffsets - pc.staleSessions,
+                sessionRequests = pc.sessionRequests - pc.staleSessions,
+                sessionVersions = pc.sessionVersions - pc.staleSessions, staleSessions = emptySet())
         }
     }
 
@@ -345,6 +373,7 @@ class CourierApp : Application() {
 
     internal fun updateRoute() = pcs.values.filter { it.mode != RouteMode.DIRECT && it.endpoint.relay != null }
         .maxByOrNull { it.lastOnline }?.endpoint?.relay
+    internal val apk by lazy { ApkDownloads(this) }
     internal val updates by lazy { ReleaseChecks(preferences, ::updateRoute) }
     internal val hasUpdate get() = updates.release?.let { release ->
         release.phoneUpdate(BuildConfig.VERSION_NAME) || pcs.values.any { release.desktopUpdate(it.version) }
@@ -371,6 +400,7 @@ class CourierApp : Application() {
         drafts.forget(id)
         replies.forget(id)
         forgetSessions(id)
+        fileCancellations.forget(id)
         thumbnails.evictAll()
         cache.forget(id)
         preferences.edit().remove("route.$id").remove("name.$id").remove("version.$id").remove("online.$id")
@@ -390,16 +420,25 @@ class CourierApp : Application() {
         updateConnections()
     }
 
+    private val updateTick = object : Runnable {
+        override fun run() {
+            if (!visible) return
+            if (apk.progress.isEmpty()) updates.check()
+            main.postDelayed(this, RELEASE_RETRY_MS)
+        }
+    }
+
     fun active(show: Boolean) {
         if (show == visible) return
         visible = show
+        main.removeCallbacks(updateTick)
         if (!show) {
             drafts.save()
             cache.flush()
             banner = null
         } else {
             reading?.let { markRead(it.tag) }
-            updates.check()
+            updateTick.run()
             pcs.values.forEach { pc -> pc.turns.values.forEach { preload(pc, it) } }
         }
         if (show && settings.background && (!backgroundActive || !canNotify())) setBackground(true)
@@ -420,7 +459,7 @@ class CourierApp : Application() {
         if (!pc.live(key.target) || turn.historyKey(pin) != key || turn.turnId != turnId ||
             pc.replaying || pc.tasks.any { it.unfinished } || pc.turns.values.any {
                 it.busy || it.question.isNotBlank() || it.approval != null
-            } || transfers.isNotEmpty() || requests.keys.any { it.first == pin } ||
+            } || transfers.values.activeOn(pin) || requests.keys.any { it.first == pin } ||
             pendingAnswers.keys.any { it.startsWith(pin) } || !syncHealth.claimReconnect(key, turnId)) return false
         links[pin]?.restart(full = true)
         return true
@@ -428,6 +467,41 @@ class CourierApp : Application() {
 
     fun reconnect(id: String) {
         links[id]?.restart()
+    }
+
+    private val listTimeouts = mutableMapOf<String, SessionTimeout>()
+
+    internal fun loadSessions(id: String, target: String, refresh: Boolean = false): Boolean {
+        val pc = pcs[id] ?: return false
+        if (!pc.live(target)) return false
+        if (target in pc.sessionRequests) return true
+        val request = UUID.randomUUID().toString()
+        if (!send(id, pc.sessionQuery(target, request, refresh))) {
+            pcs[id]?.let { pcs[id] = it.sessionFailure(target) }
+            return false
+        }
+        val legacy = pc.legacyTab(target)
+        pcs[id] = pc.copy(sessionRequests = pc.sessionRequests + (target to request),
+            legacyListTabs = if (legacy == null) pc.legacyListTabs - target else pc.legacyListTabs + (target to legacy),
+            sessionOffsets = pc.sessionOffsets - target, sessionErrors = pc.sessionErrors - target)
+        val timeout = SessionTimeout(SystemClock::elapsedRealtime)
+        listTimeouts[request] = timeout
+        main.postDelayed(object : Runnable {
+            override fun run() {
+                val current = pcs[id]
+                if (current == null || current.sessionRequests[target] != request) {
+                    listTimeouts.remove(request)
+                    return
+                }
+                val remaining = timeout.remaining()
+                if (remaining > 0) main.postDelayed(this, remaining)
+                else {
+                    listTimeouts.remove(request)
+                    pcs[id] = current.sessionFailure(target)
+                }
+            }
+        }, 30_000)
+        return true
     }
 
     fun send(id: String, data: JSONObject): Boolean {
@@ -663,6 +737,7 @@ class CourierApp : Application() {
             disconnected(id)
             blocked = fatal
             if (fatal) {
+                fileCancellations.forget(id)
                 clearAlerts(id)
                 recentHistory.clear(id)
                 syncHealth.clear(id)
@@ -716,6 +791,10 @@ class CourierApp : Application() {
                     }
                     val ticket = msg.optString("id")
                     val kind = msg.optString("type")
+                    if (kind == "file" && msg.optString("op") == "cancel" && msg.optBoolean("done")) {
+                        fileCancellations.confirmed(id, ticket)
+                        return@post
+                    }
                     if (kind == "synced") fullFrame = false
                     if (kind == "reading") {
                         if ("reading" in previous.features) msg.optJSONArray("rows")?.let { syncReading(id, it) }
@@ -795,12 +874,23 @@ class CourierApp : Application() {
                     val next = if (kind == "ready") alias(updated) else updated
                     pcs[id] = next
                     if (kind == "view") refreshingViews[id to msg.getJSONObject("view").getString("target")]?.complete(Unit)
-                    if (kind == "sessions" && ticket.isNotEmpty()) requests[id to ticket]?.complete(msg)
+                    if ((kind == "sessions" || kind == "sessionError") && previous !== next) {
+                        val target = msg.getString("target")
+                        previous.sessionRequests[target]?.let { request ->
+                            if (next.sessionRequests[target] != request) listTimeouts.remove(request)
+                            else if (msg.optBoolean("partial") && (msg.optJSONArray("rows")?.length() ?: 0) > 0)
+                                listTimeouts[request]?.progress()
+                        }
+                        if ((msg.has("base") || msg.optBoolean("unchanged")) && target in next.sessionErrors)
+                            loadSessions(id, target, refresh = true)
+                        else if (kind == "sessions" && !msg.optBoolean("partial") && settings.cacheEnabled) cache.schedule(id)
+                    }
                     if (settings.cacheEnabled && (kind == "view" || kind == "task" || kind == "synced" || kind == "windows" && previous.windows != next.windows)) cache.schedule(id)
                     when (msg.optString("type")) {
                         "routes" -> saved.edit().putString(id, next.endpoint.copy(name = next.serverName).saved().toString()).apply()
                         "ready" -> {
                             backoff.connected()
+                            flushCancellations(id)
                             if (preferences.contains(pauseKey)) preferences.edit().remove(pauseKey).apply()
                             rememberOnline(next)
                             token = null

@@ -34,6 +34,7 @@ async function testIdeQueue() {
   try {
     const initial = await agent.view();
     assert.equal(initial.session,record);
+    assert.equal(initial.pickerKey,"tab-A");
     assert.deepEqual(initial.agentQueue,{count:2,items:[]});
     assert.deepEqual(await agent.queueDetails(initial),{count:2,items:["same","same"]});
     record="history-B";
@@ -45,6 +46,9 @@ async function testIdeQueue() {
     assert.equal(last.revision,initial.revision);
     assert.deepEqual(last.agentQueue,{count:1,items:["last"]});
     await assert.rejects(agent.queueDetails(initial), /会话/);
+    frame={...frame,busy:false,stop:false};
+    const waiting=await agent.view();
+    await assert.rejects(agent.send(waiting.revision,"do not overtake",{}),/队列/);
     frame={...frame,queueCount:0};
     assert.equal((await agent.view()).agentQueue,undefined);
     frame={...frame,queueCount:1,tabs:[],tab:"",tabId:"single-composer"};
@@ -160,6 +164,27 @@ async function testAgentDelivery() {
     frame={...first,reviewKey:key};
     await agent.reviewTerminal(task,"deny",()=>{});
     assert.equal(invoked,1);
+    agent.close();
+  }
+  {
+    const tab={...renamed,activeChatKey:"agent:project:chat",prompt:"before",editorKey:"editor"};
+    const running={...tab,activeChatKey:null,prompt:"continue",busy:true,text:"",messageKey:"row-2"};
+    const completed={...running,busy:false,text:"new answer"};
+    const gap={...running,tabs:[],tabId:"editor",tab:"continue"};
+    const frames=[running,{...gap,available:false},completed];
+    let sends=0;
+    const agent=new NativeCursor(info,async op=>{
+      if (op==="send") { sends++; return gap; }
+      assert.equal(op,"read");
+      return sends ? frames.shift() ?? completed : tab;
+    },undefined,undefined,{find:async()=>undefined});
+    const before=await agent.view();
+    const shown:string[]=[];
+    agent.onView=view=>shown.push(view.session);
+    const reply=await agent.send(before.revision,"continue",{});
+    assert.equal(sends,1);
+    assert.equal(reply.text,"new answer");
+    assert.ok(shown.length>=2 && shown.every(key=>key===before.session));
     agent.close();
   }
   await Promise.all(["first","repeated","unrelated"].map(async scenario=>{
@@ -684,6 +709,7 @@ async function testAgentsSidebar() {
   ];
   const frame=(key:string,title:string):CursorFrame=>({
     stamp:sha(key),tabId:key,tab:title,tabs:[{key,title,selected:true}],prompt:"",text:"",
+    activeChatKey: title==="Active" ? rows[0]!.key : null,
     question:"",choices:[],selected:[],busy:false,stop:false,submit:false,freeform:false,
     available:true,minimized:false,hint:""
   });
@@ -696,7 +722,7 @@ async function testAgentsSidebar() {
     assert.equal(stamp,current.stamp);
     switched++;
     const chosen=rows.find(r=>r.key===key)!;
-    return current=frame("rebuilt-"+switched,wrong?"Unexpected":chosen.title);
+    return current={...frame("rebuilt-"+switched,wrong?"Unexpected":chosen.title),activeChatKey:wrong ? null : chosen.key};
   },undefined,undefined,{find:async()=>undefined});
   const before=await agent.view();
   const [list,concurrent]=await Promise.all([agent.sessions(),agent.sessions()]);
@@ -709,7 +735,26 @@ async function testAgentsSidebar() {
   assert.equal(list[0]?.key,before.session);
   assert.ok(list[0]?.selected);
   assert.equal(new Set(list.map(s=>s.key)).size,3);
+  // An Agents render can briefly expose the prompt editor but no tab.
+  // Its fallback title is the latest user prompt, not a conversation key.
+  {
+    let ui:CursorFrame={...current,editorKey:"editor",prompt:"previous"};
+    const redraw=new NativeCursor(info,async()=>ui,undefined,undefined,{find:async()=>undefined});
+    const original=await redraw.view();
+    for (const busy of [true,false]) {
+      ui={...ui,tabs:[],tabId:"editor",tab:"continue",prompt:"continue",busy,activeChatKey:null};
+      const gap=await redraw.view();
+      assert.ok(gap.readOnly && !gap.session, "missing tabs must not publish a prompt-derived session");
+      ui={...current,editorKey:"editor",prompt:"continue",busy,activeChatKey:null};
+      assert.equal((await redraw.view()).session,original.session,"the same native tab keeps its binding");
+    }
+    ui={...frame("other-tab","Active"),activeChatKey:null,editorKey:"editor"};
+    assert.notEqual((await redraw.view()).session,original.session,"a different tab cannot inherit history");
+    redraw.close();
+  }
   const other=list.find(r=>r.project==="Two")!;
+  await agent.locateSession(other.key);
+  assert.equal(lists,1,"a cached Agents key needs no new sidebar read");
   await assert.rejects(agent.switch(before.revision,rows[2]!.key));
   await assert.rejects(agent.switch(sha("outdated"),other.key));
   assert.equal(switched,0);
@@ -742,6 +787,168 @@ async function testAgentsSidebar() {
   await agent.sessions();
   assert.equal(lists,3,"manual resync invalidates the picker");
   agent.close();
+
+  // Reading the temporarily expanded sidebar must not move an existing
+  // draft or paused queue to a different conversation.
+  const hiddenTab=frame("hidden-tab","Other");
+  let proof=rows[1]!;
+  const hiddenReader=()=>new NativeCursor(info,async op=>op==="sessions"
+    ? {...hiddenTab,activeChatKey:proof.key,sidebar:rows} : hiddenTab,
+    undefined,undefined,{find:async()=>undefined});
+  const dir=mkdtempSync(join(tmpdir(),"courier-agents-identity-"));
+  const identityStore=new MobileStore(dir);
+  try {
+    const hidden=hiddenReader();
+    hidden.useSessionStore(identityStore);
+    const initial=await hidden.view();
+    assert.equal(initial.pickerKey,initial.session);
+    for (let attempt=0;attempt<3;attempt++) {
+      const choices=await hidden.sessions(undefined,true);
+      assert.equal(choices.filter(x=>x.selected).length,1);
+      assert.equal(choices.find(x=>x.selected)?.key,initial.session);
+      assert.equal(choices.length,3);
+      assert.equal((await hidden.view()).revision,initial.revision);
+      await hidden.locateSession(initial.session);
+    }
+    proof=rows[2]!;
+    const changed=await hidden.sessions(undefined,true);
+    assert.notEqual(changed.find(x=>x.selected)?.key,initial.session);
+    assert.equal(changed.find(x=>x.selected)?.project,"已打开 · Two");
+    assert.equal(changed.find(x=>x.key===initial.session)?.project,"One");
+    hidden.close();
+    const restored=hiddenReader();
+    restored.useSessionStore(identityStore);
+    assert.equal((await restored.view()).session,sha(proof.key));
+    const restoredRows=await restored.sessions();
+    assert.equal(restoredRows.find(x=>x.project==="One" && x.title==="Other")?.key,initial.session);
+    await restored.locateSession(initial.session);
+    proof=rows[1]!;
+    assert.equal((await restored.sessions(undefined,true)).find(x=>x.selected)?.key,initial.session);
+    const again=hiddenReader();
+    again.useSessionStore(identityStore);
+    assert.equal((await again.view()).session,initial.session,"last verified binding wins after A → B → A");
+    again.close();
+    restored.close();
+  } finally {
+    identityStore.db.close();
+    rmSync(dir,{recursive:true,force:true});
+  }
+
+  let partial=false, visible=rows;
+  const picker=new NativeCursor(info,async()=>({...frame("original","Active"),sidebar:visible,
+    sidebarIncomplete:partial}),undefined,undefined,{find:async()=>undefined});
+  await picker.locateSession(other.key);
+  const full=await picker.sessions();
+  await assert.rejects(picker.locateSession("nonexistent"),/变化/);
+  partial=true;
+  visible=rows.slice(0,1);
+  const sparse=await picker.sessionList(undefined,true);
+  assert.equal(sparse.incomplete,true);
+  assert.deepEqual(sparse.rows,full,"an interrupted read must keep both same-title projects");
+  visible=[];
+  assert.deepEqual(await picker.sessions(),full,"a partial empty scan is not a deletion");
+  partial=false;
+  visible=rows.slice(0,1);
+  const removed=await picker.sessionList();
+  assert.equal(removed.incomplete,false);
+  assert.deepEqual(removed.rows,full.slice(0,1),"a complete scan retires missing conversations");
+  picker.close();
+
+  // A sidebar preview and the full result can arrive on different frames.
+  // Each exposed tab retains its identity when the other one gains focus.
+  const one=frame("tab1","Active"), two=frame("tab2","Other");
+  let at=0;
+  const dual=new NativeCursor(info,async (op,_stamp,_index,_text,_a,_b,_c,preview)=>{
+    const both=[one,two].map((item,i)=>({...item.tabs[0]!,selected:i===at}));
+    const current={...[one,two][at]!,tabs:both,activeChatKey:null};
+    if (op!=="sessions") return current;
+    preview?.({tabs:both,sidebar:rows});
+    return {...current,activeChatKey:rows[at]!.key,sidebar:rows};
+  },undefined,undefined,{find:async()=>undefined});
+  const first=await dual.view();
+  at=1;
+  await dual.view();
+  at=0;
+  const result=await dual.sessions(()=>undefined,true);
+  assert.equal(result.find(row=>row.selected)?.key,first.session);
+  assert.equal((await dual.view()).revision,first.revision);
+  dual.close();
+
+  const many=Array.from({length:750},(_,i)=>({key:"agent:project:"+i,project:"Project",title:"Chat "+i}));
+  let pc=frame("initial","Outside");
+  visible=many;
+  const large=new NativeCursor(info,async op=>op==="read" ? pc : ({...pc,sidebar:visible,sidebarIncomplete:partial}),undefined,undefined,{find:async()=>undefined});
+  const bookmark=(await large.sessions()).find(x=>x.title==="Chat 711")!.key;
+  pc={...frame("new-tab","Chat 711"),activeChatKey:many[711]!.key};
+  assert.equal((await large.view()).session,bookmark,"poll before picker must keep the original session");
+  const openedOnPc=await large.sessions(undefined,true);
+  assert.equal(openedOnPc.length,many.length);
+  assert.equal(openedOnPc.find(x=>x.selected)?.key,bookmark);
+  assert.equal((await large.view()).session,bookmark);
+  await large.locateSession(bookmark);
+  partial=true;
+  visible=[{key:"agent:new",project:"Demo",title:"Latest"}];
+  const merged=await large.sessionList(undefined,true);
+  assert.ok(merged.incomplete && merged.rows.some(x=>x.title==="Latest") && merged.rows.some(x=>x.key===bookmark));
+  large.close();
+
+  // B appears while the cached sidebar still has only A. A tab name is
+  // never a receipt, including after a second, complete enumeration.
+  const projectA={key:"a:general",project:"A",title:"General"};
+  const projectB={key:"b:general",project:"B",title:"General"};
+  let side=[projectA], active=frame("init","Start"), calls=0, confirm=false;
+  function newReader() {
+    return new NativeCursor(info,async op=>{
+      if (op==="sessions") return {...active,sidebar:side};
+      if (op==="switch") {
+        calls++;
+        if (confirm) active={...frame("after-switch","General"),activeChatKey:projectA.key};
+      }
+      return active;
+    },undefined,undefined,{find:async()=>undefined});
+  }
+  const live=newReader();
+  const saved=(await live.sessions()).find(r=>r.project==="A")!.key;
+  side=[projectA,projectB];
+  active=frame("tab-B","General");
+  assert.notEqual((await live.view()).session,saved);
+  assert.ok(!(await live.sessions(undefined,true)).find(r=>r.key===saved)!.selected);
+  const publishedKeys:string[]=[];
+  await assert.rejects(live.switch((await live.view()).revision,saved,v=>publishedKeys.push(v.session)),/未能确认/);
+  assert.equal(calls,1);
+  assert.equal(publishedKeys.length,0);
+  active={...active,activeChatKey:projectB.key};
+  assert.equal((await live.view()).session,sha(projectB.key));
+  confirm=true;
+  await live.switch((await live.view()).revision,saved,v=>publishedKeys.push(v.session));
+  assert.deepEqual(publishedKeys,[saved]);
+  assert.equal(calls,2);
+  live.close();
+  side=[projectA];
+  active=frame("rebuilt","General");
+  const cold=newReader();
+  await cold.locateSession(saved);
+  assert.ok((await cold.sessions()).some(row=>row.key===saved));
+  active={...active,activeChatKey:projectA.key};
+  assert.equal((await cold.view()).session,saved);
+  assert.equal((await cold.sessions()).filter(r=>r.key===saved).length,1);
+  active={...active,activeChatKey:projectB.key};
+  assert.notEqual((await cold.view()).session,saved);
+  cold.close();
+
+  let fail=false;
+  const index=Object.assign(new CursorHistory("x - Demo - Cursor"),{list:async()=>{
+    if (fail) throw Error("database busy");
+    return [{id:"older",title:"Past",time:1,file:"unused"}];
+  }});
+  const ide=new NativeCursor({...info,agentWindow:false},async()=>pc,index);
+  const healthy=await ide.sessionList();
+  assert.equal(healthy.rows.length,2);
+  fail=true;
+  assert.deepEqual(await ide.sessionList(),{...healthy,incomplete:true});
+  fail=false;
+  assert.deepEqual(await ide.sessionList(),healthy);
+  ide.close();
 }
 
 export async function testNativeCursor() {

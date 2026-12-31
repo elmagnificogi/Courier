@@ -20,7 +20,7 @@ func (f mirrorHTTP) RoundTrip(req *http.Request) (*http.Response, error) { retur
 
 func TestReleaseMirror(t *testing.T) {
 	c := newReleaseCache(t.TempDir())
-	r := releaseIndex{Tag: "v1.2.3"}
+	r := releaseIndex{Tag: "v1.2.3", Published: "2026-12-31T01:00:00Z"}
 	for _, name := range []string{"Courier-Android-v1.2.3.apk", "Courier-Desktop-v1.2.3.zip"} {
 		r.Assets = append(r.Assets, releaseFile{Name: name, Size: int64(len(name)), Digest: fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(name)))})
 	}
@@ -38,6 +38,27 @@ func TestReleaseMirror(t *testing.T) {
 		t.Fatal(err)
 	}
 	original := c.current
+	if original.CheckedAt <= 0 || original.Published != r.Published {
+		t.Fatal("missing publisher or mirror timestamps")
+	}
+	for _, offset := range []int64{5, -1, original.Assets[0].Size} {
+		a, b := net.Pipe()
+		go func() { defer a.Close(); c.send(a, 'P', nil) }()
+		hash := sha256.Sum256([]byte(original.Assets[0].Name))
+		b.Write(hash[:])
+		binary.Write(b, binary.BigEndian, offset)
+		var n int64
+		err := binary.Read(b, binary.BigEndian, &n)
+		raw, _ := io.ReadAll(b)
+		b.Close()
+		if offset == 5 {
+			if err != nil || n != int64(len(raw)) || string(raw) != original.Assets[0].Name[5:] {
+				t.Fatal("wrong resumed APK")
+			}
+		} else if err == nil {
+			t.Fatal("accepted bad offset")
+		}
+	}
 	r.Assets = append(r.Assets, r.Assets[0])
 	if c.refresh() == nil {
 		t.Fatal("accepted duplicate")

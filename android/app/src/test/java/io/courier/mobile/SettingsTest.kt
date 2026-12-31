@@ -6,6 +6,21 @@ import org.junit.Test
 class SettingsTest {
     private val defaults = AppSettings()
 
+    @Test fun desktopVersionUsesThePairedPcReportAndMarksOfflineValues() {
+        val pc = Pc(Endpoint("host", 1, "pin", "Home"))
+        fun Pc.connected(version: String) = update(obj("type" to "ready", "v" to 1,
+            "name" to endpoint.name, "pin" to endpoint.pin, "version" to version))
+        assertEquals("尚未获取版本", pc.desktopVersionLabel)
+        assertEquals("电脑端未上报版本", pc.connected("").desktopVersionLabel)
+        val home = pc.connected("0.9.9")
+        val office = Pc(Endpoint("other", 2, "other-pin", "Office")).connected("0.9.1")
+        assertEquals("已安装 0.9.9", home.desktopVersionLabel)
+        assertEquals("已安装 0.9.1", office.desktopVersionLabel)
+        val offline = home.copy(online = false)
+        assertEquals("上次连接 0.9.9", offline.desktopVersionLabel)
+        assertEquals("已安装 1.0.0", offline.connected("1.0.0").desktopVersionLabel)
+    }
+
     @Test fun existingDisplayAndConnectionDefaults() {
         assertFalse(defaults.hideIp)
         assertTrue(defaults.followReplies)

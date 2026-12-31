@@ -19,6 +19,7 @@ export interface AgentChat { key: string; title: string; project: string }
 export interface CursorFrame {
   sidebar?: AgentChat[] | null;
   sidebarIncomplete?: boolean;
+  activeChatKey?: string | null;
   queueCount?: number; queueLabels?: string[];
   thinking?: boolean;
   usageLabel?: string;
@@ -121,6 +122,14 @@ export class CursorUIA {
           // Always drain the terminal response, even if the picker disconnected.
           try { preview?.(row.preview); } catch { /* best effort */ }
           row = await read();
+        }
+        if (row.sidebarPage) {
+          const pages:AgentChat[] = [];
+          while (row.sidebarPage) {
+            pages.push(...row.sidebarPage);
+            row = await read();
+          }
+          if (row.ok) row.data.sidebar = pages.concat(row.data.sidebar);
         }
         if (!row.ok && row.notSubmitted === true && row.needsDesktop === true)
           throw new CursorDesktopRequired(row.error);

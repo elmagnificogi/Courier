@@ -1,5 +1,6 @@
 import { BaseCdpClient, ClientDomains } from "../cdp/BaseCdpClient";
 import { cursorUsage } from "./usage";
+import { requireClearQueue } from "./outbox";
 import { cursorQueue, type CursorFrame } from "./cursorUIA";
 import { setTimeout as delay } from "node:timers/promises";
 import { conflictingIde, usablePage } from "../cdp/AutoIde";
@@ -37,9 +38,10 @@ export interface View {
   // Transient, display-only. Never participates in delivery, revision or history.
   agentPhase?: "thinking" | "thought" | "tool" | "responding";
   agentQueue?: { count:number; items:string[] };
+  agentQueueUnknown?: boolean;
   images?: string[];
   target: string; session: string; title: string; revision: string; prompt: string; text: string;
-  tabKey?: string; turnId?: string; startedAt?: number; finishedAt?: number;
+  tabKey?: string; pickerKey?: string; turnId?: string; startedAt?: number; finishedAt?: number;
   workspace?: string;
   canSteer?: boolean;
   commandReview?: boolean;
@@ -255,11 +257,12 @@ export class Desktop {
     });
   }
 
-  send(revision: string, prompt: string, options: SendPromptOptions) {
+  send(revision: string, prompt: string, options: SendPromptOptions & { checkDesktopQueue?: (v:View)=>Promise<View> }) {
     return DesktopSessions.exclusive(this.id, async () => {
       await this.read(client => this.verify(client, revision));
       return this.agent.sendPrompt(prompt, { ...options, beforeSubmit: async client => {
-        await this.verify(client, revision);
+        const current=await this.verify(client, revision);
+        requireClearQueue(options.checkDesktopQueue ? await options.checkDesktopQueue(current) : current);
         options.onSubmitting?.();
       }});
     });

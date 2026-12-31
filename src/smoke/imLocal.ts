@@ -80,6 +80,7 @@ export async function testImLocal() {
         call: async (method: string, params: { threadId: string }) => {
           calls.push(method);
           if (method === "thread/list") return { data: threads };
+          if (method === "thread/queue/list") return { data: [] };
           if (method === "thread/turns/list") {
             const old = { id: "before", status: "completed", items: [{type: "agentMessage", text: params.threadId}] };
             if (late) return { data: [old, { id: "turn", status: "completed", items: [

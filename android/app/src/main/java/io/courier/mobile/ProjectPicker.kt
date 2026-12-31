@@ -27,7 +27,7 @@ fun recentProjects(rows: List<Session>, turn: Turn, query: String): List<RecentP
 }
 
 @Composable
-fun ProjectPicker(pc: Pc, turn: Turn, enabled: Boolean, dismiss: () -> Unit, choose: (String) -> Unit) {
+fun ProjectPicker(pc: Pc, turn: Turn, enabled: Boolean, switching: Boolean, problem: String, dismiss: () -> Unit, choose: (String) -> Unit) {
     val rows = pc.sessions[turn.target]
     var query by remember { mutableStateOf("") }
     val projects = remember(rows, turn.session, turn.projectKey, query) { recentProjects(rows.orEmpty(), turn, query) }
@@ -36,11 +36,13 @@ fun ProjectPicker(pc: Pc, turn: Turn, enabled: Boolean, dismiss: () -> Unit, cho
             verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Text("新建 Codex 对话", fontSize = 21.sp, fontWeight = FontWeight.Bold)
             Label(pc.endpoint.name)
+            if (switching) LinearProgressIndicator(Modifier.fillMaxWidth())
+            else if (problem.isNotEmpty()) Label(problem, rust)
             OutlinedTextField(query, { query = it }, Modifier.fillMaxWidth(), singleLine = true,
                 placeholder = { Text("搜索近期项目") })
             LazyColumn(Modifier.weight(1f)) {
                 if (query.isBlank()) item {
-                    TextButton({ choose("") }, enabled = enabled) { Text("使用 Courier 工作目录") }
+                    TextButton({ choose("") }, enabled = enabled && !switching) { Text("使用 Courier 工作目录") }
                     HorizontalDivider(color = fog)
                 }
                 if (projects.isEmpty()) item {
@@ -51,7 +53,7 @@ fun ProjectPicker(pc: Pc, turn: Turn, enabled: Boolean, dismiss: () -> Unit, cho
                     }, modifier = Modifier.padding(vertical = 14.dp))
                 }
                 items(projects, key = { it.key }) { project ->
-                    Column(Modifier.fillMaxWidth().clickable(enabled = enabled) { choose(project.key) }
+                    Column(Modifier.fillMaxWidth().clickable(enabled = enabled && !switching) { choose(project.key) }
                         .padding(vertical = 14.dp)) {
                         Text(project.label, maxLines = 2, overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.Medium)
                         Label((if (project.current) "当前项目 · " else "") + project.count + " 条近期对话",
@@ -60,7 +62,7 @@ fun ProjectPicker(pc: Pc, turn: Turn, enabled: Boolean, dismiss: () -> Unit, cho
                     HorizontalDivider(color = fog)
                 }
             }
-            TextButton(dismiss, Modifier.align(Alignment.End)) { Text("取消") }
+            TextButton(dismiss, Modifier.align(Alignment.End), enabled = !switching) { Text("取消") }
         }
     }
 }

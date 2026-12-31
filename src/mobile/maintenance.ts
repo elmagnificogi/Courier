@@ -15,8 +15,10 @@ export function computerMaintenance(): Maintenance {
   const root = resolve(__dirname, "../..");
   const helper = join(root, "scripts/windows/desktop-update.cjs");
   const actions: Maintenance = { restart: () => BridgeService.restartCourier() };
-  if (process.platform !== "win32" || process.env.COURIER_ALLOW_UPDATE !== "1" ||
-      existsSync(join(root, ".git")) || !existsSync(join(root, "dist/index.js")) || !existsSync(helper)) return actions;
+  if (process.platform !== "win32" || existsSync(join(root, ".git")) ||
+      !existsSync(join(root, "dist/index.js")) || !existsSync(helper)) return actions;
+  const { remoteUpdateEnabled } = require(helper) as { remoteUpdateEnabled?: () => boolean };
+  if (!remoteUpdateEnabled?.()) return actions;
   actions.result = () => {
     try { return readFileSync(join(root, "tmp/update-result.txt"), "utf8").slice(0, 120); }
     catch { return ""; }

@@ -32,17 +32,22 @@ type releaseFile struct {
 	Digest string `json:"digest"`
 }
 type releaseIndex struct {
-	Tag    string        `json:"tag_name"`
-	Draft  bool          `json:"draft"`
-	Pre    bool          `json:"prerelease"`
-	Assets []releaseFile `json:"assets"`
+	Published string        `json:"published_at,omitempty"`
+	CheckedAt int64         `json:"courier_checked_at,omitempty"`
+	Tag       string        `json:"tag_name"`
+	Draft     bool          `json:"draft"`
+	Pre       bool          `json:"prerelease"`
+	Assets    []releaseFile `json:"assets"`
 }
 
 func (r releaseIndex) selectAssets() (releaseIndex, error) {
 	if !stable.MatchString(r.Tag) || r.Pre || r.Draft {
 		return releaseIndex{}, errors.New("not stable")
 	}
-	out := releaseIndex{Tag: r.Tag}
+	out := releaseIndex{Tag: r.Tag, CheckedAt: r.CheckedAt}
+	if stamp, err := time.Parse(time.RFC3339, r.Published); err == nil {
+		out.Published = stamp.UTC().Format(time.RFC3339)
+	}
 	for _, name := range []string{"Courier-Android-" + r.Tag + ".apk", "Courier-Desktop-" + r.Tag + ".zip"} {
 		var found int
 		for _, a := range r.Assets {
@@ -145,6 +150,7 @@ func (c *releaseCache) refresh() error {
 			return err
 		}
 	}
+	next.CheckedAt = time.Now().UnixMilli()
 	data, _ := json.Marshal(next)
 	temp := filepath.Join(c.root, ".index")
 	if err = os.WriteFile(temp, data, 0600); err != nil {
@@ -247,5 +253,23 @@ func (c *releaseCache) send(conn net.Conn, role byte, key []byte) {
 	}
 	defer f.Close()
 	conn.SetDeadline(time.Now().Add(2 * time.Minute))
-	io.CopyN(conn, f, r.Assets[i].Size)
+	remaining := r.Assets[i].Size
+	if role == 'P' {
+		// Resume only this pinned APK. Never accept filenames or arbitrary assets.
+		var offset int64
+		var digest [32]byte
+		conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+		if _, err := io.ReadFull(conn, digest[:]); err != nil || "sha256:"+hex.EncodeToString(digest[:]) != r.Assets[i].Digest ||
+			binary.Read(conn, binary.BigEndian, &offset) != nil || offset < 0 || offset >= remaining {
+			return
+		}
+		if _, err := f.Seek(offset, io.SeekStart); err != nil {
+			return
+		}
+		remaining -= offset
+		if binary.Write(conn, binary.BigEndian, remaining) != nil {
+			return
+		}
+	}
+	io.CopyN(conn, f, remaining)
 }

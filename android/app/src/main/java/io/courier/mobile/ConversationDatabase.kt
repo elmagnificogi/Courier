@@ -4,7 +4,6 @@ import android.database.sqlite.SQLiteDatabase
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
-import java.security.MessageDigest
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.SecretKeySpec
@@ -12,7 +11,7 @@ import javax.crypto.spec.SecretKeySpec
 // One private database per paired PC. Only the row kind and position are
 // visible to SQLite. The encrypted manifest binds every row to this snapshot.
 internal object CacheRows {
-    private val kinds = listOf("windows", "turns", "tasks", "history")
+    private val kinds = listOf("windows", "turns", "tasks", "history", "sessions")
 
     fun split(snapshot: ByteArray): Map<String, ByteArray> {
         val root = JSONObject(snapshot.decodeToString())
@@ -66,7 +65,8 @@ internal class ConversationDatabase(private val file: File, private val pin: Str
     // Android's default corruption handler deletes the database. Let the cache
     // owner isolate just this PC after all connections have closed instead.
     private val onCorrupt = android.database.DatabaseErrorHandler { }
-    private val digests = mutableMapOf<String, ByteArray>()
+    val writer = SnapshotWriter()
+    private val digests = mutableMapOf<String, String>()
 
     private fun key(db: SQLiteDatabase, create: Boolean): SecretKey {
         val scope = "courier-db-key/$pin"
@@ -80,9 +80,9 @@ internal class ConversationDatabase(private val file: File, private val pin: Str
         return key
     }
 
-    fun write(snapshot: ByteArray) {
-        val rows = CacheRows.split(snapshot)
-        val hashes = rows.mapValues { MessageDigest.getInstance("SHA-256").digest(it.value) }
+    fun write(snapshot: ByteArray) = writeRecords(CacheRows.split(snapshot).mapValues { CacheRecord(it.value) })
+
+    fun writeRecords(rows: Map<String, CacheRecord>) {
         SQLiteDatabase.openOrCreateDatabase(file.path, null, onCorrupt).use { db ->
             db.execSQL("PRAGMA auto_vacuum=FULL")
             db.execSQL("CREATE TABLE IF NOT EXISTS cache(slot TEXT PRIMARY KEY, data BLOB NOT NULL)")
@@ -95,15 +95,15 @@ internal class ConversationDatabase(private val file: File, private val pin: Str
                 }
                 for (slot in existing - rows.keys) db.delete("cache", "slot=?", arrayOf(slot))
                 for ((slot, data) in rows) {
-                    if (slot in existing && hashes.getValue(slot).contentEquals(digests[slot])) continue
+                    if (slot in existing && data.digest == digests[slot]) continue
                     db.execSQL("INSERT OR REPLACE INTO cache VALUES (?,?)",
-                        arrayOf(slot, SnapshotCodec.seal(data, secret, "$pin/$slot")))
+                        arrayOf(slot, SnapshotCodec.seal(data.bytes, secret, "$pin/$slot")))
                 }
                 db.setTransactionSuccessful()
             } finally { db.endTransaction() }
         }
         digests.clear()
-        digests.putAll(hashes)
+        for ((slot, data) in rows) digests[slot] = data.digest
     }
 
     fun read(): ByteArray = SQLiteDatabase.openDatabase(file.path, null, SQLiteDatabase.OPEN_READWRITE, onCorrupt).use { db ->
@@ -119,7 +119,7 @@ internal class ConversationDatabase(private val file: File, private val pin: Str
         val snapshot = try { CacheRows.join(rows) }
         catch (e: Exception) { throw InvalidSnapshot(e) }
         digests.clear()
-        for ((slot, data) in rows) digests[slot] = MessageDigest.getInstance("SHA-256").digest(data)
+        for ((slot, data) in rows) digests[slot] = pinOf(data)
         snapshot
     }
 }

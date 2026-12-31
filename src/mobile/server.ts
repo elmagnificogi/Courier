@@ -23,8 +23,9 @@ import { MobilePaths } from "./relay";
 import { awaitingReply, missingReply, replyGraceMs, TaskFlow, viewState } from "../tasks/TaskFlow";
 import { taskHistory } from "./conversationHistory";
 import { computerMaintenance, Maintenance, version } from "./maintenance";
+import { SessionIndex } from "./sessionIndex";
 import { TextStream } from "./stream";
-import { Lane, Outbox, queueReason, readyForNext, scopeOf, steerHoldReason } from "./outbox";
+import { Lane, Outbox, queueReason, readyForNext, requireClearQueue, scopeOf, steerHoldReason } from "./outbox";
 import { CodexUsage } from "./usage";
 import { fileCommand, MobileFiles, FileTransfers, sharedImage, taskFiles } from "./files";
 
@@ -60,7 +61,7 @@ const command = z.discriminatedUnion("type", [
   z.object({ type: z.literal("history"), target, session: z.string().max(2048), id: z.string().uuid(),
     cursor: z.string().max(8192).default(""), known: z.array(hex).max(6).optional(), version:hex.optional(), versioned:z.boolean().optional(), audit:z.boolean().optional() }),
   z.object({ type: z.literal("forget") }),
-  z.object({ type: z.literal("sessions"), target, id: z.string().uuid().optional() }),
+  z.object({ type: z.literal("sessions"), target, id: z.string().uuid().optional(), refresh: z.boolean().optional(), request: z.string().uuid().optional(), known: hex.optional(), delta: z.boolean().optional() }),
   z.object({ type: z.literal("switch"), target, id: z.string().uuid().optional(), revision: hex, key: z.string().min(1).max(2048).optional() }),
   z.object({ type: z.literal("control"), target, revision: hex, id: z.string().uuid().optional(),
     index: z.number().int().min(-5).max(50), reply: z.string().trim().min(1).max(16000).optional(),
@@ -120,7 +121,8 @@ export async function serveMobile(store: MobileStore, host: string, port: number
   const wss = new WebSocketServer({ server, path: "/mobile/v1", maxPayload: 80000, perMessageDeflate: false });
   const clients = new Map<WebSocket, { pin:string; paired:number }>();
   const connected = (pin: string) => [...clients.values()].some(client => client.pin === pin);
-  const transfers = new FileTransfers(store.dir);
+  const transfers = new FileTransfers(store.dir,Date.now,connected);
+  const indexes = new WeakMap<WebSocket,SessionIndex>();
   const files = new WeakMap<WebSocket, MobileFiles>();
   const active = new Set<string>();
   const switchingAgents = new Set<string>();
@@ -137,6 +139,8 @@ export async function serveMobile(store: MobileStore, host: string, port: number
   let restarting = false;
   type Plan = { pin:string; action:"restart"|"upgrade"; version:string | undefined; checks:number };
   let plan: Plan | undefined;
+  let lastAction: Plan["action"] | undefined = maintenanceText ? "upgrade" : undefined;
+  let planWait = "";
   const launches = new Map<string, number>();
   const allowed = (socket: WebSocket) => {
     const client = clients.get(socket);
@@ -151,24 +155,43 @@ export async function serveMobile(store: MobileStore, host: string, port: number
     server.emit("connection", socket);
     socket.resume();
   }, () => broadcast({type:"routes",routes:paths.routes}));
-  const idle = () => !transfers.busy && !active.size && !steering.size && !running.size && !cursorWatch.size && !queued.size && !localTasksActive() &&
-    ![...views.values()].some(v => v.busy || !!v.question) &&
-    ![...browsers.values()].some(b => [...b.views.values()].some(v => v.busy || !!v.question));
-  const canMaintain = () => idle() && !probes.size && !outbox.list().length &&
-    ![...views.values(), ...[...browsers.values()].flatMap(b => [...b.views.values()])]
-      .some(v => v.questionHidden || v.cursorApproval || v.codexApproval);
+  // Passive IDE turns survive a bridge restart. Courier-owned work is tracked
+  // separately, including tasks whose window is no longer selected.
+  function blocker(): string {
+    if (transfers.busy) return "文件传输中";
+    const visible = [...views.values(), ...[...browsers.values()].flatMap(b => [...b.views.values()])];
+    if (visible.some(v => v.cursorApproval || v.codexApproval)) return "等待审批";
+    if (visible.some(v => v.question || v.questionHidden)) return "等待回答提问";
+    if (steering.size || controls.size || switchingAgents.size) return "操作确认中";
+    if (queued.size) return "等待已提交的任务";
+    if (active.size || running.size || cursorWatch.size || localTasksActive()) return "Courier 任务执行中";
+    if (outbox.list().length) return "待发送队列尚未清空";
+    if (probes.size) return "正在核对任务";
+    return "";
+  }
+  const busyReason = () => maintaining || restarting ? "服务维护中" :
+    blocker() || (plan ? planWait || "已有维护预约" : "");
+  const reservation = (pin: string) => ({
+    scheduled: !!plan, maintenanceAction: plan?.action ?? lastAction,
+    canCancelMaintenance: !!plan && plan.pin === pin, maintenanceWait: planWait
+  });
   const state = (text: string) => {
     maintenanceText = text;
-    broadcast({ type:"maintenanceState", text, scheduled:!!plan });
+    for (const [socket, owner] of clients) if (allowed(socket))
+      emit(socket, { type:"maintenanceState", text, ...reservation(owner.pin) });
   };
   function clearPlan() {
+    planWait = "";
     const pin = plan?.pin;
     plan = undefined;
     if (pin && !connected(pin)) browsers.delete(pin);
   }
   async function maintain(job:Plan) {
-    if (!maintenance || maintaining || restarting || closed || !store.authorized(job.pin) || !canMaintain())
-      throw new Error("仍有任务、队列或提问，请稍后再试。");
+    if (!maintenance || maintaining || restarting || closed || !store.authorized(job.pin))
+      throw new Error("服务维护不可用或正在执行。");
+    const reason = blocker();
+    if (reason) throw new Error(reason + "，请稍后再试或预约空闲后执行。");
+    lastAction = job.action;
     maintaining = true;
     try {
       if (job.action === "restart") {
@@ -180,7 +203,7 @@ export async function serveMobile(store: MobileStore, host: string, port: number
       } else {
         if (!maintenance.upgrade || !job.version) throw new Error("该安装未启用远程升级。");
         state("正在下载并校验 Courier " + job.version);
-        maintenance.upgrade(job.version, () => !closed && store.authorized(job.pin) && canMaintain(), (text, committed) => {
+        maintenance.upgrade(job.version, () => !closed && store.authorized(job.pin) && !blocker(), (text, committed) => {
           restarting = maintaining = !!committed;
           state(text);
         });
@@ -280,6 +303,13 @@ export async function serveMobile(store: MobileStore, host: string, port: number
       }
     }
     const old = b.views.get(view.target);
+    // A poll can race the send watcher during an Agents redraw. Do not
+    // replace a good conversation with an editor-only frame (its title
+    // can even be the new prompt). The watcher bounds this wait and still
+    // validates the real tab. Minimize, approvals and real switches pass.
+    if (view.readOnly && !view.session && !view.minimized && old?.session && !old.readOnly &&
+        !old.question && !old.questionHidden && !old.cursorApproval && native.get(view.target)?.info.agentWindow &&
+        running.has(scopeOf(view.target, old.session))) return;
     if (!force && JSON.stringify(old) === JSON.stringify(view)) return;
     b.views.set(view.target, view);
     toDevice(pin, viewMessage(view));
@@ -302,7 +332,7 @@ export async function serveMobile(store: MobileStore, host: string, port: number
       if (!b.restored.has(target)) {
         const key = store.selection(pin, target);
         if (key && reader && isCodex) {
-          await reader.sessions();
+          await reader.locateSession(key,true);
           try { await reader.select(key); }
           catch {
             store.select(pin, target);
@@ -418,6 +448,7 @@ export async function serveMobile(store: MobileStore, host: string, port: number
           for (const w of visible) {
             if (!native.has(w.target)) {
               const cursor = access.window(w, () => store.lastCompleted(w.target));
+              if (w.agentWindow) cursor.useSessionStore(store);
               if (w.agentWindow) cursor.receiptBinding = (task,turn) => store.sync.binding(task,turn);
               if (w.agentWindow) cursor.receiptTask = (session,tracking) =>
                 (tracking ? running.get(scopeOf(w.target,session)) : undefined) ??
@@ -482,7 +513,9 @@ export async function serveMobile(store: MobileStore, host: string, port: number
         } else {
           const available = windows.every(w => w.target === local?.info.target
             ? browsers.get(pending.pin)?.views.has(w.target) : views.has(w.target));
-          if (!available || !canMaintain()) pending.checks = 0;
+          const wait = blocker() || (!available ? "等待窗口状态同步" : "");
+          if (planWait !== wait) { planWait = wait; state(maintenanceText); }
+          if (wait) pending.checks = 0;
           else if (++pending.checks >= 2) {
             clearPlan();
             await maintain(pending);
@@ -646,6 +679,8 @@ export async function serveMobile(store: MobileStore, host: string, port: number
         if (msg.idle) {
           browse(pin);
           plan = job;
+          lastAction = job.action;
+          planWait = blocker();
           state(msg.action === "restart" ? "空闲后重启服务" : "空闲后更新至 " + msg.version);
         } else await maintain(job);
       }
@@ -844,18 +879,35 @@ export async function serveMobile(store: MobileStore, host: string, port: number
     if (msg.type === "sessions") {
       // The Android picker accepts incremental lists. Ticketed requests
       // (search, IM-style lookups) must receive only one complete result.
-      const sessions = agent instanceof NativeCursor && agent.info.agentWindow && !msg.id
-        ? await agent.sessions(rows=>{
+      const {rows:sessions,incomplete} = agent instanceof NativeCursor
+        ? await agent.sessionList(msg.id || msg.known ? undefined : rows=>{
             if (allowed(socket) && native.get(msg.target)===agent && !browser.archive.has(msg.target))
-              emit(socket,{type:"sessions",target:msg.target,rows,partial:true});
-          })
-        : await agent.sessions();
+              emit(socket,{type:"sessions",target:msg.target,request:msg.request,rows,partial:true});
+          }, msg.refresh)
+        : {rows:agent instanceof LocalCodex && msg.request
+          ? await agent.pickerSessions(!!msg.refresh || !msg.known) : await agent.sessions(),incomplete:false};
+      if (agent instanceof NativeCursor && native.get(msg.target)!==agent) throw new Error("窗口已变化，请刷新会话。");
       const archive = browser.archive.get(msg.target);
       const rows = archive ? [
         { key:"live", title:"返回当前 Cursor 窗口", project:"Cursor", selected:false },
         ...sessions.filter(row=>row.key.startsWith("history:")).map(row=>({...row,selected:row.key==="history:"+archive}))
       ] : sessions;
-      if (allowed(socket)) emit(socket, { type: "sessions", id: msg.id, target: msg.target, rows });
+      if (!allowed(socket)) return;
+      const partial = incomplete;
+      if (msg.delta && msg.request && !msg.id) {
+        const index=indexes.get(socket) ?? new SessionIndex();
+        indexes.set(socket,index);
+        for (const frame of index.frames(msg.target,rows,partial,msg.known)) {
+          while (socket.bufferedAmount>1024*1024 && socket.readyState===WebSocket.OPEN && allowed(socket)) await delay(50);
+          if (socket.readyState!==WebSocket.OPEN || !allowed(socket)) return;
+          emit(socket,{type:"sessions",request:msg.request,target:msg.target,...frame});
+        }
+        return;
+      }
+      const version = msg.request && !partial ? sha(JSON.stringify(rows)) : undefined;
+      const unchanged = !!version && version === msg.known;
+      emit(socket, { type:"sessions", id:msg.id, request:msg.request, target:msg.target,
+        ...(unchanged ? {unchanged:true} : {rows}), version, incomplete:partial });
       return;
     }
     if (msg.type === "history") {
@@ -980,7 +1032,10 @@ export async function serveMobile(store: MobileStore, host: string, port: number
     }
     if (msg.type === "switch") {
       const switched = () => {
-        if (msg.id && allowed(socket)) emit(socket, { type: "switchResult", id: msg.id, target: msg.target });
+        const next = browser.views.get(msg.target);
+        if (!next || browsers.get(pin)!==browser) throw new Error("尚未确认目标会话，请刷新。");
+        if (msg.id && allowed(socket)) emit(socket, { type: "switchResult", id: msg.id, target: msg.target,
+          session: next.session, projectKey: next.projectKey ?? "", pickerKey: next.pickerKey ?? "" });
       };
       // Switching Codex's local reader changes only this phone. Keep a
       // per-phone lock for selection and for the initial new-thread handoff.
@@ -1003,9 +1058,16 @@ export async function serveMobile(store: MobileStore, host: string, port: number
       const release = agent instanceof NativeCursor ? claimLocalTask(view) : undefined;
       active.add(switchKey);
       try {
-        // Switching an Agents chat changes one known window. Publish that
+        if (msg.key && (agent instanceof LocalCodex || agent instanceof NativeCursor && agent.info.agentWindow)) {
+          await agent.locateSession(msg.key);
+          if (closed || restarting || !allowed(socket) || socket.readyState !== WebSocket.OPEN ||
+              browsers.get(pin) !== browser || browser.views.get(msg.target)?.revision !== msg.revision ||
+              (agent instanceof NativeCursor && native.get(msg.target) !== agent))
+            throw new Error("会话已变化，请重新打开。");
+        }
+        // Switching a native tab changes one known window. Publish that
         // verified view before the acknowledgement, even during discovery.
-        if (agent instanceof NativeCursor && agent.info.agentWindow && msg.key) {
+        if (agent instanceof NativeCursor) {
           switchingAgents.add(msg.target);
           try {
             await agent.switch(msg.revision,msg.key,next=>{
@@ -1022,11 +1084,19 @@ export async function serveMobile(store: MobileStore, host: string, port: number
           // Use the same writer/selection checks as a normal refresh. A writer
           // may finish or publish a newer frame while the switch is in flight.
           await refreshDevice(pin, browser, msg.target, true);
-        } else await refresh(true);
+        } else {
+          const snapshot=await agent.view();
+          publishView(local ? await local.desktopQueue(snapshot,true) : snapshot,true);
+        }
+        const selected=browser.views.get(msg.target);
+        if (!selected || (msg.key && (selected.session || selected.projectKey)!==msg.key) ||
+            (!msg.key && (agent instanceof LocalCodex ? selected.session || selected.projectKey :
+              selected.busy || selected.prompt || selected.text))) throw new Error("未能确认切换结果，请刷新会话。");
       } finally { release?.(); active.delete(switchKey); }
       return switched();
     }
     if (outbox.get(view.target, view.session)) throw new Error("此会话有待发送任务，请先处理队列。");
+    requireClearQueue(view);
     await execute(agent instanceof LocalCodex ? agent.fork() : agent, view, msg.id, msg.text, undefined, pin);
   }
 
@@ -1081,6 +1151,8 @@ export async function serveMobile(store: MobileStore, host: string, port: number
       try {
         const response = await agent.send(revision, prompt, {
           ...(monitor ? { signal: monitor.signal } : {}),
+          ...(agent instanceof Desktop && agent.ide === "codex" && local ?
+            { checkDesktopQueue: (current:View) => local.desktopQueue(current,true) } : {}),
           ...(agent instanceof NativeCursor ? {
             waitingForApproval: (session: string, turn: Transcript, hasQuestion: boolean) => {
               if (closed || !task.cursorProject || !turn.turnId || session !== task.session ||
@@ -1408,16 +1480,19 @@ export async function serveMobile(store: MobileStore, host: string, port: number
     const request = lane.steerRequest;
     const item = lane.items.find(i => i.id === lane.heldSteer);
     const prior = nextCheck.get(lane);
-    if (!local || lane.target !== local.info.target || !request || !item ||
-        (prior && prior.at > Date.now())) return;
+    if (!local || lane.target !== local.info.target || !request || !item) return;
+    // Back off history RPCs only. A userMessage can arrive on the active
+    // writer immediately after the first history probe returned empty.
+    const allowHistory = !prior || prior.at <= Date.now();
+    if (!allowHistory && !writers.has(lane.session)) return;
     const key = "steer:" + lane.owner + ":" + request.id;
     const digest = sha(JSON.stringify([lane.session, request.turn, item.text]));
     probes.add(scope);
     const pause = Math.min((prior?.delay ?? 7500) * 2, 300000);
-    nextCheck.set(lane, { at: Date.now() + pause, delay: pause });
+    if (allowHistory) nextCheck.set(lane, { at: Date.now() + pause, delay: pause });
     try {
       const reader = writers.get(lane.session) ?? local;
-      if (store.receipt(key) !== digest && !await reader.receivedSteer(lane.session, request.turn, request.id)) return;
+      if (store.receipt(key) !== digest && !await reader.receivedSteer(lane.session, request.turn, request.id, allowHistory)) return;
       if (closed || !store.authorized(lane.owner) || lane !== outbox.get(lane.target, lane.session)) return;
       store.markReceipt(key, digest);
       outbox.finishSteer(lane);
@@ -1504,10 +1579,10 @@ export async function serveMobile(store: MobileStore, host: string, port: number
       clearInterval(timer);
       clients.set(socket, {pin, paired});
       browse(pin);
-      emit(socket, { type: "ready", v: 1, version, maintenance: maintenanceText, scheduled:!!plan, name, pin: identity.pin, ...(host ? {} : { routes: paths.routes }),
-        features: [...(streams.has(socket) ? ["fileSearch", "moveQueue", "fileResume", "queueActions", "queueReceipts", "receiptBatch", "switchAck", "reading", "outbox", "parallel", "tracking", "stream", "delivery", "usage", "historyDelta", "historyVersion", "pageAudit", "streamResume", "sessionResync", ...(local ? ["steer", "steerPosition", "queueSteer", "queueRestore"] : [])] : []), "history", "receipts", "delta", "files", "imagePreview", "codexProjects", ...(launch ? ["launchDesktop"] : []),
+      emit(socket, { type: "ready", v: 1, version, maintenance: maintenanceText, ...reservation(pin), name, pin: identity.pin, ...(host ? {} : { routes: paths.routes }),
+        features: [...(streams.has(socket) ? ["fileSearch", "moveQueue", "fileResume", "fileHold", "queueActions", "queueReceipts", "receiptBatch", "switchAck", "sessionLookup", "sessionVersions", "sessionDelta", "reading", "outbox", "parallel", "tracking", "stream", "delivery", "usage", "historyDelta", "historyVersion", "pageAudit", "streamResume", "sessionResync", ...(local ? ["steer", "steerPosition", "queueSteer", "queueRestore"] : [])] : []), "history", "receipts", "delta", "files", "imagePreview", "codexProjects", ...(launch ? ["launchDesktop"] : []),
           ...(local ? ["codexReview"] : []),
-          ...(access?.cursor ? ["cursorReview","agentReview","agentQueue"] : []),
+          ...(access?.cursor ? ["cursorReview","agentReview","agentQueue","sessionRefresh"] : []),
           ...(launch && access?.cursor ? ["launchAgents"] : []), ...(maintenance ? ["restart", "idleMaintenance"] : []),
           ...(maintenance?.upgrade ? ["upgrade"] : [])] });
       if (streams.has(socket)) emit(socket, { type: "reading", rows: store.reading(pin) });
@@ -1546,6 +1621,8 @@ export async function serveMobile(store: MobileStore, host: string, port: number
         if (n > limit * 4) return socket.close(4008, "slow down");
         if (n > limit) {
           if (parsed.type === "ping") return emit(socket, { type: "pong" });
+          if (parsed.type === "sessions" && parsed.request)
+            return emit(socket,{type:"sessionError",target:parsed.target,request:parsed.request});
           if (parsed.type === "control" && parsed.id) emit(socket, { type: "controlResult", id: parsed.id, ok: false });
           return emit(socket, { type: "error", id: "id" in parsed ? parsed.id : undefined,
             retryAfterMs: Math.max(1, reset + 10000 - Date.now()), text: "操作较多，请稍后重试。" });
@@ -1562,6 +1639,8 @@ export async function serveMobile(store: MobileStore, host: string, port: number
       }
       void dispatch(socket, pin, parsed).catch(error => {
         if (parsed.type === "control" && parsed.id) emit(socket, { type: "controlResult", id: parsed.id, ok: false });
+        if (parsed.type === "sessions" && parsed.request)
+          return emit(socket, { type:"sessionError", target:parsed.target, request:parsed.request });
         emit(socket, { type: "error", id: "id" in parsed ? parsed.id : undefined, text: error instanceof Error ? error.message : "操作失败" });
       });
     });
@@ -1595,14 +1674,13 @@ export async function serveMobile(store: MobileStore, host: string, port: number
     if (maintenanceText === "正在验证新版 Courier") {
       const result = maintenance?.result?.();
       if (result && result !== maintenanceText) {
-        maintenanceText = result;
-        broadcast({ type: "maintenanceState", text: result });
+        state(result);
       }
     }
     for (const socket of clients.keys()) if (!allowed(socket)) socket.close(4003, "revoked");
     void refresh(!!plan && !!plan.checks).catch(() => logger.warn("手机窗口刷新失败"));
   }, 2000);
-  return { server, paths, idle: () => !plan && !maintaining && !restarting && idle(), close: () => {
+  return { server, paths, busyReason, idle: () => !busyReason(), close: () => {
     closed = true;
     transfers.close();
     paths.close();

@@ -4,11 +4,12 @@ import { awaitingReply, missingReply, replyGraceMs } from "../tasks/TaskFlow";
 import { TextSecurityGuard } from "../security/TextSecurityGuard";
 import { logger } from "../logger";
 import type { View, WindowInfo } from "./desktop";
-import { sha, type Task } from "./store";
+import { sha, type MobileStore, type Task } from "./store";
 import { cursorQueue, CursorDesktopRequired, CursorNotSubmitted, type AgentChat, type CursorCall, type CursorFrame, type SidebarPreview } from "./cursorUIA";
 import { CursorHistory, type CursorRecord, type Transcript } from "./cursorHistory";
 import { draftNotices, receiptCandidates, recoverAgentsTask } from "./agentsHistory";
 import { AgentsCatalog } from "./agentsCatalog";
+import { requireClearQueue } from "./outbox";
 import { CursorHooks } from "./cursorHooks";
 import { cursorLiveTurn, cursorReviewDetails, phoneReview } from "./cursorPending";
 import { cursorUsage } from "./usage";
@@ -64,13 +65,36 @@ export class NativeCursor {
   private ongoing: Promise<CursorFrame> | undefined;
   // An Agents sidebar selection creates a new UIA tab. Keep the phone's
   // original session key for drafts and receipts, never for the UIA stamp.
-  private readonly aliases = new Map<string,string>();
+  private readonly aliases = new Map<string,{session:string;tabId:string}>();
+  // The first public key belongs to the conversation. Discovering its
+  // sidebar row later must not invalidate drafts, receipts or idle queues.
+  private readonly rowSessions = new Map<string,string>();
+  private readonly sessionRows = new Map<string,string>();
+  private readonly indexedRows = new Set<string>();
+  private readonly unboundTabs = new Map<string,string>();
+  private sessionStore?: Pick<MobileStore,"rememberAgentSession">;
   private readonly sidebar = new Map<string,AgentChat>();
   private sidebarUntil = 0;
+  private historyRows: CursorRecord[] = [];
+  private selectedEditor: string | undefined;
   private recentTabs?: { tabs:CursorFrame["tabs"]; at:number };
   private listing: Promise<CursorFrame> | undefined;
 
-  private sessionKey(key: string) { return this.aliases.get(key) ?? key; }
+  private sessionKey(key: string) { return this.aliases.get(key)?.session ?? key; }
+
+  useSessionStore(store: Pick<MobileStore,"agentSessions"|"rememberAgentSession">) {
+    this.sessionStore = store;
+    for (const {rowKey,session,tabKey,tabId} of store.agentSessions(this.info.target)) {
+      this.rowSessions.set(rowKey,session);
+      this.sessionRows.set(session,rowKey);
+      this.aliases.set(tabKey,{session,tabId});
+    }
+  }
+
+  private sidebarKey(row:AgentChat) {
+    const id=sha(row.key);
+    return this.rowSessions.get(id) ?? id;
+  }
 
   constructor(readonly info:WindowInfo, private readonly call:CursorCall, history?:CursorHistory,
     private readonly lastTask?:()=>Task | undefined,
@@ -201,8 +225,54 @@ export class NativeCursor {
 
   private rememberTabs(f:CursorFrame) {
     if (!this.info.agentWindow) return;
-    if (!f.available || f.minimized) delete this.recentTabs;
-    else this.recentTabs={tabs:f.tabs,at:Date.now()};
+    if (!f.available || f.minimized || !f.tabs.length) {
+      delete this.recentTabs;
+      // A prompt can outlive the tab strip during a UIA redraw. This is not
+      // evidence that the tabs closed. Recheck both key and tabId on return.
+      if (f.available && !f.minimized && !f.tabs.length && !f.prompt && !f.text && !f.busy)
+        this.selectedEditor=undefined;
+    } else {
+      // A cached title can become ambiguous between polls. Only a selected
+      // native row or an exact, verified sidebar click establishes a binding.
+      const open = new Set(f.tabs.map(t=>t.key));
+      for (const key of this.aliases.keys()) if (!open.has(key)) this.aliases.delete(key);
+      for (const key of this.unboundTabs.keys()) if (!open.has(key)) this.unboundTabs.delete(key);
+      const selected=f.tabs.filter(t=>t.selected);
+      const tab=selected.length===1 ? selected[0] : undefined;
+      this.selectedEditor=tab ? f.editorKey : undefined;
+      if (tab) {
+        const tabId=activeTab(f);
+        if (this.aliases.get(tab.key)?.tabId!==tabId) this.aliases.delete(tab.key);
+        if (f.activeChatKey && tab.title===f.tab && tabId) {
+          const row=sha(f.activeChatKey);
+          const exposed=this.unboundTabs.get(tab.key)===tabId;
+          const session=this.rowSessions.get(row) ??
+            // A previously published project row may already be bookmarked.
+            // A transient preview during this very scan is not a prior binding.
+            (exposed && !this.indexedRows.has(row) && !this.sessionRows.has(tab.key) ? tab.key : row);
+          this.bindTab(tab.key,tabId,session,row);
+        }
+      }
+      this.recentTabs={tabs:f.tabs,at:Date.now()};
+    }
+  }
+
+  private bindTab(key:string,tabId:string,session:string,row:string) {
+    const binding=this.aliases.get(key);
+    if (binding?.session===session && binding.tabId===tabId && this.sessionRows.get(session)===row) return;
+    if (this.sessionRows.has(session) && this.sessionRows.get(session)!==row) throw new Error(stale);
+    this.sessionStore?.rememberAgentSession(this.info.target,row,session,key,tabId);
+    this.rowSessions.set(row,session);
+    this.sessionRows.set(session,row);
+    const prior=this.sidebar.get(row);
+    if (prior && session!==row) {
+      this.sidebar.delete(row);
+      this.sidebar.set(session,prior);
+    }
+    for (const [old,binding] of this.aliases)
+      if (binding.session===session) this.aliases.delete(old);
+    this.unboundTabs.delete(key);
+    this.aliases.set(key,{session,tabId});
   }
 
   private nativeQueue(f:CursorFrame):View["agentQueue"] {
@@ -246,12 +316,21 @@ export class NativeCursor {
     }
     if (f.minimized || !f.available) return {view:{ ...base,readOnly:true,minimized:f.minimized,
       questionHint:f.minimized?"Cursor 已最小化，还原窗口后即可继续同步。":f.hint }};
+    // InspectAgents uses the prompt as the title when tabs are absent.
+    // Never turn that label into a new routing key for an existing editor.
+    if (this.info.agentWindow && !f.tabs.length && this.selectedEditor && this.selectedEditor===f.editorKey)
+      return {view:{...base,readOnly:true}};
     const queue=this.nativeQueue(f);
     if (queue) base.agentQueue=queue;
     const match=await this.match(f);
     const tab=f.tabs.find(t=>t.selected);
     // Preserve the live Agents tab key used by paired phones and persisted queues.
     const session=(!this.agents && match?.record.id) || (tab && this.sessionKey(tab.key)) || sha(target+f.tab);
+    if (tab) {
+      base.pickerKey=this.sessionKey(tab.key);
+      if (this.info.agentWindow && !this.aliases.has(tab.key) && activeTab(f))
+        this.unboundTabs.set(tab.key,activeTab(f));
+    }
     const turn=match && this.withProgress(session, match.turn);
     const staleUI=match && "staleUI" in match && match.staleUI;
     const prompt=clean((!staleUI && f.prompt)||turn?.prompt||"").slice(0,16000);
@@ -431,47 +510,48 @@ export class NativeCursor {
       busy:false,stop:false,submit:false,question:"",choices:[]};
   }
 
-  private async sessionFrame(preview?:SidebarPreview):Promise<Pick<CursorFrame,"tabs"|"minimized"|"sidebar">> {
+  private async sessionFrame(preview?:SidebarPreview):Promise<Pick<CursorFrame,"tabs"|"available"|"minimized"|"sidebar"|"sidebarIncomplete">> {
     if (!this.info.agentWindow || this.closed) return this.inspect();
     // A recent poll already knows which tab is selected. The cache is for
     // the picker only. Every click still uses a fresh stamp and native row.
     if (Date.now()<this.sidebarUntil) {
       if (this.recentTabs && Date.now()-this.recentTabs.at<4000)
-        return {tabs:this.recentTabs.tabs,minimized:false};
-      return this.inspect();
+        return {tabs:this.recentTabs.tabs,available:true,minimized:false};
+      const frame=await this.inspect();
+      this.rememberTabs(frame);
+      return frame;
     }
-    if (this.tracking || this.pending) return this.inspect();
+    if (this.tracking || this.pending) return {...await this.inspect(),sidebarIncomplete:true};
     // Only an explicit picker request may enumerate folded projects.
     this.listing ??= this.call("sessions",undefined,undefined,undefined,undefined,undefined,undefined,preview)
       .finally(()=>{this.listing=undefined;});
     const frame=await this.listing;
     this.rememberTabs(frame);
-    if (frame.sidebar) {
-      const complete=frame.available && !frame.busy && !frame.question && !frame.formState &&
-        !frame.reviewKey && !frame.sidebarIncomplete && frame.sidebar.length>0;
-      this.sidebarUntil=complete ? Date.now()+120000 : 0;
-    }
-    return frame;
+    const complete=frame.available && !frame.minimized && !frame.busy && !frame.question && !frame.formState &&
+      !frame.reviewKey && !frame.sidebarIncomplete && !!frame.sidebar;
+    this.sidebarUntil=complete && frame.sidebar?.length ? Date.now()+120000 : 0;
+    return {...frame,sidebarIncomplete:!complete};
   }
 
-  private pickerRows(f:Pick<CursorFrame,"tabs"|"minimized"|"sidebar">) {
+  private pickerRows(f:Pick<CursorFrame,"tabs"|"minimized"|"sidebar"|"sidebarIncomplete">) {
     const project=this.info.agentWindow ? "Cursor Agents" : this.history.project;
+    if (this.info.agentWindow && !f.minimized) {
+      // Missing sections are not deletions. Merge by native project/chat key,
+      // never by title. A complete enumeration may retire cached rows.
+      const known=Array.from(this.sidebar.values());
+      const rows=f.sidebarIncomplete
+        ? [...new Map([...known,...(f.sidebar ?? [])].map(row=>[row.key,row])).values()]
+        : f.sidebar ?? known;
+      // Use the same deterministic project/row key whether or not Cursor
+      // already has a tab open when Courier starts.
+      this.sidebar.clear();
+      for (const row of rows) this.sidebar.set(this.sidebarKey(row),row);
+    }
     const tabs=f.tabs.map(t=>({key:this.sessionKey(t.key),selected:!this.archive&&t.selected,title:clean(t.title),project:"已打开 · "+project}));
     if (this.info.agentWindow && !f.minimized) {
-      const rows=f.sidebar ?? Array.from(this.sidebar.values());
-      const prior=new Map(Array.from(this.sidebar,([key,row])=>[row.key,key]));
-      const counts=new Map<string,number>();
-      for (const row of rows) counts.set(row.title,(counts.get(row.title) ?? 0)+1);
-      this.sidebar.clear();
-      for (const row of rows) {
-        const opened=f.tabs.filter(t=>t.title===row.title);
-        // A title alone cannot disambiguate identical chats across projects.
-        const unique=opened.length===1 && counts.get(row.title)===1;
-        const key=unique ? this.sessionKey(opened[0]!.key) : prior.get(row.key) ?? sha(row.key);
-        this.sidebar.set(key,row);
-      }
+      const byKey=new Map(tabs.map(tab=>[tab.key,tab]));
       for (const [key,row] of this.sidebar) {
-        const opened=tabs.find(t=>t.key===key);
+        const opened=byKey.get(key);
         if (opened) opened.project="已打开 · "+clean(row.project);
         else tabs.push({key,title:clean(row.title),project:clean(row.project),selected:false});
       }
@@ -480,18 +560,34 @@ export class NativeCursor {
     return tabs;
   }
 
-  async sessions(preview?:(rows:(AgentChat & {selected:boolean})[])=>void) {
+  // Direct lookups never click. switch() still checks the fresh window stamp,
+  // the exact project/row or tab key and the post-click selected tab.
+  async locateSession(key:string) {
+    if (this.sidebar.has(key) || this.recentTabs?.tabs.some(t=>this.sessionKey(t.key)===key)) return;
+    if (!(await this.sessions(undefined,true)).some(row=>row.key===key)) throw new Error(stale);
+  }
+
+  async sessions(preview?:(rows:(AgentChat & {selected:boolean})[])=>void, refresh = false) {
+    return (await this.sessionList(preview,refresh)).rows;
+  }
+
+  async sessionList(preview?:(rows:(AgentChat & {selected:boolean})[])=>void, refresh = false) {
+    if (refresh) this.sidebarUntil = 0;
     const first:SidebarPreview | undefined = preview && !this.sidebar.size ? ({tabs,sidebar})=>{
-      // A later project might have a chat with the same title as an open
-      // tab. Defer title-based associations until all projects are known.
-      const rows=sidebar.filter(r=>!tabs.some(t=>t.title===r.title));
-      if (!this.closed && rows.length) preview(this.pickerRows({tabs,minimized:false,sidebar:rows}));
+      const rows=sidebar;
+      if (!this.closed && rows.length) preview(this.pickerRows({tabs,minimized:false,sidebar:rows,sidebarIncomplete:true}));
     } : undefined;
-    const tabs=this.pickerRows(await this.sessionFrame(first));
-    if (this.info.agentWindow) return tabs;
+    const frame=await this.sessionFrame(first);
+    const tabs=this.pickerRows(frame);
+    if (this.info.agentWindow) {
+      for (const row of this.sidebar.values()) this.indexedRows.add(sha(row.key));
+      return {rows:tabs,incomplete:!!frame.sidebarIncomplete || frame.minimized || !frame.available};
+    }
     const project=this.history.project;
-    const history=await this.history.list(true).catch(()=>[]);
-    return tabs.concat(history.map(r=>({key:"history:"+r.id,title:r.title,project:"历史记录 · "+project,selected:this.archive===r.id})));
+    const history=await this.history.list(true).catch(()=>undefined);
+    if (history) this.historyRows=history;
+    return {rows:tabs.concat(this.historyRows.map(r=>({key:"history:"+r.id,title:r.title,project:"历史记录 · "+project,selected:this.archive===r.id}))),
+      incomplete:!history || frame.minimized || !frame.available};
   }
 
   private async exclusive<T>(revision:string, action:(frame:CursorFrame,v:View,turn?:Transcript)=>Promise<T>) {
@@ -530,11 +626,15 @@ export class NativeCursor {
           try {
             after=await this.call("switch",f.stamp,-1,row.key);
             const selected=after.tabs.filter(t=>t.selected);
+            const exact=after.activeChatKey===row.key;
+            const ambiguous=[...this.sidebar.values()].some(other=>other.key!==row.key && other.title===row.title);
+            const changed=after.stamp!==f.stamp && activeTab(after)!==activeTab(f);
+            // A same-title transition or a no-op needs positive project evidence.
             if(!after.available || after.minimized || selected.length!==1 || selected[0]!.title!==row.title ||
-               after.tab!==row.title || after.stamp===f.stamp || activeTab(after)===activeTab(f))
+               after.tab!==row.title || !activeTab(after) ||
+               (!exact && (!!after.activeChatKey || !changed || ambiguous || f.tab===row.title)))
               throw new Error("未能确认 Cursor Agents 已切换，请刷新会话列表。");
-            for(const old of this.aliases.keys()) if(!after.tabs.some(t=>t.key===old)) this.aliases.delete(old);
-            this.aliases.set(selected[0]!.key,key);
+            this.bindTab(selected[0]!.key,activeTab(after),key,sha(row.key));
             this.agentRow=undefined;
           } catch(error) {
             this.sidebarUntil=0;
@@ -542,6 +642,7 @@ export class NativeCursor {
           }
         }else if(!f.tabs[index]!.selected) {
           after=await this.call("switch",f.stamp,index,f.tabs[index]!.key);
+          this.rememberTabs(after);
           if(!after.tabs.some(t=>t.selected&&this.sessionKey(t.key)===key))throw new Error("无法确认标签是否已切换，请检查 Cursor 窗口。");
         }
       }
@@ -551,7 +652,8 @@ export class NativeCursor {
       // read or the next poll. Bind the tab alias before reading its history.
       if (publish) {
         const {view}=await this.snapshot(after);
-        if (this.closed || view.session!==key) throw new Error(stale);
+        if (this.closed || view.minimized || view.readOnly ||
+            (key ? (view.pickerKey ?? view.session)!==key : !!(view.prompt || view.text || view.busy))) throw new Error(stale);
         publish(view);
       }
       return key?"已切换 Cursor 标签。":"已请求 Cursor 新建对话。";
@@ -623,6 +725,7 @@ export class NativeCursor {
           !frame.busy && !frame.question && activeTab(frame) === view.tabKey) continue;
       const now = (await this.snapshot(frame)).view;
       check();
+      requireClearQueue(now);
       if (!frame.keyboardAvailable || now.readOnly || now.busy || now.question ||
           now.session !== view.session || now.tabKey !== view.tabKey || now.revision !== view.revision)
         throw new CursorNotSubmitted("等待期间 Cursor 会话已变化，消息未发送。");
@@ -636,6 +739,7 @@ export class NativeCursor {
     const before=await this.exclusive(revision,async (f,v,turn)=>{
       const identity=activeTab(f);
       if(this.tracking||v.busy||v.question||v.readOnly||!identity)throw new Error(stale);
+      requireClearQueue(v);
       // Early cancellation can put our own task back into the editor. The UIA
       // tab key may have been replaced by a transcript ID after the stop.
       const last=this.lastTask?.();
@@ -750,6 +854,7 @@ export class NativeCursor {
     };
     // 'send' already inspected the window after Invoke. Run this frame through
     // exactly the same tab, transcript and receipt checks as subsequent reads.
+    let unreadableSince: number | undefined;
     let postClick: CursorFrame | undefined = origin.postClick;
     const probes = [80, 160, 320, 640];
     while(!this.closed) {
@@ -806,6 +911,15 @@ export class NativeCursor {
           continue;
         }
       }
+      if (agents && view.readOnly && !view.session) {
+        // The editor's ID is not a new tab. Wait briefly for a real tab
+        // before comparing identities, without ever retrying the click.
+        unreadableSince ??= Date.now();
+        if (!seen) checkTimeout();
+        if (Date.now()-unreadableSince < 5000) continue;
+        break;
+      }
+      unreadableSince=undefined;
       // Verify the original tab before accepting even the first progress event.
       // A repeated prompt ("继续") is not an identity.
       if (tab && tab!==pinnedTab) {

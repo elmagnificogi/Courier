@@ -189,7 +189,8 @@ function Show-ServiceUpdate([string]$approvedToken = "") {
       if (!$health) { throw "请先启动本机 Courier 服务再更新。" }
       if ($state.defer -or $health.busy -ne $false) {
         if (!$state.token) { throw "无法核对目标版本，请重新检查。" }
-        if (!$state.defer -and !$approvedToken -and !(Confirm-Choice "服务正在使用，改为空闲后更新？")) { return }
+        $reason = if ($health.busyReason) { $health.busyReason } else { "服务正在使用" }
+        if (!$state.defer -and !$approvedToken -and !(Confirm-Choice "$reason，改为空闲后更新？")) { return }
         Set-IdleAction "update" $state.token
         & $finish "已安排空闲后更新。可在托盘菜单取消，退出 Courier 后自动取消。"
         return
@@ -351,7 +352,7 @@ function Update-CourierMenu {
   $health = $tray.health
   $watching = $tray.watching
   $status.Text = "Courier v$version"
-  $detail = if ($tray.loading) { "正在连接服务…" } elseif (!$health -and $watching) { "看护中 · 等待服务启动" } elseif (!$health) { "服务未连接" } elseif ($health.busy) { "服务运行中 · 有任务" } else { "服务运行中 · 端口 $port" }
+  $detail = if ($tray.loading) { "正在连接服务…" } elseif (!$health -and $watching) { "看护中 · 等待服务启动" } elseif (!$health) { "服务未连接" } elseif ($health.busyReason) { "服务运行中 · $($health.busyReason)" } elseif ($health.busy) { "服务运行中 · 有任务" } else { "服务运行中 · 端口 $port" }
   $icon.Text = "$($status.Text) · $detail"
   $kind = if ($tray.loading) { "starting" } elseif (!$health) { "offline" } elseif ($health.busy) { "busy" } else { "running" }
   if ($tray.kind -ne $kind) { $icon.Icon = $tray.icons[$kind]; $tray.kind = $kind }

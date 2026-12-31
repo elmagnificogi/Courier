@@ -15,6 +15,11 @@ const managed = ["dist", "src", "scripts", "node_modules", "package-lock.json", 
 const semver = /^\d{1,6}\.\d{1,6}\.\d{1,6}$/;
 const manifest = root => JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8"));
 
+// The service advertises this capability and the detached updater rechecks it.
+function remoteUpdateEnabled(env = process.env) {
+  return (env.COURIER_ALLOW_UPDATE ?? "1") === "1";
+}
+
 function releaseAsset(data, requested, installed) {
   assert(semver.test(requested) && semver.test(installed));
   const a = requested.split(".").map(Number), b = installed.split(".").map(Number);
@@ -179,7 +184,7 @@ async function startChecked(root, version, source = false) {
 }
 
 async function update(root, version) {
-  assert(process.send && process.platform === "win32" && process.env.COURIER_ALLOW_UPDATE === "1");
+  assert(process.send && process.platform === "win32" && remoteUpdateEnabled());
   assert(!fs.existsSync(path.join(root, ".git")) && manifest(root).name === "courier");
   const temp = path.join(root, "tmp");
   fs.mkdirSync(temp, { recursive: true });
@@ -215,7 +220,7 @@ async function update(root, version) {
   }
 }
 
-module.exports = { repo, semver, manifest, latest, releaseAsset, relayArchive, stage, installDependencies, switchRelease, startChecked };
+module.exports = { repo, semver, manifest, latest, releaseAsset, relayArchive, stage, installDependencies, switchRelease, startChecked, remoteUpdateEnabled };
 if (require.main === module) {
   update(process.cwd(), process.argv[2]).catch(() => { process.exitCode = 1; })
     .finally(() => { if (process.connected) process.disconnect(); });

@@ -81,6 +81,8 @@ export class MobileStore {
     this.db.exec("PRAGMA busy_timeout=3000; PRAGMA journal_mode=WAL;" +
       "CREATE TABLE IF NOT EXISTS identity(id INTEGER PRIMARY KEY, cert TEXT, key TEXT);" +
       "CREATE TABLE IF NOT EXISTS selections(pin TEXT, target TEXT, choice TEXT, PRIMARY KEY(pin,target));" +
+      "CREATE TABLE IF NOT EXISTS agent_sessions(target TEXT, rowKey TEXT, session TEXT NOT NULL, tabKey TEXT NOT NULL, tabId TEXT NOT NULL," +
+      " PRIMARY KEY(target,rowKey), UNIQUE(target,session));" +
       "CREATE TABLE IF NOT EXISTS reading(pin TEXT, scope TEXT, anchor TEXT, offset INTEGER, stamp INTEGER, PRIMARY KEY(pin,scope));" +
       "CREATE TABLE IF NOT EXISTS devices(pin TEXT PRIMARY KEY, label TEXT, created INTEGER);" +
       "CREATE TABLE IF NOT EXISTS question_receipts(id TEXT PRIMARY KEY, state TEXT, created INTEGER);" +
@@ -89,6 +91,7 @@ export class MobileStore {
       "CREATE INDEX IF NOT EXISTS task_turn ON tasks(json_extract(data,'$.target')," +
       "json_extract(data,'$.session'),json_extract(data,'$.turnId')) WHERE json_extract(data,'$.status')='done';" +
       "CREATE TABLE IF NOT EXISTS outbox(scope TEXT PRIMARY KEY, data TEXT NOT NULL);" +
+      "CREATE TABLE IF NOT EXISTS queue_guards(profile TEXT, thread TEXT, flags INTEGER NOT NULL, PRIMARY KEY(profile,thread));" +
       "CREATE TABLE IF NOT EXISTS task_receipts(id TEXT PRIMARY KEY);" +
       "INSERT OR IGNORE INTO task_receipts SELECT id FROM tasks;");
     this.sync = new SessionJournal(this.db);
@@ -155,6 +158,19 @@ export class MobileStore {
   markReceipt(id: string, state: string) {
     if (!state) { this.db.prepare("DELETE FROM question_receipts WHERE id=?").run(id); return; }
     this.db.prepare("INSERT OR REPLACE INTO question_receipts VALUES(?,?,?)").run(id, state, Date.now());
+  }
+
+  // Native window IDs include the process start time. Save only opaque
+  // identifiers, never project names, chat titles or message contents.
+  agentSessions(target: string) {
+    return this.db.prepare("SELECT rowKey,session,tabKey,tabId FROM agent_sessions WHERE target=? ORDER BY rowid")
+      .all(target).map(row => ({rowKey:String(row.rowKey),session:String(row.session),tabKey:String(row.tabKey),tabId:String(row.tabId)}));
+  }
+
+  rememberAgentSession(target:string, rowKey:string, session:string, tabKey:string, tabId:string) {
+    // Row order is the recency order when a tab is reused (A → B → A).
+    this.db.prepare("INSERT OR REPLACE INTO agent_sessions VALUES(?,?,?,?,?)").run(target,rowKey,session,tabKey,tabId);
+    this.db.exec("DELETE FROM agent_sessions WHERE rowid IN (SELECT rowid FROM agent_sessions ORDER BY rowid DESC LIMIT -1 OFFSET 4096)");
   }
 
   selection(pin: string, target: string) {

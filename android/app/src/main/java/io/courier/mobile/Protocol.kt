@@ -20,7 +20,16 @@ internal fun JSONObject.steerTexts() = optJSONArray("steers")?.let { a -> List(a
 internal fun JSONObject.steerPositions() = optJSONArray("steerOffsets")?.let { a ->
     List(a.length()) { a.optInt(it, 0).coerceAtLeast(0) }
 }.orEmpty()
-fun pinOf(bytes: ByteArray) = MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+fun pinOf(bytes: ByteArray): String {
+    val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
+    val hex = "0123456789abcdef"
+    return buildString(digest.size * 2) {
+        for (b in digest) {
+            append(hex[(b.toInt() and 255) ushr 4])
+            append(hex[b.toInt() and 15])
+        }
+    }
+}
 fun <T> JSONArray.mapRows(read: (JSONObject) -> T) = List(length()) { read(getJSONObject(it)) }
 
 internal fun validHost(host: String): Boolean {
@@ -117,6 +126,8 @@ internal enum class Approval(val ide: String, val status: String, val notice: St
 // delivery receipts, or saved conversation history.
 data class AgentQueue(val count: Int, val items: List<String>) {
     companion object {
+        fun unknown(o: JSONObject) = o.optBoolean("agentQueueUnknown") && o.optString("target").startsWith("codex:") &&
+            o.optString("session").isNotBlank() && !o.optBoolean("readOnly") && !o.optBoolean("minimized")
         fun read(o: JSONObject): AgentQueue? {
             val target = o.optString("target")
             if ((!target.startsWith("cursor:") && !target.startsWith("codex:")) || o.optString("session").isBlank() ||
@@ -142,7 +153,8 @@ data class Turn(val target: String, val title: String, val session: String, val 
     val customAnswered: List<Int> = emptyList(), val freeformGroup: Int? = null,
     val cursorApproval: Boolean = false, val codexApproval: Boolean = false,
     val tabKey: String = "", val historyOrigin: String = "", val steerOffsets: List<Int> = emptyList(), val finalStart: Int = -1,
-    val commandReview: Boolean = false, val agentPhase: String = "", val agentQueue: AgentQueue? = null) {
+    val commandReview: Boolean = false, val agentPhase: String = "", val agentQueue: AgentQueue? = null,
+    val agentQueueUnknown: Boolean = false, val pickerKey: String = "") {
     internal val approval get() = Approval.of(cursorApproval, codexApproval)
     val draftScope get() = session.ifEmpty { projectKey }
     val cursorWindow get() = target.startsWith("cursor:uia-")
@@ -169,8 +181,8 @@ data class Turn(val target: String, val title: String, val session: String, val 
                     startedAt = o.optLong("startedAt"), finishedAt = o.optLong("finishedAt"),
                     projectKey = o.optString("projectKey"), state = o.optString("state"), workspace = o.optString("workspace"),
                     cursorApproval = approval == Approval.Cursor, codexApproval = approval == Approval.Codex,
-                    tabKey = o.optString("tabKey"), commandReview = o.opt("commandReview") == true,
-                    agentQueue = AgentQueue.read(o)?.copy(items = emptyList()))
+                    tabKey = o.optString("tabKey"), pickerKey = o.optString("pickerKey"), commandReview = o.opt("commandReview") == true,
+                    agentQueue = AgentQueue.read(o)?.copy(items = emptyList()), agentQueueUnknown = AgentQueue.unknown(o))
             }
             val choices = o.getJSONArray("choices")
             fun groups(name: String) = o.optJSONArray(name)?.let { a ->
@@ -186,8 +198,8 @@ data class Turn(val target: String, val title: String, val session: String, val 
                 canSteer = if (o.has("canSteer")) o.optBoolean("canSteer") else null,
                 steers = o.steerTexts(), steerOffsets = o.steerPositions(), finalStart = o.optInt("finalStart", -1),
                 freeformGroups = groups("freeformGroups"), customAnswered = groups("customAnswered"),
-                freeformGroup = o.optInt("freeformGroup").takeIf { it in 1..50 }, tabKey = o.optString("tabKey"),
-                agentPhase = o.optString("agentPhase"), agentQueue = AgentQueue.read(o))
+                freeformGroup = o.optInt("freeformGroup").takeIf { it in 1..50 }, tabKey = o.optString("tabKey"), pickerKey = o.optString("pickerKey"),
+                agentPhase = o.optString("agentPhase"), agentQueue = AgentQueue.read(o), agentQueueUnknown = AgentQueue.unknown(o))
         }
     }
 }
@@ -320,7 +332,7 @@ internal data class QueueGroup(val turn: Turn?, val lane: JobLane?) {
 }
 
 internal fun Pc.queueGroups(): List<QueueGroup> {
-    val native = turns.values.filter { it.agentQueue != null && live(it.target) }
+    val native = turns.values.filter { (it.agentQueue != null || it.agentQueueUnknown) && live(it.target) }
         .associateBy { it.target to it.session }.toMutableMap()
     return lanes.map { QueueGroup(native.remove(it.target to it.session), it) } +
         native.values.map { QueueGroup(it, null) }
@@ -477,7 +489,27 @@ data class Pc(val endpoint: Endpoint, val status: String = "正在连接", val o
     val via: String = "", val rtt: Long = 0, val mode: RouteMode = RouteMode.AUTO,
     val offlineSince: Long = System.currentTimeMillis(), val busySince: Map<String,Long> = emptyMap(),
     val version: String = "", val maintenance: String = "", val lastOnline: Long = 0, val serverName: String = endpoint.name, val lanes: List<JobLane> = emptyList(),
-    val clearedIssues: Set<String> = emptySet(), val scheduled: Boolean = false) {
+    val clearedIssues: Set<String> = emptySet(), val scheduled: Boolean = false,
+    val maintenanceAction: String = "", val canCancelMaintenance: Boolean = false, val maintenanceWait: String = "",
+    val sessionRequests: Map<String, String> = emptyMap(), val sessionErrors: Set<String> = emptySet(),
+    val stableLists: Map<String, SavedSessionList> = emptyMap(),
+    val sessionSavedAt: Map<String, Long> = emptyMap(),
+    val sessionOffsets: Map<String, Int> = emptyMap(),
+    val sessionVersions: Map<String, String> = emptyMap(), val staleSessions: Set<String> = emptySet(),
+    val legacyListTabs: Map<String, String> = emptyMap()) {
+    private fun maintenanceState(m: JSONObject, text: String): Pc {
+        val planned = m.optBoolean("scheduled")
+        val action = m.optString("maintenanceAction").ifEmpty {
+            when {
+                text.contains("重启") -> "restart"
+                text.contains("更新") || text.contains("升级") -> "upgrade"
+                else -> ""
+            }
+        }
+        return copy(maintenance = text, scheduled = planned, maintenanceAction = action,
+            canCancelMaintenance = planned && m.optBoolean("canCancelMaintenance", true),
+            maintenanceWait = m.optString("maintenanceWait"))
+    }
     val connectionLabel get() = if (!online || via.isEmpty()) status
         else via + "在线" + if (rtt > 0) " · " + rtt + " ms" else ""
     // Cached views are for reading only. A new connection must confirm each target.
@@ -489,18 +521,18 @@ data class Pc(val endpoint: Endpoint, val status: String = "正在连接", val o
     fun disconnected(reason: String, discard: Boolean = false): Pc =
         if (discard) Pc(endpoint, status = reason, mode = mode)
         else copy(online = false, status = reason, via = "", rtt = 0, code = "", synced = emptySet(), firstSnapshot = false,
-            offlineSince = if (online) System.currentTimeMillis() else offlineSince,
-            sessions = emptyMap(), controlId = "", controlOk = false)
+            legacyListTabs = emptyMap(), offlineSince = if (online) System.currentTimeMillis() else offlineSince,
+            staleSessions = sessions.keys, sessionOffsets = emptyMap(), sessionRequests = emptyMap(), sessionErrors = emptySet(), controlId = "", controlOk = false)
 
     fun update(m: JSONObject): Pc = when (m.getString("type")) {
         "ready" -> {
             require(m.getInt("v") == 1 && m.getString("pin") == endpoint.pin)
             val features = m.optJSONArray("features")?.let { a -> List(a.length()) { a.getString(it) }.toSet() }.orEmpty()
             val updated = m.optJSONObject("routes")?.let { endpoint.withRoutes(it) } ?: endpoint
-            copy(endpoint = updated.copy(name = m.getString("name")), status = "在线", online = true,
-                scheduled = m.optBoolean("scheduled"), version = m.optString("version"), maintenance = m.optString("maintenance"), serverName = m.getString("name"), lastOnline = System.currentTimeMillis(),
+            maintenanceState(m, m.optString("maintenance")).copy(endpoint = updated.copy(name = m.getString("name")), status = "在线", online = true,
+                version = m.optString("version"), serverName = m.getString("name"), lastOnline = System.currentTimeMillis(),
                 features = features, lanes = emptyList(), replaying = "delta" in features,
-                code = "", synced = emptySet(), firstSnapshot = true, sessions = emptyMap(),
+                code = "", synced = emptySet(), firstSnapshot = true, legacyListTabs = emptyMap(), staleSessions = sessions.keys, sessionOffsets = emptyMap(), sessionRequests = emptyMap(), sessionErrors = emptySet(),
                 controlId = "", controlOk = false)
         }
         // Older PCs can still change their advertised capabilities while connected.
@@ -513,7 +545,7 @@ data class Pc(val endpoint: Endpoint, val status: String = "正在连接", val o
                 row.getJSONArray("items").mapRows { PendingJob(it.getString("id"), it.getString("text")) },
                 row.optString("title"), row.optString("reason"), row.optString("heldSteer"))
         })
-        "maintenanceState" -> copy(scheduled = m.optBoolean("scheduled"), maintenance = m.getString("text"))
+        "maintenanceState" -> maintenanceState(m, m.getString("text"))
         "routes" -> copy(endpoint = endpoint.withRoutes(m.getJSONObject("routes")))
         "synced" -> {
             val high = m.getLong("seq")
@@ -533,25 +565,37 @@ data class Pc(val endpoint: Endpoint, val status: String = "正在连接", val o
             if (firstSnapshot && list.isEmpty()) copy(firstSnapshot = false)
             else {
                 val ids = list.map { it.target }.toSet()
-                copy(windows = list, turns = turns.filterKeys { it in ids }, synced = synced.intersect(ids),
-                    sessions = sessions.filterKeys { it in ids }, busySince = busySince.filterKeys { it in ids }, firstSnapshot = false)
+                val changed = list.filter { next -> windows.any { it.target == next.target &&
+                    (it.ide != next.ide || it.agentWindow != next.agentWindow) } }.map { it.target }.toSet()
+                val kept = ids - changed
+                copy(windows = list, turns = turns.filterKeys { it in kept }, synced = synced.intersect(kept),
+                    stableLists = stableLists.filterKeys { it in kept },
+                    sessionSavedAt = sessionSavedAt.filterKeys { it in kept },
+                    sessionOffsets = sessionOffsets.filterKeys { it in kept },
+                    sessions = sessions.filterKeys { it in kept }, sessionRequests = sessionRequests.filterKeys { it in kept },
+                    staleSessions = staleSessions.intersect(kept), sessionVersions = sessionVersions.filterKeys { it in kept },
+                    legacyListTabs = legacyListTabs.filterKeys { it in kept }, sessionErrors = sessionErrors.intersect(kept), busySince = busySince.filterKeys { it in kept }, firstSnapshot = false)
             }
         }
         "view" -> Turn.read(m.getJSONObject("view")).let { frame ->
             val previous = turns[frame.target]
-            val turn = frame.keepHistory(previous, tasks)
+            // An unknown source is not an empty queue. Prefer any actual
+            // preview, even if the count stayed the same or decreased.
+            val cached = previous?.takeIf { frame.agentQueueUnknown && frame.agentQueue == null &&
+                it.session == frame.session && it.workspace == frame.workspace }?.agentQueue
+            val turn = (if (cached != null) frame.copy(agentQueue =
+                if (frame.approval != null) cached.copy(items = emptyList()) else cached) else frame)
+                .keepHistory(previous, tasks, windows.any { it.target == frame.target && it.agentWindow })
             val start = if (turn.busy && previous?.session == turn.session && previous.turnId == turn.turnId)
                 busySince[turn.target] else null
             copy(turns = turns + (turn.target to turn), synced = synced + turn.target,
+                legacyListTabs = if (previous?.tabKey == turn.tabKey) legacyListTabs else legacyListTabs - turn.target,
                 busySince = if (turn.busy) busySince + (turn.target to (start ?: System.currentTimeMillis())) else busySince - turn.target)
         }
         "unavailable" -> m.getString("target").let { target ->
-            copy(synced = synced - target, sessions = sessions - target)
+            copy(synced = synced - target, staleSessions = staleSessions + target, sessionOffsets = sessionOffsets - target, sessionRequests = sessionRequests - target, sessionErrors = sessionErrors - target)
         }
-        "sessions" -> copy(sessions = sessions + (m.getString("target") to m.getJSONArray("rows").mapRows {
-            Session(it.getString("key"), it.getString("title"), it.getString("project"), it.getBoolean("selected"),
-                it.optString("projectKey"), it.optString("projectLabel"))
-        }))
+        "sessions", "sessionError" -> receiveSessions(m)
         "task" -> {
             val seq = m.optLong("seq")
             val task = Task.read(m.getJSONObject("task")).copy(seq = seq)

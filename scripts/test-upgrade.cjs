@@ -3,7 +3,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const { tmpdir } = require("node:os");
-const { releaseAsset, switchRelease, startChecked } = require("./windows/desktop-update.cjs");
+const { releaseAsset, switchRelease, startChecked, remoteUpdateEnabled } = require("./windows/desktop-update.cjs");
 const { sourcePlan, gitClient, releasePlan } = require("./windows/tray-update.cjs");
 
 async function testSourceUpdate(lab) {
@@ -49,6 +49,12 @@ async function testSourceUpdate(lab) {
 }
 
 async function test() {
+  assert.equal(remoteUpdateEnabled({}), true);
+  assert.equal(remoteUpdateEnabled({ COURIER_ALLOW_UPDATE: "1" }), true);
+  for (const value of ["0", "", "false", "invalid"]) {
+    assert.equal(remoteUpdateEnabled({ COURIER_ALLOW_UPDATE: value }), false);
+  }
+
   const entry = { name: "Courier-Desktop-v0.10.0.zip", size: 10, digest: "sha256:" + "a".repeat(64) };
   const data = { tag_name: "v0.10.0", assets: [entry] };
   const asset = releaseAsset(data, "0.10.0", "0.9.0");

@@ -196,6 +196,13 @@ class TaskLifecycleTest {
         assertFalse(checkDue(last, last + 86399999))
         assertTrue(checkDue(last, last + 86400000))
         assertTrue(checkDue(last, last - 1))
+        assertFalse(checkDue(last, last + RELEASE_RETRY_MS - 1, failed = true))
+        assertTrue(checkDue(last, last + RELEASE_RETRY_MS, failed = true))
+        val mirror = Release("0.9.2", "b".repeat(64), true, last - 1000, last)
+        assertEquals(mirror, Release.decode(mirror.encode()))
+        assertTrue(mirror.freshMirror(last + 1))
+        assertFalse(mirror.freshMirror(last + 3_600_001))
+        assertFalse(mirror.copy(mirrorCheckedAt = 0).freshMirror(last))
     }
 
     @Test fun cachedReleaseOnlyMarksKnownOlderTargetsWithInstallers() {

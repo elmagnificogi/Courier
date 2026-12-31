@@ -171,8 +171,14 @@ export function steerHoldReason(lane: Lane) {
   return `第 ${index + 1} 项追加结果未确认，队列已暂停。请核对原会话，已收到可移除该项，确定未收到可恢复排队。`;
 }
 
+// A desktop queue may be non-empty between two turns even when busy=false.
+export function requireClearQueue(view: View) {
+  if (view.agentQueueUnknown) throw new Error("正在核对原生队列，请稍后重试或加入排队。");
+  if (view.agentQueue) throw new Error("原生队列还有待处理的消息，请加入排队。");
+}
+
 export function readyForNext(lane: Lane, view: View, previous?: Task) {
-  if (lane.heldSteer || view.agentQueue || view.busy || view.question || view.questionHidden || view.readOnly ||
+  if (lane.heldSteer || view.agentQueueUnknown || view.agentQueue || view.busy || view.question || view.questionHidden || view.readOnly ||
       view.target !== lane.target || view.session !== lane.session) return false;
   if (!lane.after && lane.revision) return lane.revision === view.revision;
   if (view.failed || view.stopped) return false;
@@ -202,6 +208,7 @@ export function queueReason(lane: Lane, previous?: Task, view?: View): string {
   if (view.readOnly) return "原会话当前只读";
   if (view.codexApproval) return "等待电脑上的 Codex 审批";
   if (view.question || view.questionHidden) return "等待回答提问";
+  if (view.agentQueueUnknown) return "等待核对 Codex 原生队列";
   if (view.agentQueue) return view.target.startsWith("codex:") ? "等待 Codex 队列处理完毕" : "等待 Cursor 队列处理完毕";
   if (view.busy) return "等待当前任务完成";
   return readyForNext(lane,view,previous) ? "" : "会话已变化，请核对后继续";

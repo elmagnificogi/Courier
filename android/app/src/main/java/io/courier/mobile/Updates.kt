@@ -1,10 +1,6 @@
 package io.courier.mobile
 
-import android.content.Intent
 import android.content.SharedPreferences
-import android.content.pm.PackageManager
-import android.net.Uri
-import android.provider.Settings
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -19,7 +15,6 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.core.content.FileProvider
 import kotlinx.coroutines.*
 import okhttp3.Call
 import okhttp3.OkHttpClient
@@ -29,32 +24,41 @@ import java.io.File
 import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
 
-internal data class Release(val version: String, val apkHash: String?, val desktop: Boolean) {
+internal data class Release(val version: String, val apkHash: String?, val desktop: Boolean,
+    val publishedAt: Long = 0, val mirrorCheckedAt: Long = 0) {
     fun phoneUpdate(installed: String) = apkHash != null && newer(version, installed)
     fun desktopUpdate(installed: String) = desktop && newer(version, installed)
 
-    fun encode() = obj("version" to version, "apkHash" to apkHash.orEmpty(), "desktop" to desktop).toString()
+    fun encode() = obj("version" to version, "apkHash" to apkHash.orEmpty(), "desktop" to desktop,
+        "publishedAt" to publishedAt, "mirrorCheckedAt" to mirrorCheckedAt).toString()
 
     companion object {
         fun decode(raw: String?): Release? = runCatching {
             val saved = JSONObject(raw ?: return null)
             val version = saved.getString("version")
             require(version.matches(stableVersion))
-            Release(version, saved.optString("apkHash").takeIf { it.isFingerprint() }, saved.getBoolean("desktop"))
+            Release(version, saved.optString("apkHash").takeIf { it.isFingerprint() }, saved.getBoolean("desktop"),
+                saved.optLong("publishedAt"), saved.optLong("mirrorCheckedAt"))
         }.getOrNull()
     }
 }
 
 private const val DAY_MS = 24L * 60 * 60 * 1000
 
-internal fun checkDue(last: Long, now: Long) = last <= 0 || now < last || now - last >= DAY_MS
+internal const val RELEASE_RETRY_MS = 15 * 60 * 1000L
+internal fun checkDue(last: Long, now: Long, failed: Boolean = false) =
+    last <= 0 || now < last || now - last >= (if (failed) RELEASE_RETRY_MS else DAY_MS)
+
+internal fun Release.freshMirror(now: Long) = mirrorCheckedAt > 0 && now - mirrorCheckedAt in 0..60 * 60 * 1000L
 
 // One process-wide request covers the phone and every paired computer.
 internal class ReleaseChecks(private val prefs: SharedPreferences, private val route: () -> RelayRoute? = { null }) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     var release by mutableStateOf(Release.decode(prefs.getString("latestRelease", null)))
         private set
-    var lastSuccess by mutableLongStateOf(prefs.getLong("lastReleaseSuccess", 0))
+    var cached by mutableStateOf(prefs.getBoolean("releaseCached", true))
+        private set
+    var lastSuccess by mutableLongStateOf(prefs.getLong("releaseVerifiedAt", 0))
         private set
     var checking by mutableStateOf(false)
         private set
@@ -63,27 +67,30 @@ internal class ReleaseChecks(private val prefs: SharedPreferences, private val r
 
     fun check(manual: Boolean = false) {
         val now = System.currentTimeMillis()
-        if (checking || !manual && !checkDue(prefs.getLong("lastReleaseCheck", 0), now)) return
-        // Record attempts too, so an unreachable GitHub does not trigger a
-        // request every time the phone wakes. Manual refresh always bypasses it.
-        prefs.edit().putLong("lastReleaseCheck", now).apply()
+        if (checking || !manual && !checkDue(prefs.getLong("releaseAttempt", 0), now, cached)) return
+        prefs.edit().putLong("releaseAttempt", now).putBoolean("releaseCached", true).apply()
         checking = true
         problem = ""
         scope.launch {
             try {
-                val relay = route()
-                val cached = relay?.let { runCatching { it.releaseIndex() }.getOrNull() }
+                val mirror = route()?.let { runCatching { it.releaseIndex() }.getOrNull() }
+                    ?.takeUnless { release?.let { old -> newer(old.version, it.version) } == true }
                 coroutineContext.ensureActive()
-                val fresh = if (cached != null && !manual && release?.let { newer(it.version, cached.version) } != true)
-                    cached else try { latest() } catch (e: Exception) {
-                        coroutineContext.ensureActive()
-                        cached?.takeIf { release?.let { old -> newer(old.version, it.version) } != true } ?: throw e
-                    }
-                lastSuccess = System.currentTimeMillis()
-                prefs.edit().putString("latestRelease", fresh.encode()).putLong("lastReleaseSuccess", lastSuccess).apply()
+                val direct = if (!manual && mirror?.freshMirror(now) == true) null else
+                    runCatching { latest() }.getOrNull()
+                coroutineContext.ensureActive()
+                val fresh = direct ?: mirror ?: error("unavailable")
+                val verified = if (direct != null) System.currentTimeMillis() else fresh.mirrorCheckedAt
+                // A successful cache read is not a fresh GitHub lookup.
+                cached = direct == null && (manual || !fresh.freshMirror(now))
+                lastSuccess = verified
                 release = fresh
+                prefs.edit().putString("latestRelease", fresh.encode()).putLong("releaseVerifiedAt", verified)
+                    .putBoolean("releaseCached", cached).apply()
+                if (manual && cached) problem = "无法直连 GitHub，显示中转缓存。"
             } catch (e: Exception) {
                 coroutineContext.ensureActive()
+                cached = true
                 if (manual) problem = "暂时无法获取版本，请稍后重试。"
             } finally {
                 checking = false
@@ -96,9 +103,9 @@ internal class ReleaseChecks(private val prefs: SharedPreferences, private val r
 internal fun UpdateDot() {
     androidx.compose.material3.Badge(containerColor = androidx.compose.ui.graphics.Color(0xFFBD322A))
 }
-private const val repo = "elmagnificogi/Courier"
+internal const val repo = "elmagnificogi/Courier"
 private val stableVersion = Regex("""[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}""")
-private val http by lazy { OkHttpClient.Builder().callTimeout(120, TimeUnit.SECONDS).followSslRedirects(false).build() }
+internal val updateHttp by lazy { OkHttpClient.Builder().callTimeout(120, TimeUnit.SECONDS).followSslRedirects(false).build() }
 
 internal fun newer(version: String, installed: String): Boolean {
     val base = installed.substringBefore('-')
@@ -119,12 +126,14 @@ internal fun readRelease(json: JSONObject): Release {
         val digest = asset.optString("digest")
         return digest.removePrefix("sha256:").takeIf { digest.startsWith("sha256:") && it.isFingerprint() }
     }
-    return Release(version, hash("Courier-Android-v$version.apk"), hash("Courier-Desktop-v$version.zip") != null)
+    val published = runCatching { java.time.Instant.parse(json.optString("published_at")).toEpochMilli() }.getOrDefault(0L)
+    return Release(version, hash("Courier-Android-v$version.apk"), hash("Courier-Desktop-v$version.zip") != null,
+        published, json.optLong("courier_checked_at"))
 }
 
 private suspend fun latest() = withContext(Dispatchers.IO) {
     val req = Request.Builder().url("https://api.github.com/repos/$repo/releases/latest").build()
-    val call = http.newCall(req)
+    val call = updateHttp.newCall(req)
     call.timeout().timeout(15, TimeUnit.SECONDS)
     call.execute().use { response ->
         check(response.isSuccessful) { "获取版本失败，GitHub 返回 " + response.code }
@@ -141,20 +150,41 @@ internal suspend fun receiveUpdate(call: Call, partial: File, digest: MessageDig
         }
         try {
             call.execute().use { response ->
+                if (response.code == 416) partial.delete()
                 check(response.isSuccessful) { "下载失败，请稍后重试。" }
                 val body = checkNotNull(response.body)
-                val total = body.contentLength().takeIf { it > 0 }?.let { " / " + fileSizeLabel(it) }.orEmpty()
+                val offset = if (response.code == 206) {
+                    val bytes = partial.length()
+                    val range = Regex("bytes ([0-9]+)-([0-9]+)/([0-9]+)").matchEntire(response.header("Content-Range").orEmpty())
+                    check(bytes > 0 && range != null && range.groupValues[1].toLongOrNull() == bytes &&
+                        range.groupValues[3].toLong() in (bytes + 1)..MAX_APK &&
+                        range.groupValues[2].toLong() == range.groupValues[3].toLong() - 1) { "下载续传位置不匹配。" }
+                    partial.inputStream().use { old ->
+                        val block = ByteArray(65536)
+                        while (true) {
+                            ensureActive()
+                            val n = old.read(block)
+                            if (n < 0) break
+                            digest.update(block, 0, n)
+                        }
+                    }
+                    bytes
+                } else {
+                    check(response.code == 200)
+                    0L
+                }
+                val total = body.contentLength().takeIf { it > 0 }?.let { " / " + fileSizeLabel(offset + it) }.orEmpty()
                 val buffer = ByteArray(65536)
                 val input = body.byteStream()
-                var size = 0L
+                var size = offset
                 var last = 0L
-                partial.outputStream().use { out ->
+                java.io.FileOutputStream(partial, offset > 0).use { out ->
                     while (true) {
                         ensureActive()
                         val n = input.read(buffer)
                         if (n < 0) break
                         size += n
-                        check(size <= 150 * 1024 * 1024) { "安装包过大。" }
+                        check(size <= MAX_APK) { "安装包过大。" }
                         digest.update(buffer, 0, n)
                         out.write(buffer, 0, n)
                         val now = System.nanoTime() / 1_000_000
@@ -173,82 +203,14 @@ internal suspend fun receiveUpdate(call: Call, partial: File, digest: MessageDig
         } finally { abort.cancel() }
     }
 
-@Suppress("DEPRECATION")
-private suspend fun download(app: CourierApp, release: Release, progress: (String) -> Unit) = withContext(Dispatchers.IO) {
-    val version = release.version
-    val url = "https://github.com/$repo/releases/download/v$version/Courier-Android-v$version.apk"
-    val dir = File(app.cacheDir, "releases").apply { mkdirs() }
-    val file = File(dir, "Courier.apk")
-    val partial = File.createTempFile("incoming", ".apk", dir)
-    try {
-        val route = withContext(Dispatchers.Main.immediate) { app.updateRoute() }
-        val mirrored = if (route == null) false else try {
-            route.receiveApk(partial, checkNotNull(release.apkHash)) { label ->
-                withContext(Dispatchers.Main.immediate) { progress(label) }
-            }
-            true
-        } catch (_: Exception) {
-            ensureActive()
-            false
-        }
-        if (!mirrored) {
-            val digest = MessageDigest.getInstance("SHA-256")
-            val call = http.newCall(Request.Builder().url(url).build())
-            receiveUpdate(call, partial, digest) { label ->
-                withContext(Dispatchers.Main.immediate) { progress(label) }
-            }
-            check(digest.hexDigest() == release.apkHash) { "安装包校验失败。" }
-        }
-        withContext(Dispatchers.Main.immediate) { progress("正在校验安装包…") }
-        val pm = app.packageManager
-        val info = pm.getPackageArchiveInfo(partial.path, PackageManager.GET_SIGNATURES)
-        check(info != null && info.packageName == app.packageName && info.versionName == version &&
-            info.applicationInfo?.flags?.and(android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) == 0 &&
-            info.versionCode > BuildConfig.VERSION_CODE) { "安装包与当前版本不兼容。" }
-        val current = pm.getPackageInfo(app.packageName, PackageManager.GET_SIGNATURES).signatures
-        check(!current.isNullOrEmpty() && current.contentEquals(info.signatures)) {
-            "正式版与本机安装签名不同，已保留当前应用和配对。"
-        }
-        ensureActive()
-        check(partial.renameTo(file))
-        file
-    } finally { partial.delete() }
-}
-
 @Composable
 internal fun UpdateSettings(app: CourierApp, back: () -> Unit) {
-    val scope = rememberCoroutineScope()
     val context = LocalContext.current
-    var busy by remember { mutableStateOf("") }
-    var job by remember { mutableStateOf<Job?>(null) }
-    var problem by remember { mutableStateOf("") }
     val checks = app.updates
     val release = checks.release
-    var ready by remember(release) { mutableStateOf<File?>(null) }
-    fun install(release: Release) {
-        if (busy.isNotEmpty()) return
-        busy = if (ready == null) "正在连接更新源…" else "准备安装…"
-        problem = ""
-        job = scope.launch {
-            try {
-                val cached = ready
-                val file = if (cached != null && withContext(Dispatchers.IO) { cached.exists() }) cached
-                    else download(app, release) { busy = it }.also { ready = it }
-                if (!context.packageManager.canRequestPackageInstalls()) {
-                    context.startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-                        Uri.parse("package:" + context.packageName)))
-                    problem = "允许安装后，请再次点击安装。"
-                } else {
-                    val uri = FileProvider.getUriForFile(context, context.packageName + ".updates", file)
-                    context.startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(uri, "application/vnd.android.package-archive")
-                        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
-                }
-            } catch (e: Exception) {
-                coroutineContext.ensureActive()
-                problem = if (e is IllegalStateException) e.message.orEmpty() else "无法下载或读取安装包，请稍后再试。"
-            } finally { busy = ""; job = null }
-        }
-    }
+    val download = app.apk
+    val busy = download.progress
+    LaunchedEffect(release?.apkHash) { download.restore(release) }
     Column(Modifier.fillMaxSize()) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             IconButton(back) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "返回") }
@@ -261,12 +223,15 @@ internal fun UpdateSettings(app: CourierApp, back: () -> Unit) {
                     verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         Text(release?.let { "正式版 " + it.version } ?: "尚未获取正式版", fontWeight = FontWeight.SemiBold)
-                        if (release != null) Label(if (checks.lastSuccess > 0) "上次检查 " + messageTime(checks.lastSuccess)
-                            else "上次保存的版本")
+                        if (release != null) {
+                            if (release.publishedAt > 0) Label("发布 " + messageTime(release.publishedAt))
+                            if (release.mirrorCheckedAt > 0) Label("中转同步 " + messageTime(release.mirrorCheckedAt))
+                            else if (checks.lastSuccess > 0) Label("上次核实 " + messageTime(checks.lastSuccess))
+                            if (checks.cached) Label("缓存版本，尚未确认最新", rust)
+                        }
                         if (checks.problem.isNotBlank()) Label(checks.problem, rust)
                     }
                     TextButton({
-                        problem = ""
                         checks.check(manual = true)
                     }, enabled = busy.isEmpty() && !checks.checking) {
                         Text(if (checks.checking) "检查中…" else "检查更新")
@@ -283,17 +248,26 @@ internal fun UpdateSettings(app: CourierApp, back: () -> Unit) {
                     when {
                         busy.isNotEmpty() -> Row(verticalAlignment = Alignment.CenterVertically) {
                             Label(busy, modifier = Modifier.weight(1f))
-                            TextButton({ job?.cancel() }) { Text("取消") }
+                            TextButton({ download.pause() }) { Text("暂停") }
+                            TextButton({ download.cancel() }) { Text("取消") }
                         }
                         release == null -> Unit
-                        release.phoneUpdate(BuildConfig.VERSION_NAME) -> TextButton(
-                            { install(release) }, enabled = !checks.checking
-                        ) { Text(if (ready == null) "下载 " + release.version else "安装更新") }
+                        release.phoneUpdate(BuildConfig.VERSION_NAME) -> Row {
+                            val ready = download.ready == release.apkHash
+                            val paused = download.paused == release.apkHash
+                            TextButton({
+                                if (ready) download.install(context, release) else download.start(release)
+                            }, enabled = !checks.checking) {
+                                Text(when { ready -> "安装更新"; paused -> "继续下载"; else -> "下载 " + release.version })
+                            }
+                            if (paused) TextButton({ download.cancel() }) { Text("取消") }
+                        }
                         newer(release.version, BuildConfig.VERSION_NAME) -> Label("此版本没有可校验的 APK。")
                         newer(BuildConfig.VERSION_NAME, release.version) -> Label("已安装版本高于上次查到的正式版")
-                        else -> Label("已是最新版本")
+                        !checks.cached -> Label("已是最新版本")
+                        else -> Unit
                     }
-                    if (problem.isNotBlank()) Label(problem, rust)
+                    if (download.problem.isNotBlank()) Label(download.problem, rust)
                 }
             }
             SettingsGroup("电脑端") {
@@ -310,6 +284,13 @@ internal fun UpdateSettings(app: CourierApp, back: () -> Unit) {
     }
 }
 
+internal val Pc.desktopVersionLabel: String
+    get() = when {
+        version.isBlank() -> if (online) "电脑端未上报版本" else "尚未获取版本"
+        !online -> "上次连接 $version"
+        else -> "已安装 $version"
+    }
+
 @Composable
 private fun ComputerVersion(app: CourierApp, pc: Pc, release: Release?) {
     val upgrade = release?.desktopUpdate(pc.version) == true
@@ -320,12 +301,8 @@ private fun ComputerVersion(app: CourierApp, pc: Pc, release: Release?) {
             Text(pc.endpoint.name, Modifier.weight(1f), fontWeight = FontWeight.Medium)
             Label(if (pc.online) "在线" else "离线", if (pc.online) pine else muted)
         }
-        Label(when {
-            pc.version.isBlank() -> if (pc.online) "电脑端未上报版本" else "尚未获取版本"
-            !pc.online -> "上次连接 " + pc.version
-            else -> "已安装 " + pc.version
-        } + if (upgrade) "  ·  可更新至 " + release?.version else "")
-        if (pc.maintenance.isNotBlank()) Label(pc.maintenance, pine)
+        Label(pc.desktopVersionLabel + if (upgrade) "  ·  可更新至 " + release?.version else "")
+        if (pc.maintenanceAction != "restart") MaintenanceStatus(pc)
         if (upgrade && pc.online && !pc.scheduled && "upgrade" !in pc.features) {
             Label("请在电脑端手动更新或启用远程升级。")
         }

@@ -13,7 +13,7 @@ import javax.net.SocketFactory
 internal fun String.bytesFromHex() = chunked(2).map { it.toInt(16).toByte() }.toByteArray()
 
 fun RelayRoute.proof(nonce: ByteArray, role: Char = 'C'): ByteArray {
-    require(role == 'C' || role == 'M' || role == 'U')
+    require(role == 'C' || role == 'M' || role == 'U' || role == 'P')
     require(nonce.size == 32)
     val header = byteArrayOf(role.code.toByte()) + route.bytesFromHex()
     val mac = Mac.getInstance("HmacSHA256")

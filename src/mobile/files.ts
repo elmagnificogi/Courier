@@ -13,7 +13,7 @@ export const fileCommand = z.object({
   type: z.literal("file"), id: z.string().uuid(),
   detail: z.boolean().optional(),
   search: z.string().max(140).optional(),
-  op: z.enum(["preview", "list", "upload", "download", "cancel", "diff"]),
+  op: z.enum(["preview", "list", "upload", "download", "cancel", "hold", "diff"]),
   transfer: z.string().uuid().optional(), checksum: z.string().regex(/^[0-9a-f]{64}$/).optional(),
   name: z.string().max(160).optional(), key: z.string().max(64).optional(),
   offset: z.number().int().min(0).max(limit).default(0),
@@ -106,7 +106,14 @@ export class MobileFiles {
     if (!this.working) await this.reset();
   }
 
+  hold(ms: number) {
+    if (!this.transfer || this.working || this.closed) throw new Error("续传已过期，请重新传输。");
+    clearTimeout(this.idle);
+    this.idle = setTimeout(() => void this.reset(), ms).unref();
+  }
+
   async handle(m: FileMessage) {
+    if (m.op === "hold") throw new Error("无效的文件操作。");
     if (this.closed || this.working) throw new Error("文件通道正在使用。");
     this.working = true;
     clearTimeout(this.idle);
@@ -207,30 +214,48 @@ export async function taskFiles(dir: string, text: string, since: number) {
 // A lost ACK may be retried with a new request id, including the final rename.
 type Block = Awaited<ReturnType<MobileFiles["handle"]>>;
 interface ResumeSlot {
-  channel: MobileFiles; owner: string; touched: number;
+  channel: MobileFiles; owner: string; expires: number; held?: boolean;
   pending?: { digest: string; result: Promise<Block> };
   last?: { digest: string; result: Block };
 }
 export class FileTransfers {
   private slots = new Map<string, ResumeSlot>();
   private readonly ttl = 300000;
-  constructor(private readonly dir: string) {}
+  private readonly pauseTTL = 30*60000;
+  constructor(private readonly dir: string, private readonly now = Date.now,
+    private readonly connected: (pin:string)=>boolean = ()=>false) {}
   private drop(id: string) {
     const slot = this.slots.get(id);
     this.slots.delete(id);
     if (slot) void slot.channel.close();
   }
   expire(authorized: (pin: string) => boolean) {
-    for (const [id,s] of this.slots) if (!authorized(s.owner) || !s.pending && Date.now()-s.touched > this.ttl) this.drop(id);
+    for (const [id,s] of this.slots) if (!authorized(s.owner) || !s.pending && this.now() >= s.expires) this.drop(id);
   }
   close() { for (const id of this.slots.keys()) this.drop(id); }
-  get busy() { return [...this.slots.values()].some(s=>s.pending || !s.last?.result.done); }
+  // Keep the resumable bytes for a disconnected owner, but a dormant
+  // paused slot alone must not prevent maintenance. A live write always wins.
+  get busy() {
+    return [...this.slots.values()].some(s=>s.pending || !s.last?.result.done && (!s.held || this.connected(s.owner)));
+  }
   async handle(owner: string, message: FileMessage) {
     const {transfer,op} = message;
-    if (!transfer || !["upload","download","cancel"].includes(op)) throw new Error("无效的文件操作。");
+    if (!transfer || !["upload","download","cancel","hold"].includes(op)) throw new Error("无效的文件操作。");
     const key = JSON.stringify([owner,transfer]);
     if (op === "cancel") { this.drop(key); return {done:true}; }
     let slot = this.slots.get(key);
+    if (slot && !slot.pending && this.now() >= slot.expires) {
+      this.drop(key);
+      slot=undefined;
+    }
+    if (op === "hold") {
+      if (!slot?.last || slot.pending || slot.last.result.done) throw new Error("续传已过期，请重新传输。");
+      if (message.offset !== slot.last.result.offset) throw new Error("请核对文件传输进度。");
+      slot.channel.hold(this.pauseTTL+5000);
+      slot.held = true;
+      slot.expires = this.now()+this.pauseTTL;
+      return {offset:message.offset,held:true};
+    }
     if (!slot) {
       if (message.offset !== 0) throw new Error("续传已过期，请重新传输。");
       const own = [...this.slots].filter(([,s]) => s.owner === owner);
@@ -239,7 +264,7 @@ export class FileTransfers {
         if (!old) throw new Error("传输任务过多，请稍后再试。");
         this.drop(old[0]);
       }
-      slot = { channel:new MobileFiles(this.dir,this.ttl+5000), owner, touched:Date.now() };
+      slot = { channel:new MobileFiles(this.dir,this.ttl+5000), owner, expires:this.now()+this.ttl };
       this.slots.set(key,slot);
     }
     const request = {...message, id:transfer};
@@ -247,14 +272,15 @@ export class FileTransfers {
     if (slot.last?.digest === fingerprint) return slot.last.result;
     if (slot.pending?.digest === fingerprint) return slot.pending.result;
     if (slot.pending || slot.last?.result.done) throw new Error("请核对文件传输进度。");
+    slot.held = false;
     slot.pending = { digest:fingerprint, result:slot.channel.handle(request) };
     try {
       const result = await slot.pending.result;
       slot.last = {digest:fingerprint,result};
-      slot.touched = Date.now();
+      slot.expires = this.now()+this.ttl;
       return result;
     } catch (error) {
-      this.drop(key);
+      if (this.slots.get(key)===slot) this.drop(key);
       throw error;
     } finally { delete slot.pending; }
   }

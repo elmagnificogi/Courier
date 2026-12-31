@@ -53,6 +53,29 @@ class WorkspaceTest {
         assertEquals("local / src", load().projectLabel)
     }
 
+    @Test fun workbenchFindsAgentsButNeverMatchesByTitleAcrossProjects() {
+        val t = "cursor:uia-agents"
+        val chats = listOf(Session("keyA","SameTitle","work-alpha",false),
+            Session("keyB","SameTitle","work-beta",false),Session("live","SameTitle","window",false))
+        val connected = pc.copy(windows=listOf(Window(t,"cursor","demo",true)), synced=setOf(t),
+            features=setOf("sessionLookup","switchAck"), turns=mapOf(t to turn.copy(target=t)),
+            sessions=mapOf(t to chats))
+        assertEquals(listOf("keyA","keyB"), connected.searchDesk("sametitle").map { it.dest.session })
+        assertEquals("keyB", connected.searchDesk("beta").single().dest.lookupKey(connected))
+        assertTrue(connected.disconnected("offline").searchDesk("beta").isEmpty())
+    }
+
+    @Test fun nativeBacklogPreventsImmediateSendEvenDuringAnIdleFrame() {
+        for (t in listOf("codex:local","cursor:uia-ide","cursor:uia-agents","cursor:debug")) {
+            val view = turn.copy(target=t, agentQueue=AgentQueue(2,emptyList()))
+            val ready = pc.copy(windows=listOf(Window(t,t.substringBefore(":"),"test")), synced=setOf(t),
+                turns=mapOf(t to view), features=setOf("outbox"))
+            assertEquals(ComposerAction.Queue,ready.composerAction(view,true,null))
+            assertNull(ready.copy(features=emptySet()).composerAction(view,true,null))
+            assertEquals(ComposerAction.Send,ready.composerAction(view.copy(agentQueue=null),true,null))
+        }
+    }
+
     @Test fun searchKeepsHostAndSessionIdentityWithoutDuplicatingCurrentConversation() {
         val cursor = "cursor:uia-1"
         val first = pc.copy(windows = pc.windows + Window(cursor, "cursor", "cursor"),
@@ -92,6 +115,27 @@ class WorkspaceTest {
         assertNull(d.switchCommand(pc, ready.disconnected("离线")))
         assertNull(d.switchCommand(pc, ready.copy(lastOnline = 123)))
         assertNull(d.switchCommand(pc, ready.copy(turns = mapOf(target to turn.copy(session = "another")))))
+    }
+
+    @Test fun directSessionLookupRequiresLiveSupportedPcAndAnExactExistingChatKey() {
+        val live = pc.copy(features = setOf("sessionLookup","switchAck"))
+        val dest = Destination(pc.endpoint.pin,target,"old")
+        assertEquals("old",dest.switchCommand(live,live)!!.getString("key"))
+        assertNull(dest.lookupKey(pc))
+        assertNull(dest.lookupKey(live.disconnected("离线")))
+        assertNull(dest.switchCommand(live,live.copy(lastOnline=77)))
+        for (key in listOf("", "live", "project:new", "history:item")) assertNull(dest.copy(session=key).lookupKey(live))
+        val native = "cursor:uia-window"
+        val agents = live.copy(windows=listOf(Window(native,"cursor","test",true)),synced=setOf(native),
+            turns=mapOf(native to turn.copy(target=native)))
+        val exact = dest.copy(target=native,session="ref")
+        assertEquals("ref", exact.lookupKey(agents))
+        val ide = agents.copy(windows=listOf(Window(native,"cursor","test")))
+        assertNull(exact.lookupKey(ide))
+        val uuid="d7c681c6-0c9c-4a6c-ba03-cfc62188dac0"
+        assertEquals("history:$uuid",exact.copy(session=uuid).lookupKey(ide))
+        val legacy = pc.copy(sessions = mapOf(target to listOf(Session("old","title","",false))), staleSessions=setOf(target))
+        assertNull(dest.lookupKey(legacy))
     }
 
     @Test fun cursorHistoryStaysReadOnlyAndUnrelatedTabsAreNeverSelected() {

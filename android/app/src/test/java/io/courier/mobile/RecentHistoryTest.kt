@@ -18,6 +18,32 @@ class RecentHistoryTest {
         obj("source" to source, "session" to session, "target" to turn.target, "next" to "older",
             "rows" to JSONArray(rows.toList()))
 
+    @Test fun cursorRedrawDuringSendAndFinishDoesNotEvictTheReadingPage() = runBlocking {
+        val agent = turn.copy(target = "cursor:uia-test", tabKey = "live")
+        val id = agent.historyKey("pc")
+        var calls = 0
+        val cache = RecentHistory(scope, { 0 }) { _, _ ->
+            val data = when (++calls) {
+                1 -> page(row("one"), row("old"))
+                2 -> page()
+                3 -> page(row("two"))
+                else -> page(row("two"), row("one"), row("old"))
+            }
+            data.put("target", agent.target).put("source", "cursor").put("version", stamp).put("next", "")
+        }
+        val original = cache.latest("pc", agent, true)
+        val sending = agent.copy(turnId = "", prompt = "继续", text = "", busy = true)
+        val finished = sending.copy(turnId = "two", busy = false, text = "已加载")
+        for (view in listOf(sending, finished)) {
+            val reply = cache.latest("pc", view, true)
+            assertTrue(reply.degraded)
+            assertEquals(original.rows, reply.rows)
+            assertEquals(original.rows, cache.peek(id)!!.rows)
+        }
+        assertEquals(listOf("two", "one", "old"), cache.reread("pc", finished).rows.map { it.id })
+        assertEquals(4, calls)
+    }
+
     @Test fun revalidationUsesVersionAndRepairsEvenWhenTurnAndTimeAreUnchanged() = runBlocking {
         var calls = 0
         val cache = RecentHistory(scope, { 0 }) { _, msg ->
@@ -153,6 +179,21 @@ class RecentHistoryTest {
         assertThrows(IllegalStateException::class.java) { readHistoryPage(key, page(ref)) }
         assertThrows(IllegalStateException::class.java) { readHistoryPage(key, page(ref, source = "tasks"), one) }
         assertThrows(IllegalStateException::class.java) { readHistoryPage(key, page(ref, session = "wrong"), one) }
+    }
+
+    @Test fun higherPriorityHistorySurvivesEvictionAndReusesSerializedMessages() = runBlocking {
+        val cache = RecentHistory(scope, { 0 }, priority = { { _, session -> if (session == key.session) 128 else 0 } }) { k, _ ->
+            page(row("one"), session = k.session)
+        }
+        cache.latest("pc", turn, true)
+        repeat(12) { cache.latest("pc", turn.copy(session = "s$it"), true) }
+        assertNotNull(cache.peek(key))
+        assertNull(cache.peek(key.copy(session = "s0")))
+        val pc = Pc(Endpoint("10.0.0.1", 8790, key.pin, "Lab"))
+        val writer = SnapshotWriter()
+        val first = writer.build(pc, 8192, 1000, cache.snapshot("pc"))!!
+        val next = writer.build(pc, 8192, 1001, cache.snapshot("pc"))!!
+        assertSame(first.getValue("messages/0/0"), next.getValue("messages/0/0"))
     }
 
     @Test fun boundedPagesAndTemporaryFallback() = runBlocking {

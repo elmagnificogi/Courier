@@ -324,6 +324,7 @@ async function testLocalCodex() {
     call: async (method: string) => {
       calls.push(method);
       if (method === "thread/list") return { data: [thread] };
+      if (method === "thread/queue/list") return { data: [] };
       if (method === "thread/turns/list") return { data: [{ ...turn, status: "completed",
         items: [{ type: "agentMessage", text: "已完成" }] }] };
       if (method === "thread/start" || method === "thread/resume") return { thread };
@@ -504,11 +505,12 @@ async function testLocalCodex() {
   const previous = { id: "old", status: "completed", items: [
     { type: "userMessage", content: [{ type: "text", text: "again" }] }
   ] };
-  let lock = true;
+  let lock = true, queueReadable = false;
   let current: object[] = [previous];
   Object.assign(rpc, {
     call: async (method: string) => {
       if (method === "thread/turns/list") return { data: current };
+      if (method === "thread/queue/list" && queueReadable) return { data: [] };
       if (method === "thread/resume" && lock) throw new ActiveWriterError();
       throw new Error("unrelated failure");
     },
@@ -518,6 +520,9 @@ async function testLocalCodex() {
       submitted++;
     }
   });
+  await assert.rejects(local.send((await local.view(true)).revision,"again",{}),/核对原生队列/);
+  assert.equal(submitted,0);
+  queueReadable = true;
   const receipt = await local.send((await local.view(true)).revision, "again", {});
   assert.equal(receipt.metadata?.status, "queued");
   assert.equal(receipt.text, "任务已加入 Codex 队列，请勿重复发送。");
@@ -654,10 +659,11 @@ async function testProjectHandoff(root: string) {
   const writers: CodexRpc[] = [];
   const closed: CodexRpc[] = [];
   const starts: string[] = [];
-  let fail = false;
+  let fail = false, enqueueWhileResuming = false, backlog = false, startsOfTurn = 0;
   Object.assign(reader, {
     call: async (method: string) => {
       if (method === "thread/list") return { data: account };
+      if (method === "thread/queue/list") return { data: backlog ? [{id:"pending",input:[]}] : [] };
       if (method === "thread/turns/list") return { data: [] };
       throw new Error("reader tried to write: " + method);
     },
@@ -668,6 +674,8 @@ async function testProjectHandoff(root: string) {
         finishWriter: async () => { closed.push(writer); },
         call: async (method: string, p: { cwd: string }) => {
           if (method === "thread/start") starts.push(p.cwd);
+          if (method === "thread/resume" && enqueueWhileResuming) backlog = true;
+          if (method === "turn/start") startsOfTurn++;
           if (method === "thread/start" || method === "thread/resume") return { thread: { id: "created", cwd: two } };
           if (method !== "turn/start") throw new Error(method);
           if (fail) throw new Error("turn failed");
@@ -707,10 +715,15 @@ async function testProjectHandoff(root: string) {
   await assert.rejects(local.send(after.revision, "继续", {}), /turn failed/);
   assert.equal(closed.length, 2);
   assert.notEqual(closed[0], closed[1]);
+  enqueueWhileResuming = true;
+  await assert.rejects(local.send((await local.view(true)).revision, "插队", {}), /原生队列/);
+  assert.equal(startsOfTurn,2,"queue appeared during resume, no third turn may start");
+  assert.equal(closed.length,3);
+  backlog = false;
   await local.switch((await local.view()).revision, b);
   account.splice(1, 1);
   await assert.rejects(local.send((await local.view()).revision, "项目已移除", {}), /项目已失效/);
-  assert.equal(writers.length, 2);
+  assert.equal(writers.length, 3);
   console.log("mobile: isolated writers, scoped new chats, stale project and draft guards passed");
 }
 
@@ -926,9 +939,10 @@ async function test() {
   const withoutCert = new WebSocket(url, tls);
   try {
     assert.equal((await once(withoutCert, "close"))[0], 4003);
-    const connect = (since = 0) => {
-      const socket = new WebSocket(url + "?since=" + since, { ...tls, key: phone.private, cert: phone.cert });
+    const connect = (since = 0, client = phone) => {
+      const socket = new WebSocket(url + "?since=" + since, { ...tls, key: client.private, cert: client.cert });
       const events: Array<{ type: string; text?: string; code?: string; replay?: boolean; task?: Task; seq?: number;
+        scheduled?: boolean; canCancelMaintenance?: boolean; maintenanceAction?: string; maintenanceWait?: string;
         id?: string; accepted?: boolean; data?: string; done?: boolean; path?: string; offset?: number;
         diff?: string; files?: {key:string}[]; rows?: {prompt:string; stamp?:string; reuse?:string}[]; features?: string[] }> = [];
       socket.on("message", data => events.push(JSON.parse(data.toString())));
@@ -973,20 +987,42 @@ async function test() {
     first.send({ type: "maintenance", action: "upgrade", id: upgradeId, confirm: true, version: "0.9.0" });
     assert.equal((await first.get("maintenanceResult")).id, upgradeId);
     assert.deepEqual(maintenance, ["0.9.0"]);
+    const guest = connect(0, await generate([{name:"commonName",value:"guest"}],{algorithm:"sha256"}));
+    await guest.get("unpaired");
+    const guestToken=db.issue();
+    guest.send({type:"pair",token:guestToken,label:"guest"});
+    const guestCode=(await guest.get("pending")).code!;
+    const guestPin=db.pending(guestToken)!.pin;
+    assert.equal(db.approve(guestToken,guestCode),true);
+    await guest.get("ready");
     first.send({ type:"maintenance", action:"restart", id:randomUUID(), confirm:true, idle:true });
     assert.match((await first.get("maintenanceResult")).text ?? "", /空闲/);
+    const observed=await guest.get("maintenanceState");
+    assert.equal(observed.maintenanceAction,"restart");
+    assert.equal(observed.canCancelMaintenance,false);
+    let owner=await first.get("maintenanceState");
+    while (!owner.scheduled) owner=await first.get("maintenanceState");
+    assert.equal(owner.canCancelMaintenance,true);
+    guest.send({type:"maintenance",action:"cancel",id:randomUUID(),confirm:true});
+    assert.match((await guest.get("error")).text!,/没有本机可取消/);
+    guest.socket.close();
+    db.revoke(guestPin);
     first.send({ type:"maintenance", action:"cancel", id:randomUUID(), confirm:true });
     assert.match((await first.get("maintenanceResult")).text ?? "", /已取消/);
     assert.deepEqual(maintenance, ["0.9.0"]);
     view.busy = true;
+    view.question = "test";
     first.send({ type:"maintenance", action:"upgrade", version:"0.9.1", id:randomUUID(), confirm:true, idle:true });
     assert.match((await first.get("maintenanceResult")).text ?? "", /空闲/);
     // Two full polling periods while busy must not start maintenance.
     await delay(4200);
     assert.deepEqual(maintenance, ["0.9.0"]);
-    view.busy = false;
+    assert.equal(server.busyReason(),"等待回答提问");
+    // A pending question blocks maintenance, a passive IDE turn does not.
+    view.question = "";
     for (let i = 0; i < 60 && maintenance.length === 1; ++i) await delay(100);
     assert.deepEqual(maintenance, ["0.9.0", "0.9.1"]);
+    view.busy = false;
     for (const client of ["cursor","codex"]) {
       const message={type:"launch",id:randomUUID(),ide:client};
       first.send(message);

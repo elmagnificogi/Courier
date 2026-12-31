@@ -7,6 +7,241 @@ import org.json.JSONObject
 class ProtocolTest {
     private val pin = "a".repeat(64)
     private val endpoint = Endpoint("10.1.2.3", 8790, pin, "work")
+    @Test fun sidebarRetainsCacheUntilMatchingFinalPageAndIgnoresLateReplies() {
+        val t = "cursor:uia-window"
+        fun list(key: String, partial: Boolean, request: String) = obj("type" to "sessions", "target" to t,
+            "partial" to partial, "request" to request, "rows" to org.json.JSONArray().put(
+                obj("key" to key, "title" to key, "project" to "project", "selected" to false)))
+        val saved = Pc(endpoint).update(list("cached", false, "")).copy(sessionRequests = mapOf(t to "new"))
+        val loading = saved.update(list("first", true, "new"))
+        assertEquals(listOf("first","cached"), loading.sessions[t]!!.map { it.key })
+        assertTrue(t in loading.sessionRequests)
+        assertEquals(loading, loading.update(list("late", false, "old")))
+        val complete = loading.update(list("only", false, "new"))
+        assertEquals("only", complete.sessions[t]!!.single().key)
+        assertTrue(complete.sessionRequests.isEmpty())
+        assertEquals(complete, complete.update(list("stale", true, "new")))
+        val error = loading.update(obj("type" to "sessionError", "target" to t, "request" to "new"))
+        assertTrue(t in error.sessionErrors && t !in error.sessionRequests)
+        assertEquals(loading.sessions, error.sessions)
+    }
+
+    @Test fun progressExtendsOnlyTheMatchingListInactivityDeadline() {
+        var time = 0L
+        val advancing = SessionTimeout { time }
+        val stalled = SessionTimeout { time }
+        repeat(5) {
+            time += 25_000
+            assertEquals(5_000L, advancing.remaining())
+            advancing.progress()
+        }
+        assertEquals(0L, stalled.remaining())
+        time += 29_999
+        assertEquals(1L, advancing.remaining())
+        time++
+        assertEquals(0L, advancing.remaining())
+    }
+
+    @Test fun sessionRequestsRejectOldSearchesAndApplyOnlyOrderedPagesAndMatchingDeltas() {
+        val target = "cursor:uia-app"
+        val current = Pc(endpoint, features = setOf("sessionVersions","sessionDelta"), sessionRequests = mapOf(target to "a"),
+            sessions = mapOf(target to listOf(Session("old","old","P",true))))
+        fun row(key: String) = obj("key" to key, "title" to key, "selected" to false, "project" to "P")
+        fun packet(request: String, key: String) = obj("type" to "sessions","target" to target,"request" to request,
+            "rows" to org.json.JSONArray().put(row(key)))
+        assertSame(current,current.update(packet("", "stale")))
+        val first = current.update(packet("a","first").put("offset",0).put("partial",true))
+        assertEquals(listOf("first","old"), first.sessions[target]!!.map { it.key })
+        assertTrue(target in first.update(packet("a","late").put("offset",2)).sessionErrors)
+        val full = first.update(packet("a","last").put("offset",1).put("version",pin))
+        assertEquals(listOf("first","last"), full.sessions[target]!!.map { it.key })
+        val query = full.sessionQuery(target,"b",false)
+        assertTrue(query.getBoolean("delta"))
+        assertEquals(pin,query.getString("known"))
+        assertFalse(full.sessionQuery(target,"manual",true).has("known"))
+        val fetching = full.copy(sessionRequests = mapOf(target to "b"))
+        assertSame(fetching,fetching.update(packet("a","old")))
+        val delta = packet("b","new").put("base",pin).put("version","b".repeat(64))
+            .put("removed",org.json.JSONArray().put("first")).put("selected",org.json.JSONArray().put("last"))
+            .put("order",org.json.JSONArray().put("new").put("last"))
+        val merged = fetching.update(delta)
+        assertEquals(listOf("new","last"), merged.sessions[target]!!.map { it.key })
+        assertEquals("last",merged.sessions[target]!!.single { it.selected }.key)
+        assertSame(merged,merged.update(packet("","late")))
+        val bad = fetching.update(delta.put("base","c".repeat(64)))
+        assertEquals(full.sessions,bad.sessions)
+        assertTrue(target in bad.sessionErrors && target !in bad.sessionVersions)
+    }
+
+    @Test fun offlineCacheUsesVerifiedListThroughStreamWritesAndInterruptedRefresh() {
+        val t = "cursor:uia-agent"
+        val pc = Pc(endpoint, windows = listOf(Window(t,"cursor","Agents")),
+            sessionRequests = mapOf(t to "a"), sessions = mapOf(t to listOf(Session("old","cached","P",true))),
+            sessionVersions = mapOf(t to pin), sessionSavedAt = mapOf(t to System.currentTimeMillis() - 15000))
+        fun packet(key: String, offset: Int) = obj("type" to "sessions", "target" to t, "request" to "a",
+            "offset" to offset, "rows" to org.json.JSONArray().put(
+                obj("key" to key, "project" to "P", "title" to key, "selected" to false)))
+        fun restore(state: Pc): Pc {
+            val now = System.currentTimeMillis()
+            return SnapshotCodec.decode(Pc(endpoint), SnapshotCodec.encode(state, 4096, now)!!, now, 1)
+        }
+        val loading = pc.update(packet("first", 0).put("partial", true))
+        assertEquals("first", loading.sessions.getValue(t).first().key)
+        for (state in listOf(loading, loading.sessionFailure(t), loading.disconnected("离线"),
+            loading.update(packet("second",1).put("incomplete",true)))) {
+            val saved = restore(state)
+            assertEquals(pc.sessions, saved.sessions)
+            assertEquals(pc.sessionVersions, saved.sessionVersions)
+            assertEquals(pc.sessionSavedAt, saved.sessionSavedAt)
+        }
+        val complete = loading.update(packet("last", 1).put("version", "b".repeat(64)))
+        assertTrue(complete.stableLists.isEmpty())
+        val saved = restore(complete)
+        assertEquals(listOf("first", "last"), saved.sessions.getValue(t).map { it.key })
+        assertEquals("b".repeat(64), saved.sessionVersions[t])
+    }
+
+    @Test fun limitedCacheKeepsSelectedAndPriorityRowsInOriginalOrder() {
+        val t = "cursor:uia-agent"
+        val sessions = List(750) { Session("s$it", "title $it", "P", it == 745) }
+        val pc = Pc(endpoint, windows = listOf(Window(t, "cursor", "Agents")),
+            sessions = mapOf(t to sessions), sessionVersions = mapOf(t to pin), sessionSavedAt = mapOf(t to 500L))
+        val priority = CachePriority(pin, null, listOf(Destination(pin, t, "s748").tag),
+            mapOf(draftKey(pin, t, "s746") to PINNED, draftKey(pin, t, "history:s747") to FAVORITE),
+            setOf(t to "s749"))
+        val writer = SnapshotWriter()
+        fun write(rank: SessionRank) = writer.build(pc, 4096, 1000, rank = rank)!!
+        val records = write(priority)
+        val same = write(priority.copy())
+        assertSame(records.getValue("sessions/0"), same.getValue("sessions/0"))
+        val changed = write(priority.copy(active = setOf(t to "s600")))
+        assertNotSame(same.getValue("sessions/0"), changed.getValue("sessions/0"))
+        val saved = SnapshotCodec.decode(Pc(endpoint), CacheRows.join(records.mapValues { it.value.bytes }), 1000, 1)
+        assertEquals(sessions.takeLast(5), saved.sessions.getValue(t).takeLast(5))
+        assertFalse(t in saved.sessionVersions)
+    }
+
+    @Test fun streamingUpdatesReuseUnchangedRowsAndRestoreNewText() {
+        val t = "codex:local"
+        val turn = Turn(t, "Codex", "chat", pin, "go", "one", true, true, "", emptyList(), false)
+        val task = Task("id", t, "other", "chat", "hello", "done", "done", 1)
+        val pc = Pc(endpoint, windows = listOf(Window(t,"codex","Codex")), tasks = listOf(task),
+            turns = mapOf(t to turn), sessions = mapOf(t to listOf(Session("chat","title","P",true))),
+            sessionSavedAt = mapOf(t to 5L))
+        val writer = SnapshotWriter()
+        val first = writer.build(pc, 8192, 100)!!
+        val second = writer.build(pc.copy(turns = mapOf(t to turn.copy(text = "two"))), 8192, 101)!!
+        for (slot in listOf("windows/0", "tasks/0", "sessions/0"))
+            assertSame(first.getValue(slot), second.getValue(slot))
+        assertNotSame(first.getValue("turns/0"), second.getValue("turns/0"))
+        val raw = CacheRows.join(second.mapValues { it.value.bytes })
+        assertEquals("two", SnapshotCodec.decode(Pc(endpoint), raw, 102, 1).turns.getValue(t).text)
+    }
+
+    @Test fun encryptedSnapshotKeepsWindowListsWithoutGrantingLiveAccessOrUsingPartialVersions() {
+        val target = "codex:local"
+        val rows = List(750) { Session("chat$it","title $it","p",it == 1,"project:p","demo") }
+        val pc = Pc(endpoint,online = true, windows = listOf(Window(target,"codex","Codex")),
+            sessions = mapOf(target to rows), sessionVersions = mapOf(target to pin),sessionSavedAt = mapOf(target to 5L))
+        fun restore(size:Int, at:Long): Pc {
+            val bytes = SnapshotCodec.encode(pc,size,1000)!!
+            assertTrue(bytes.size <= size)
+            val records = CacheRows.split(bytes)
+            assertTrue(records.containsKey("sessions/0"))
+            return SnapshotCodec.decode(Pc(endpoint),CacheRows.join(records),at,1)
+        }
+        val restored = restore(1_000_000,1010)
+        assertEquals(pc.sessions,restored.sessions)
+        assertEquals(pc.sessionVersions,restored.sessionVersions)
+        assertFalse(restored.live(target))
+        assertTrue(target in restored.staleSessions)
+        val limited = restore(4096,1010)
+        assertTrue(limited.sessions[target]!!.size in 1..749)
+        assertFalse(target in limited.sessionVersions)
+        assertTrue(restore(4096,86_400_100).sessions.isEmpty())
+    }
+
+    @Test fun maintenanceCancellationBelongsToOneDeviceAndAction() {
+        val state = obj("type" to "maintenanceState", "scheduled" to true, "text" to "空闲后更新至 1.0.0",
+            "maintenanceAction" to "upgrade", "canCancelMaintenance" to false, "maintenanceWait" to "文件传输中")
+        val other = Pc(endpoint, online = true).update(state)
+        assertEquals("文件传输中", other.maintenanceWait)
+        assertNull(other.maintenanceFor(MaintenanceAction.Upgrade))
+        val owner = other.update(state.put("canCancelMaintenance", true))
+        assertEquals(MaintenanceAction.Cancel, owner.maintenanceFor(MaintenanceAction.Upgrade))
+        assertNull(owner.maintenanceFor(MaintenanceAction.Restart))
+        assertNull(owner.disconnected("离线").maintenanceFor(MaintenanceAction.Upgrade))
+        val old = owner.update(obj("type" to "maintenanceState", "scheduled" to true, "text" to "空闲后重启服务"))
+        assertEquals(MaintenanceAction.Cancel, old.maintenanceFor(MaintenanceAction.Restart))
+        assertNull(old.maintenanceFor(MaintenanceAction.Upgrade))
+    }
+
+    @Test fun reconnectKeepsSessionRowsUntilVerifiedOrWindowRemoved() {
+        val target = "cursor:uia-1"
+        val cached = listOf(Session("saved", "同名", "old", true))
+        val connected = Pc(endpoint, online = true, windows = listOf(Window(target,"cursor","one",true)),
+            sessions = mapOf(target to cached), sessionVersions = mapOf(target to pin),
+            sessionRequests = mapOf(target to "old"))
+        val offline = connected.disconnected("离线")
+        assertEquals(cached, offline.sessions[target])
+        assertTrue(offline.sessionRequests.isEmpty())
+        assertTrue(target in offline.staleSessions)
+        assertTrue(connected.disconnected("撤销", discard = true).sessions.isEmpty())
+        val ready = offline.update(obj("type" to "ready", "v" to 1, "pin" to pin, "name" to "work"))
+            .update(obj("type" to "windows", "windows" to org.json.JSONArray()))
+            .copy(sessionRequests = mapOf(target to "new"))
+        assertSame(cached, ready.sessions[target])
+        val same = obj("type" to "sessions", "target" to target, "request" to "new", "version" to pin, "unchanged" to true)
+        val verified = ready.update(same)
+        assertSame(cached, verified.sessions[target])
+        assertFalse(target in verified.staleSessions)
+        assertTrue(verified.sessionRequests.isEmpty())
+        assertTrue(target in ready.update(same.put("version","b".repeat(64))).sessionErrors)
+        val incomplete = ready.update(obj("type" to "sessions", "target" to target, "request" to "new",
+            "incomplete" to true, "rows" to org.json.JSONArray().put(
+                obj("key" to "other", "title" to "同名", "project" to "new", "selected" to true))))
+        assertEquals(listOf("other","saved"), incomplete.sessions[target]!!.map { it.key })
+        assertEquals(listOf("other"), incomplete.sessions[target]!!.filter { it.selected }.map { it.key })
+        assertTrue(target in incomplete.sessionErrors && incomplete.sessionRequests.isEmpty())
+        assertFalse(target in incomplete.sessionVersions)
+        assertTrue(incomplete.update(obj("type" to "windows", "windows" to org.json.JSONArray())).sessions.isEmpty())
+        assertTrue(verified.update(obj("type" to "windows", "windows" to org.json.JSONArray().put(
+            obj("target" to target, "ide" to "cursor", "title" to "ide", "agentWindow" to false)))).sessions.isEmpty())
+    }
+
+    @Test fun unknownCodexQueueKeepsOnlyTheLastMatchingPreview() {
+        val target = "codex:local"
+        val frame = obj("target" to target, "session" to "a", "revision" to pin, "title" to "chat",
+            "prompt" to "", "text" to "", "busy" to false, "stop" to false, "submit" to false,
+            "question" to "", "choices" to org.json.JSONArray(), "agentQueue" to
+                obj("count" to 1, "items" to org.json.JSONArray().put("已排队")))
+        val update = obj("type" to "view", "view" to frame)
+        val pc = Pc(endpoint, online = true, windows = listOf(Window(target,"codex","work")),
+            features = setOf("outbox")).update(update)
+        frame.put("agentQueueUnknown",true)
+        frame.put("agentQueue",obj("count" to 1,"items" to org.json.JSONArray().put("同数量新内容")))
+        assertEquals(listOf("同数量新内容"), pc.update(update).turns[target]!!.agentQueue?.items)
+        val smaller = pc.update(update).copy(turns = mapOf(target to pc.turns[target]!!.copy(
+            agentQueue = AgentQueue(2, listOf("旧一", "旧二")))))
+        assertEquals(listOf("同数量新内容"), smaller.update(update).turns[target]!!.agentQueue?.items)
+        frame.remove("agentQueue")
+        val paused = pc.update(update)
+        val pending = paused.queueGroups().single().turn!!
+        assertTrue(pending.agentQueueUnknown)
+        assertEquals(listOf("已排队"), pending.agentQueue?.items)
+        assertEquals(ComposerAction.Queue, paused.composerAction(pending,true,null))
+        assertTrue(paused.disconnected("离线").queueGroups().isEmpty())
+        frame.put("session","b")
+        val other = paused.update(update).queueGroups().single().turn!!
+        assertTrue(other.agentQueueUnknown)
+        assertNull(other.agentQueue)
+        frame.put("session","a").put("agentQueueUnknown",false)
+        val clear = paused.update(update)
+        assertTrue(clear.queueGroups().isEmpty())
+        assertEquals(ComposerAction.Send, clear.composerAction(clear.turns[target],true,null))
+        assertFalse(Turn.read(frame.put("agentQueueUnknown",true).put("readOnly",true)).agentQueueUnknown)
+    }
+
     @Test fun nativeQueueIsLiveReadOnlyAndScopedToTheSelectedAgentsChat() {
         val target = "cursor:uia-agents"
         val q = obj("count" to 2, "items" to org.json.JSONArray(listOf("重复", "重复")))

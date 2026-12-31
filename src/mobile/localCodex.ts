@@ -14,6 +14,7 @@ import { sha, type MobileStore, type Task } from "./store";
 import { activityLabel, type StepDetails } from "./steps";
 import { legacyAnswers } from "./codexHistory";
 import { CodexQueues } from "./codexQueue";
+import { requireClearQueue } from "./outbox";
 import { SharedCodex } from "./sharedCodex";
 import { phoneReview, type ReviewDetails } from "./cursorPending";
 import { awaitingReply, missingReply, replyGraceMs, resultStatus } from "../tasks/TaskFlow";
@@ -357,6 +358,7 @@ export class LocalCodex {
   private readVersion = 0;
   onView?: (view: View) => void;
   constructor(readonly rpc: CodexRpc, private readonly store?: MobileStore, private readonly delivery?: QuestionDelivery) {
+    if (store) rpc.queues.bind(store);
     this.forms = new CodexQuestions(store, delivery);
   }
 
@@ -400,7 +402,7 @@ export class LocalCodex {
     return this.forms.decorate(view, this.turnId, openQuestions(this.liveItems));
   }
 
-  async sessions(): Promise<Session[]> {
+  private async listThreads(until?: string) {
     const found = new Map<string, Thread>();
     const seen = new Set<string>();
     let cursor: string | undefined;
@@ -409,10 +411,40 @@ export class LocalCodex {
         currentAccountOnly: true, limit: 100, sortKey: "updated_at", archived: false, ...(cursor ? {cursor} : {})
       });
       for (const thread of page.data) if (!found.has(thread.id)) found.set(thread.id, thread);
+      if (until && found.has(until)) break;
       cursor = page.nextCursor || undefined;
       if (cursor && seen.has(cursor)) throw new Error("Codex 会话分页游标重复，请刷新。");
       if (cursor) seen.add(cursor);
     } while (cursor);
+    return found;
+  }
+
+  // Only trust keys enumerated for this account. Stop at the matching page
+  // without replacing a complete picker with a partial set of threads.
+  async locateSession(key: string, restoring = false) {
+    if (key.startsWith("project:")) {
+      if (restoring || ![...this.projects.values()].some(p => p.key === key)) await this.sessions();
+      return;
+    }
+    if (!restoring && this.threads.has(key)) return;
+    const found = await this.listThreads(key);
+    if (restoring) this.threads = found;
+    else for (const [id, thread] of found) this.threads.set(id, thread);
+    this.projects = projectsOf([...this.threads.values()]);
+  }
+
+  private picker?: {at:number; rows:Session[]};
+  async pickerSessions(refresh:boolean) {
+    if (!refresh && this.picker && Date.now()-this.picker.at<3000)
+      return this.picker.rows.map(row=>({...row,selected:row.key===this.selected?.id}));
+    const rows=await this.sessions();
+    this.picker={at:Date.now(),rows};
+    return rows;
+  }
+
+  async sessions(): Promise<Session[]> {
+    delete this.picker;
+    const found = await this.listThreads();
     const data = [...found.values()];
     this.threads = found;
     this.projects = projectsOf(data);
@@ -456,7 +488,9 @@ export class LocalCodex {
 
   async desktopQueue(view: View, force: boolean) {
     if (!view.target.startsWith("codex:") || view.target === target || !view.session || view.readOnly || view.minimized) return view;
-    const id = await this.desktopThread(view.session).catch(() => undefined);
+    let id: string | undefined;
+    try { id = await this.desktopThread(view.session); }
+    catch { return {...view, agentQueueUnknown:true}; }
     if (!id) return view;
     await this.rpc.queues.refresh(id, force);
     return this.rpc.queues.attach(view, id);
@@ -768,10 +802,11 @@ export class LocalCodex {
 
   // A missing item (or a matching text) proves nothing. Never resume a
   // thread or issue a second write in order to check a lost acknowledgement.
-  async receivedSteer(session: string, turn: string, id: string) {
+  async receivedSteer(session: string, turn: string, id: string, allowHistory = true) {
     const matches = (item: Item) => item?.type === "userMessage" &&
       (item.clientUserMessageId === id || item.id === id);
     if (this.active?.session === session && this.turnId === turn && this.liveItems.some(matches)) return true;
+    if (!allowHistory) return false;
     const page = await this.rpc.call<{data: {turnId: string; item: Item}[]}>("thread/items/list", {
       threadId: session, turnId: turn, limit: 100, sortDirection: "desc",
       deferOutput: { commandExecution: true, mcpToolCall: true }
@@ -852,6 +887,7 @@ export class LocalCodex {
       this.rpc.prepareWriter?.();
       const before = await this.view(true);
       if (before.busy || before.question || before.revision !== revision) throw new Error("会话已更新，请重新确认。");
+      requireClearQueue(before);
       options.signal?.throwIfAborted();
       const previous = this.selected;
       let cwd = process.cwd();
@@ -874,7 +910,9 @@ export class LocalCodex {
         // exit in parallel, without delaying the real CLI queue receipt.
         this.writer = undefined;
         void writer.finishWriter().catch(() => writer.close());
-        if ((await this.view(true)).revision !== revision) throw new Error("会话已更新，请核对后再发送。");
+        const refreshed = await this.view(true);
+        if (refreshed.revision !== revision) throw new Error("会话已更新，请核对后再发送。");
+        requireClearQueue(refreshed);
         options.signal?.throwIfAborted();
         options.onSubmitting?.();
         await this.rpc.enqueue(previous.id, prompt);
@@ -882,6 +920,11 @@ export class LocalCodex {
       }
       if ((previous && previous.id !== thread.id) || thread.status?.type === "active") throw new Error("会话正在运行或已变化。");
       if (!previous && this.newProject && resolve(thread.cwd) !== resolve(cwd)) throw new Error("Codex 返回的目录与所选项目不一致，未发送任务。");
+      if (previous) {
+        // The desktop can queue a follow-up while thread/resume acquires ownership.
+        await this.rpc.queues.refresh(previous.id,true);
+        requireClearQueue(this.rpc.queues.attach(before,previous.id));
+      }
       this.readVersion++;
       this.selected = thread;
       this.newProject = undefined;

@@ -100,7 +100,7 @@ systemctl is-active courier-relay.service courier-relay.socket
 
 ## 正式版更新缓存
 
-中转启动时会检查 GitHub 上的 Courier 正式版，之后每 30 分钟再查一次。仅缓存同版本的标准 Android APK 和 Windows ZIP，不缓存调试包、工作区构建或会话内容。中转只接受已配置线路的鉴权请求，不接受自定义下载地址。用户已选择「仅直连」的电脑不会给手机提供更新中转。
+中转启动时会检查 GitHub 上的 Courier 正式版，之后每 30 分钟再查一次。0.9.2 起，清单带有正式版发布时间和中转核实时间。新版手机客户端可按安装包摘要和已下载字节数续传，旧中转仍支持完整下载，断点请求不可用时会尝试从 GitHub 续传。仅缓存同版本的标准 Android APK 和 Windows ZIP，不缓存调试包、工作区构建或会话内容。中转只接受已配置线路的鉴权请求，不接受自定义下载地址。用户已选择「仅直连」的电脑不会给手机提供更新中转。
 
 - 为中转服务账号准备可写的 `/var/lib/courier-relay/releases` 目录，建议至少预留 1 GiB。设置服务环境变量 `COURIER_RELAY_UPDATES=0` 并重启可关闭缓存。
 - 中转核对文件名、大小和官方 SHA-256，两份文件都通过才替换索引。上游慢或校验失败会保留已验证的旧版。可通过 `journalctl -u courier-relay.service` 查看刷新失败记录。

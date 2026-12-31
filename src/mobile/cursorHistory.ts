@@ -99,19 +99,32 @@ export class CursorHistory {
   async list(force = false): Promise<CursorRecord[]> {
     if (!this.project) return [];
     if (!force && this.until > Date.now()) return this.records;
-    this.until = Date.now() + 5000;
+    // Assemble off to the side. Failed scans cannot replace a good index.
+    const records:CursorRecord[] = [];
+    let incomplete=false;
     const base = join(homedir(), ".cursor", "projects");
     const suffix = "-" + this.project.toLowerCase().replace(/[\\/: ]/g, "-");
-    const roots = (await readdir(base,{withFileTypes:true}).catch(()=>[]))
+    const roots = (await readdir(base,{withFileTypes:true}).catch(error=>{
+      if (error.code === "ENOENT" && !this.records.length) return [];
+      throw error;
+    }))
       .filter(f=>f.isDirectory() && f.name.toLowerCase().endsWith(suffix));
     // Never infer a directory from a partial name shared by multiple projects.
-    this.records = [];
-    if (roots.length !== 1 || !process.env.APPDATA) return [];
+    if (roots.length !== 1 || !process.env.APPDATA) {
+      if (this.records.length) throw new Error("暂时无法核对 Cursor 项目。");
+      return [];
+    }
     const dir = join(base, roots[0]!.name, "agent-transcripts");
-    const files = (await readdir(dir, {withFileTypes:true}).catch(()=>[])).filter(f=>f.isDirectory() && uuid.test(f.name));
+    const files = (await readdir(dir, {withFileTypes:true}).catch(error=>{
+      if (error.code === "ENOENT" && !this.records.length) return [];
+      throw error;
+    })).filter(f=>f.isDirectory() && uuid.test(f.name));
     const candidates = await Promise.all(files.map(async row => {
       const file = join(dir,row.name,row.name+".jsonl");
-      const s = await lstat(file).catch(()=>undefined);
+      const s = await lstat(file).catch(error=>{
+        if (error.code !== "ENOENT") incomplete=true;
+        return undefined;
+      });
       return s?.isFile() ? {file, time:s.mtimeMs, id:row.name} : null;
     }));
     // ID lookups only. Never lock the user database for writing or scan other conversations.
@@ -129,11 +142,14 @@ export class CursorHistory {
           if (typeof folder !== "string" || basename(folder).toLowerCase() !== this.project.toLowerCase() ||
               folder.toLowerCase().replace(/:/g,"").replace(/[\\\/ ]/g,"-") !== roots[0]!.name.toLowerCase()) continue;
           if (data.composerId===row.id && !data.isArchived && typeof data.name==="string" && data.name.trim()) {
-            this.records.push({...row,title:clean(data.name.trim()).slice(0,200)});
+            records.push({...row,title:clean(data.name.trim()).slice(0,200)});
           }
-        } catch { /* Ignore incompatible database versions. */ }
+        } catch { incomplete=true; }
       }
     } finally { db.close(); }
+    if (incomplete) throw new Error("未能完整读取 Cursor 历史记录。");
+    this.records = records;
+    this.until = Date.now() + 5000;
     return this.records;
   }
 

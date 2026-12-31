@@ -60,7 +60,7 @@ function headerMap(req: IncomingMessage): Record<string, string | undefined> {
   return mapped;
 }
 
-export function startHealthServer(mobileIdle?: () => boolean): void {
+export function startHealthServer(mobileBusyReason?: () => string): void {
   wecom.start();
   wecomAibot.start();
   wechat.start();
@@ -73,6 +73,7 @@ export function startHealthServer(mobileIdle?: () => boolean): void {
     const query = parseQueryPreservingPlus(parsed.search);
 
     if (method === "GET" && pathname === "/health") {
+      const busyReason = mobileBusyReason?.() || (localTasksActive() ? "Courier 任务执行中" : "");
       res.statusCode = 200;
       res.setHeader("content-type", "application/json");
       res.end(
@@ -81,8 +82,8 @@ export function startHealthServer(mobileIdle?: () => boolean): void {
           service: "courier",
           // The local tray needs the worker's loaded version, even when
           // package.json has already been replaced or rolled back.
-          ...(["127.0.0.1","::1","::ffff:127.0.0.1"].includes(req.socket.remoteAddress ?? "") ? { version } : {}),
-          busy: localTasksActive() || mobileIdle?.() === false,
+          ...(["127.0.0.1","::1","::ffff:127.0.0.1"].includes(req.socket.remoteAddress ?? "") ? { version, busyReason } : {}),
+          busy: !!busyReason,
           backend: config.bridgeBackendMode,
           ide: autoIde.current,
           im: imStatus(autoIde.current),

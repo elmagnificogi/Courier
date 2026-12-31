@@ -70,6 +70,27 @@ class ConversationContextTest {
         assertNotNull(old.copy(target = "other").historyScope(old.prompt))
     }
 
+    @Test fun agentsRedrawKeepsOnlyHistoryUntilTheActualTabReturns() {
+        val prior = old.copy(target = "cursor:uia-a", tabKey = "tab", workspace = "")
+        val window = Window(prior.target, "cursor", "Agents", agentWindow = true)
+        val pc = Pc(Endpoint("host", 1, "pc", "home"), windows = listOf(window), turns = mapOf(prior.target to prior))
+        fun frame(session: String = "", tab: String = "", workspace: String = "") = obj("type" to "view",
+            "view" to obj("target" to prior.target, "title" to "Agents", "session" to session, "tabKey" to tab,
+                "workspace" to workspace, "revision" to "refresh", "prompt" to "", "text" to "", "question" to "",
+                "busy" to false, "stop" to false, "choices" to org.json.JSONArray(), "submit" to false,
+                "readOnly" to session.isEmpty()))
+        val gap = pc.update(frame()).update(frame())
+        val held = gap.turns.getValue(prior.target)
+        assertEquals(prior.historyKey("pc"), held.historyKey("pc"))
+        assertTrue(held.readOnly && held.session.isEmpty() && held.draftScope.isEmpty())
+        assertTrue(held.turnId.isEmpty() && held.question.isEmpty() && held.agentQueue == null)
+        assertEquals(prior.historyKey("pc"), gap.update(frame("s", "tab")).turns.getValue(prior.target).historyKey("pc"))
+        assertEquals("other", gap.update(frame("other", "new")).turns.getValue(prior.target).historySession)
+        assertEquals("", pc.update(frame(workspace = "else")).turns.getValue(prior.target).historySession)
+        assertEquals("", pc.copy(windows = listOf(window.copy(agentWindow = false)))
+            .update(frame()).turns.getValue(prior.target).historySession)
+    }
+
     @Test fun cursorWritingItsTranscriptKeepsOnlyTheReadingScope() {
         val prior = old.copy(target = "cursor:uia-window", tabKey = "tab", workspace = "work")
         val task = send.copy(target = prior.target, status = "running")

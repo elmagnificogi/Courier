@@ -17,6 +17,53 @@ import java.security.MessageDigest
 import java.util.Base64
 
 class DownloadTest {
+    @Test fun offlineCancellationRetriesOnlyItsOwnTransferUntilAcknowledgedOrExpired() {
+        var now = 0L
+        val stored = mutableMapOf<String, String>()
+        fun reopen() = FileCancellations(stored::get, { pin, data ->
+            if (data == null) stored.remove(pin) else stored[pin] = data
+        }) { now }
+        val first = reopen()
+        first.remember("one", "a")
+        first.remember("one", "a")
+        first.remember("two", "a")
+        val pending = reopen()
+        assertEquals(listOf("a"), pending.pending("one"))
+        pending.confirmed("two", "a")
+        assertEquals(listOf("a"), pending.pending("one"))
+        pending.confirmed("one", "a")
+        assertTrue(stored.isEmpty())
+        pending.remember("two", "b")
+        now += 1_800_001
+        assertTrue(pending.pending("two").isEmpty())
+        assertTrue(stored.isEmpty())
+    }
+
+    @Test fun backgroundTransfersBlockRepairOnlyForTheirOwnComputer() {
+        val item = TransferProgress("pc1", "download", Job())
+        val active = listOf(item)
+        assertTrue(active.activeOn("pc1"))
+        assertFalse(active.activeOn("pc2"))
+        item.paused = true
+        assertTrue(active.activeOn("pc1"))
+        assertFalse(active.activeOn("pc2"))
+    }
+
+    @Test fun explicitPauseRenewsTheSlotWithoutChangingNetworkRetryTimeout() {
+        val legacy = TransferWindow(0)
+        assertEquals(0L, legacy.remaining(240_000))
+        val held = TransferWindow(0)
+        held.renew(1000)
+        assertTrue(held.remaining(900_000) > 0)
+        held.renew(900_000)
+        held.resume(2_100_000)
+        assertEquals(240_000L, held.remaining(2_100_000))
+        assertEquals(0L, held.remaining(2_340_000))
+        held.renew(3_000_000)
+        held.resume(4_799_000)
+        assertEquals(1000L, held.remaining(4_799_000))
+    }
+
     @Test fun inlineProgressMatchesComputerAndFileVersionOnly() {
         val upload = TransferProgress("pc1", "上传文件", Job())
         val apk = TransferProgress("pc1", "app.apk", Job(), "v1")
@@ -88,6 +135,30 @@ class DownloadTest {
             assertArrayEquals(bytes, temp.readBytes())
             assertArrayEquals(MessageDigest.getInstance("SHA-256").digest(bytes), digest.digest())
         } finally { temp.delete() }
+    }
+
+    @Test fun apkResumesFromExactRangeAndRestartsIfServerIgnoresRange() = runBlocking {
+        for (code in listOf(206, 200)) {
+            val client = OkHttpClient.Builder().addInterceptor { chain ->
+                Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1).code(code).message("OK")
+                    .header("Content-Range", "bytes 3-5/6")
+                    .body((if (code == 206) "def" else "abcdef").toByteArray().toResponseBody()).build()
+            }.build()
+            val temp = File.createTempFile("courier-apk", ".part")
+            try {
+                temp.writeText("abc")
+                fun call() = client.newCall(Request.Builder().url("https://localhost/update").header("Range", "bytes=3-").build())
+                val digest = MessageDigest.getInstance("SHA-256")
+                receiveUpdate(call(), temp, digest) {}
+                assertEquals("abcdef", temp.readText())
+                temp.verifyApkHash(digest.hexDigest())
+                if (code == 206) {
+                    temp.writeText("wrong")
+                    assertTrue(runCatching { receiveUpdate(call(), temp, MessageDigest.getInstance("SHA-256")) {} }.isFailure)
+                    assertEquals("wrong", temp.readText())
+                }
+            } finally { temp.delete() }
+        }
     }
 
     @Test fun cancellingUpdateInterruptsAStalledCall() = runBlocking {

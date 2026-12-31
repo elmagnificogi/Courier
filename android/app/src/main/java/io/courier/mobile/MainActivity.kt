@@ -241,7 +241,7 @@ fun Home(app: CourierApp) {
                 key(pc.endpoint.pin) {
                     LaunchedEffect(targets) {
                         for (entry in targets) {
-                            app.send(pc.endpoint.pin, obj("type" to "sessions", "target" to entry))
+                            app.loadSessions(pc.endpoint.pin, entry)
                             kotlinx.coroutines.delay(300)
                         }
                     }

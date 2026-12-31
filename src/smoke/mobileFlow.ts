@@ -7,7 +7,7 @@ import { randomUUID, X509Certificate } from "node:crypto";
 import { AddressInfo } from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
 import { join } from "node:path";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { testTray } from "./tray";
 import { testSessionSync } from "./sessionSync";
 import { testAgentsPhone } from "./agentsHistory";
@@ -18,6 +18,7 @@ import { serveMobile } from "../mobile/server";
 import { LocalCodex, CodexRpc, answerBoundary } from "../mobile/localCodex";
 import { View } from "../mobile/desktop";
 import { Lane, Outbox, queueReason, readyForNext } from "../mobile/outbox";
+import { SessionIndex } from "../mobile/sessionIndex";
 import { TextStream } from "../mobile/stream";
 import { CodexUsage, codexUsage, cursorUsage } from "../mobile/usage";
 import { activityLabel } from "../mobile/steps";
@@ -45,16 +46,85 @@ async function testExistingCodexQueue(root: string) {
     await reader.refresh(session,true);
     return reader.attach({...view,session}).agentQueue;
   };
-  const reader = new CodexQueues(rpc,home,home);
+  const mixedKeys=async (save:(rows:object)=>void) => {
+    const testReader=new CodexQueues(rpc,home,home);
+    const local="local:"+id;
+    save({[id]:[],[local]:[first]});
+    assert.deepEqual(await read(testReader),{count:1,items:["同文"]});
+    assert.equal(readyForNext({target:view.target,session:id,revision:"r"} as Lane,
+      testReader.attach({...view,session:id,revision:"r",busy:false,readOnly:false})),false);
+    save({[id]:[first],[local]:[first,second,{id:"remote",hostId:"other"}]});
+    assert.deepEqual(await read(testReader),{count:2,items:["同文","同文"]});
+    for (const broken of [{[id]:[first],[local]:{invalid:true}}, {[local]:[{}]}, []]) {
+      save(broken);
+      await read(testReader);
+      assert.ok(testReader.attach({...view,session:id}).agentQueueUnknown);
+    }
+    assert.ok(!testReader.attach({...view,session:""}).agentQueueUnknown,"a new project has no thread queue");
+    save({[id]:[],[local]:[]});
+    assert.equal(await read(testReader),undefined);
+    assert.ok(!testReader.attach({...view,session:id}).agentQueueUnknown);
+  };
+  await mixedKeys(rows=>writeFileSync(legacy, JSON.stringify({"queued-follow-ups":rows})));
+  writeFileSync(legacy, JSON.stringify({"queued-follow-ups":existing}));
+  let clock = 100, fail = false;
+  const reader = new CodexQueues(rpc,home,home,() => clock);
+  let guards = new MobileStore(join(home,"courier"));
+  reader.bind(guards);
+  // A timeout must not release the next Courier task after the preview expires.
+  const flaky = new CodexQueues({call: async <T>() => {
+    if (fail) throw Error("timeout");
+    return {data:clock === 100 ? [{id:"queued",input:[]}] : []} as T;
+  }}, join(home,"missing"), join(home,"missing"), () => clock);
+  const lane = {target:view.target,session:id,revision:"same"} as Lane;
+  const current = () => flaky.attach({...view,session:id,revision:"same",busy:false,readOnly:false});
+  await flaky.refresh(id,true);
+  assert.equal(current().agentQueue?.count,1);
+  fail = true;
+  clock += 16000;
+  await flaky.refresh(id,true);
+  assert.ok(!current().agentQueue && current().agentQueueUnknown);
+  assert.equal(readyForNext(lane,current()),false);
+  assert.match(queueReason(lane,undefined,current()),/核对/);
+  fail = false;
+  await flaky.refresh(id,true);
+  assert.ok(readyForNext(lane,current()));
   assert.deepEqual(await read(reader),{count:2,items:["同文","同文"]});
   assert.deepEqual(await read(reader,other),{count:1,items:["隔离"]});
   assert.equal(await read(reader,randomUUID()),undefined);
-  const db = new DatabaseSync(join(home, ".codex-global-state.sqlite"));
+  const gate = () => reader.attach({...view,session:id,revision:"same",busy:false,readOnly:false});
+  renameSync(legacy, legacy+".absent");
+  assert.equal((await read(reader))?.count,2);
+  assert.ok(gate().agentQueueUnknown && !readyForNext(lane,gate()));
+  clock += 16000;
+  for (let i=0;i<2;i++) {
+    assert.equal(await read(reader),undefined);
+    assert.ok(gate().agentQueueUnknown && !readyForNext(lane,gate()));
+  }
+  for (let n=0;n<65;n++) await read(reader,randomUUID());
+  await read(reader);
+  assert.ok(gate().agentQueueUnknown && !readyForNext(lane,gate()),"eviction cannot release a native queue");
+  guards.db.close();
+  guards = new MobileStore(join(home,"courier"));
+  const restarted = new CodexQueues(rpc,home,home,() => clock);
+  restarted.bind(guards);
+  await read(restarted);
+  assert.ok(restarted.attach(view).agentQueueUnknown,"restart must keep the guard without caching text");
+  const cleanThread=randomUUID();
+  await read(restarted,cleanThread);
+  assert.ok(!restarted.attach(view,cleanThread).agentQueueUnknown);
+  reader.bind(guards);
+  renameSync(legacy+".absent",legacy);
+  assert.equal((await read(reader))?.count,2);
+  assert.ok(!gate().agentQueueUnknown && !readyForNext(lane,gate()));
+  const sqlite = join(home, ".codex-global-state.sqlite");
+  const db = new DatabaseSync(sqlite);
   const server = new DatabaseSync(join(home, "queue_1.sqlite"));
   try {
     db.exec("CREATE TABLE settings(scope TEXT,key TEXT,value TEXT,PRIMARY KEY(scope,key))");
     const save = (obj: object) => db.prepare("INSERT OR REPLACE INTO settings VALUES ('global','queued-follow-ups',?)")
       .run(JSON.stringify(obj));
+    await mixedKeys(save);
     // The old JSON still contains two rows after storage migration.
     save({});
     assert.equal(await read(reader), undefined);
@@ -83,12 +153,50 @@ async function testExistingCodexQueue(root: string) {
     save({});
     assert.equal(await read(reader),undefined);
     assert.equal(JSON.parse(readFileSync(legacy,"utf8"))["queued-follow-ups"][id].length,2);
-  } finally {db.close();server.close();rpc.close();}
+    save({[id]:[first]});
+    assert.equal((await read(reader))?.count,1);
+  } finally {db.close();server.close();}
+  // SQLite replacement must not fall back to the stale JSON file.
+  renameSync(sqlite,sqlite+".absent");
+  assert.equal((await read(reader))?.count,1);
+  assert.ok(gate().agentQueueUnknown && !readyForNext(lane,gate()));
+  const migrated = new CodexQueues(rpc,home,home,() => clock);
+  migrated.bind(guards);
+  assert.equal(await read(migrated),undefined);
+  assert.ok(migrated.attach(view).agentQueueUnknown);
+  renameSync(sqlite+".absent",sqlite);
+  const restored = new DatabaseSync(sqlite);
+  try { restored.exec("UPDATE settings SET value='{}'"); } finally { restored.close(); }
+  assert.equal(await read(reader),undefined);
+  assert.ok(!gate().agentQueueUnknown && readyForNext(lane,gate()));
+  assert.equal(guards.db.prepare("SELECT flags FROM queue_guards WHERE thread=?").get(id),undefined);
+  guards.db.close();
+  rpc.close();
   console.log("mobile: pre-existing Codex queues, migration, reconnect, deduplication, scoped SQL fallback and removal passed");
+}
+
+function testSessionIndex() {
+  const index=new SessionIndex();
+  const sample=Array.from({length:750},(_,i)=>({key:String(i),title:"Chat "+i,project:"test",selected:i===0}));
+  const firstPages=[...index.frames("a",sample,false)];
+  assert.equal(firstPages.length,6);
+  assert.deepEqual(firstPages.flatMap(page=>"rows" in page ? page.rows : []),sample);
+  const known=firstPages.at(-1)!.version!;
+  const moved=sample.map((row,i)=>({...row,selected:i===505}));
+  const change=[...index.frames("a",moved,false,known)][0]!;
+  assert.ok("base" in change && change.base===known && !change.rows.length);
+  assert.deepEqual(change.selected,["505"]);
+  assert.equal([...index.frames("b",moved,false,known)].length,6);
+  assert.equal([...index.frames("a",moved,true,known)].at(-1)?.version,undefined);
+  const renamed=moved.slice(1);
+  renamed[1]={...renamed[1]!,title:"renamed"};
+  const diff=[...index.frames("a",renamed,false,change.version)][0]!;
+  assert.ok("base" in diff && diff.rows.length===1 && diff.removed[0]==="0");
 }
 
 export async function testMobileFlow(root: string, pin: string, tls: { ca: string; key: string; cert: string; servername: string }) {
   testSessionSync(root);
+  testSessionIndex();
   await testExistingCodexQueue(root);
   await testMobileReceipts(root,pin,tls);
   await testAgentsPhone(root,pin,tls);
@@ -207,7 +315,9 @@ export async function testMobileFlow(root: string, pin: string, tls: { ca: strin
   assert.ok(previous?.stopped);
   assert.equal(await history.findTurn(row,"missing"),undefined);
 
-  const transfers = new FileTransfers(store.dir);
+  let transferClock = 0;
+  let connected=true;
+  const transfers = new FileTransfers(store.dir,()=>transferClock,owner=>owner===pin && connected);
   const initial = {type:"file",op:"upload",id:randomUUID(),transfer:randomUUID(),name:"upload.txt",
     offset:0,data:Buffer.from("abc").toString("base64")} as const;
   const retry = {...initial,id:randomUUID()};
@@ -217,6 +327,20 @@ export async function testMobileFlow(root: string, pin: string, tls: { ca: strin
   assert.ok(transfers.busy);
   const final = {...retry,id:randomUUID(),offset:3,data:Buffer.from("def").toString("base64"),done:true,checksum:sha("abcdef")};
   await assert.rejects(transfers.handle("other",final), /过期/);
+  const hold = {type:"file",op:"hold",id:randomUUID(),transfer:initial.transfer,offset:3} as const;
+  await assert.rejects(transfers.handle("other",hold),/过期/);
+  await assert.rejects(transfers.handle(pin,{...hold,offset:5}),/核对/);
+  assert.deepEqual(await transfers.handle(pin,hold),{offset:3,held:true});
+  assert.ok(transfers.busy);
+  connected=false;
+  assert.ok(!transfers.busy,"a paused offline phone must not block maintenance");
+  transferClock += 15*60000;
+  transfers.expire(()=>true);
+  assert.deepEqual(await transfers.handle(pin,hold),{offset:3,held:true});
+  connected=true;
+  assert.ok(transfers.busy);
+  transferClock += 20*60000;
+  transfers.expire(()=>true);
   const saved = await transfers.handle(pin,final);
   assert.deepEqual(await transfers.handle(pin,{...final,id:randomUUID()}),saved);
   assert.ok("path" in saved);
@@ -237,10 +361,33 @@ export async function testMobileFlow(root: string, pin: string, tls: { ca: strin
   assert.equal(second.files?.length,5);
   assert.equal((await browser.handle({...list,search:"fixture"})).files?.[0]?.key, shared!.key);
   await browser.close();
+  const pauseGet={...hold,transfer:get.transfer,offset:begin.offset!};
+  await transfers.handle(pin,pauseGet);
+  transferClock+=10*60000;
+  transfers.expire(()=>true);
   const tail = await transfers.handle(pin,{...get,id:randomUUID(),offset:begin.offset!});
   assert.ok("checksum" in tail);
   assert.equal(tail.checksum,sha(data));
   assert.equal(tail.offset,data.length);
+  const parked={...get,transfer:randomUUID()};
+  await transfers.handle(pin,parked);
+  await transfers.handle(pin,{...pauseGet,transfer:parked.transfer});
+  connected=false;
+  assert.ok(!transfers.busy);
+  connected=true;
+  const cancel={...pauseGet,op:"cancel" as const,transfer:parked.transfer};
+  await transfers.handle("another",cancel);
+  assert.ok(transfers.busy);
+  await transfers.handle(pin,cancel);
+  await transfers.handle(pin,cancel);
+  assert.ok(!transfers.busy);
+  await assert.rejects(transfers.handle(pin,{...parked,offset:begin.offset!}),/过期/);
+  const expired={...get,transfer:randomUUID()};
+  await transfers.handle(pin,expired);
+  await transfers.handle(pin,{...pauseGet,transfer:expired.transfer});
+  transferClock+=31*60000;
+  transfers.expire(()=>true);
+  await assert.rejects(transfers.handle(pin,{...expired,offset:begin.offset!}),/过期/);
   assert.ok(!transfers.busy);
   transfers.close();
 
@@ -282,6 +429,24 @@ export async function testMobileFlow(root: string, pin: string, tls: { ca: strin
   pages.call = async <T>(_method: string, args: object) => ((args as {cursor?:string}).cursor ?
     {data:all.slice(99)} : {data:all.slice(0,100),nextCursor:"page2"}) as T;
   const paginated = new LocalCodex(pages);
+  const readPage = pages.call;
+  let pageReads = 0;
+  pages.call = async <T>(method:string, params:object) => {
+    assert.equal(method,"thread/list");
+    assert.equal((params as {currentAccountOnly:boolean}).currentAccountOnly,true);
+    pageReads++;
+    return readPage<T>(method,params);
+  };
+  await paginated.locateSession("42");
+  await paginated.select("42");
+  assert.equal(pageReads,1);
+  await paginated.locateSession("10");
+  assert.equal(pageReads,1,"a known key requires no extra page");
+  await paginated.locateSession("103");
+  assert.equal(pageReads,3);
+  await paginated.locateSession("absent");
+  await assert.rejects(paginated.select("absent"),/过期/);
+  assert.equal(paginated.selectedSession,"42");
   assert.equal((await paginated.sessions()).length,104);
   await paginated.select("103");
   assert.equal(paginated.selectedSession,"103");
@@ -300,9 +465,10 @@ export async function testMobileFlow(root: string, pin: string, tls: { ca: strin
   const receipts: string[] = [];
   let awaitingApproval = false;
   let nativeQueue: object[] = [];
-  let queueReadFailed = false;
+  let queueReadFailed = false, steerHistoryReads = 0;
   reader.call = async <T>(method: string, args: object) => {
-    if (method === "account/rateLimits/read") return quota as T;
+if (method === "thread/items/list") { steerHistoryReads++; return {data:[]} as T; }
+        if (method === "account/rateLimits/read") return quota as T;
     if (method === "thread/list") return { data: threads } as T;
     if (method === "thread/queue/list") {
       if (queueReadFailed) throw new Error("temporary");
@@ -407,7 +573,11 @@ export async function testMobileFlow(root: string, pin: string, tls: { ca: strin
     const msg = JSON.parse(raw.toString());
     if (msg.type === "receipts") batchResults.push(...msg.rows);
     if (msg.type === "codexReviewResult") commands.push(msg);
-    if (msg.type === "switchResult") switched.push(msg.id);
+    if (msg.type === "switchResult") {
+      assert.equal(msg.target,target);
+      assert.equal(msg.session,current?.session,"published view must precede the matching switch acknowledgement");
+      switched.push(msg.id);
+    }
     if (msg.type === "error" && msg.id) rejected.push(msg.id);
     if (msg.type === "usageResult") usageResults.push(msg);
     if (msg.type === "notice" && msg.text.includes("Codex 审批未通过")) approvalNotices.push(msg.text);
@@ -439,6 +609,11 @@ export async function testMobileFlow(root: string, pin: string, tls: { ca: strin
     assert.deepEqual(current!.agentQueue?.items, ["重复", "重复", "[图片][音频]"]);
     assert.equal(current!.revision, rev);
     assert.equal(Boolean(lane), false);
+    const blockedSend=randomUUID();
+    send("send",{id:blockedSend,text:"do not overtake the native queue"});
+    await wait(()=>rejected.includes(blockedSend));
+    assert.match(errors.pop()!,/队列/);
+    assert.equal(runs.length,0);
     assert.equal((await local.fork("b").view(true)).agentQueue, undefined);
     const cdp = {...current!,target:"codex:test"};
     delete cdp.agentQueue;
@@ -464,9 +639,10 @@ export async function testMobileFlow(root: string, pin: string, tls: { ca: strin
     const token = store.issue();
     assert.ok(store.approve(token,store.claim(token,secondPin,"test2")!));
     let other: View | undefined;
-    let ack: {id:string;offset:number;path?:string;checksum?:string;data?:string} | undefined;
+    let ack: {id:string;offset:number;held?:boolean;path?:string;checksum?:string;data?:string} | undefined;
     let features: string[] = [];
     let resynced = "";
+    const lists: {version:string;unchanged?:boolean;rows?:unknown[];base?:string;selected?:string[]}[] = [];
     const versions: {version:string;unchanged:boolean;rows:unknown[]}[] = [];
     const upload = { ...initial, transfer:randomUUID() };
     const finishUpload = { ...final, transfer:upload.transfer };
@@ -478,6 +654,7 @@ export async function testMobileFlow(root: string, pin: string, tls: { ca: strin
         if (event.type === "file") ack = event;
         if (event.type === "ready") features = event.features;
         if (event.type === "history") versions.push(event);
+        if (event.type === "sessions") lists.push(event);
         if (event.type === "resyncResult") resynced = event.id;
         if (event.type === "error") errors.push(event.text);
       });
@@ -488,8 +665,30 @@ export async function testMobileFlow(root: string, pin: string, tls: { ca: strin
     otherSocket.send(JSON.stringify({type:"switch",target,revision:other!.revision,key:"b"}));
     await wait(()=>other?.session==="b");
     assert.equal(store.selection(secondPin,target),"b");
-    assert.ok(features.includes("fileResume") && features.includes("queueActions") && features.includes("queueSteer"));
+    assert.ok(features.includes("fileHold") && features.includes("fileResume") && features.includes("queueActions") && features.includes("queueSteer"));
     assert.ok(features.includes("sessionResync") && features.includes("historyVersion"));
+    assert.ok(features.includes("sessionLookup") && features.includes("sessionVersions") && features.includes("sessionDelta"));
+    otherSocket.send(JSON.stringify({type:"sessions",target,request:randomUUID()}));
+    await wait(()=>lists.length===1);
+    assert.ok(lists[0]?.rows?.length && lists[0].version);
+    otherSocket.send(JSON.stringify({type:"sessions",target,request:randomUUID(),known:lists[0].version}));
+    await wait(()=>lists.length===2);
+    assert.ok(lists[1]?.unchanged && !lists[1].rows);
+    otherSocket.send(JSON.stringify({type:"sessions",target,request:randomUUID(),known:sha("outdated")}));
+    await wait(()=>lists.length===3);
+    assert.deepEqual(lists[2]?.rows,lists[0].rows);
+    const requestIndex=() => ({type:"sessions",target,request:randomUUID(),delta:true});
+    otherSocket.send(JSON.stringify(requestIndex()));
+    await wait(()=>lists.length===4);
+    otherSocket.send(JSON.stringify({type:"switch",target,revision:other!.revision,key:"a"}));
+    await wait(()=>other?.session==="a");
+    otherSocket.send(JSON.stringify({...requestIndex(),known:lists[3]!.version}));
+    await wait(()=>lists.length===5);
+    assert.equal(lists[4]!.base,lists[3]!.version);
+    assert.deepEqual(lists[4]!.selected,["a"]);
+    assert.deepEqual(lists[4]!.rows,[]);
+    otherSocket.send(JSON.stringify({type:"switch",target,revision:other!.revision,key:"b"}));
+    await wait(()=>other?.session==="b");
     assert.ok(features.includes("codexReview") && !features.includes("codexReviewSetup"));
     const history = {type:"history",target,session:"b",versioned:true};
     otherSocket.send(JSON.stringify({...history,id:randomUUID()}));
@@ -507,7 +706,11 @@ export async function testMobileFlow(root: string, pin: string, tls: { ca: strin
     assert.equal(store.selection(secondPin,target),"b");
     otherSocket.send(JSON.stringify(upload));
     await wait(()=>ack?.offset === 3);
+    const pause = {...hold,transfer:upload.transfer,id:randomUUID()};
+    otherSocket.send(JSON.stringify(pause));
+    await wait(()=>ack?.id === pause.id && ack.offset===3 && ack.held===true);
     assert.ok(!service.idle());
+    assert.equal(service.busyReason(), "文件传输中");
     assert.ok(features.includes("imagePreview") && features.includes("steer") && features.includes("usage") && features.includes("historyDelta"));
     for (const [key, detail] of [[imageKey, false], [file!.key, true]] as const) {
       const id = randomUUID();
@@ -520,9 +723,11 @@ export async function testMobileFlow(root: string, pin: string, tls: { ca: strin
     }
     assert.equal(current!.session,"a");
     await new Promise<void>(resolve=>{ otherSocket!.once("close",resolve); otherSocket!.close(); });
+    await wait(()=>service.idle());
     other = undefined;
     otherSocket = connectSecond();
     await wait(()=>other?.session==="b");
+    assert.equal(service.busyReason(), "文件传输中");
     assert.equal(current!.session,"a");
     // Reconnect over a fresh TLS channel and retry the last block as if the
     // acknowledgement had been lost. The same transfer must not append twice.
@@ -727,18 +932,23 @@ export async function testMobileFlow(root: string, pin: string, tls: { ca: strin
     change("restore",{item:uncertain});
     await wait(() => lane?.items.length === 2 && !lane.heldSteer);
     assert.equal(lane!.items[1]!.id,uncertain);
+    const readsBeforeRecovery = steerHistoryReads;
     const recoverId = randomUUID();
     send("queueSteer",{...promote,id:recoverId,version:lane!.version,item:uncertain});
     await wait(() => errors.length === 1 && lane?.heldSteer === uncertain);
     assert.match(errors.pop()!, /未确认/);
     // The writer reported a different turn, but the matching user message
-    // subsequently arrived in the requested thread. No second steer is issued.
+    // subsequently arrived in the requested thread. Force an empty read first,
+    // so this regression is independent of the two-second scheduler phase.
+    await wait(() => steerHistoryReads > readsBeforeRecovery);
+    assert.equal(lane!.heldSteer,uncertain);
     runs[0]!.writer.onEvent!({method:"item/completed",params:{
       threadId:"a",turnId:steer.turnId,item:{type:"userMessage",id:"native",clientUserMessageId:recoverId}
     }});
     await wait(() => lane?.items.length === 1 && !lane.heldSteer);
     assert.deepEqual(lane!.items,saved.items);
     assert.equal(steers.length,5);
+    assert.equal(steerHistoryReads,readsBeforeRecovery+1,"no repeated history RPC while backing off");
     const failedSwitch = randomUUID();
     send("switch",{key:"b",id:failedSwitch,revision:"f".repeat(64)});
     await wait(() => rejected.includes(failedSwitch));

@@ -486,12 +486,14 @@ fun Conversation(app: CourierApp, pc: Pc, target: String, back: () -> Unit, tick
     val draft = saved.text
     val pending = saved.ticket.takeIf { it.isNotEmpty() }
     val editable = app.drafts.ready && !saved.locked
-    val scroll = remember(draftId) { ScrollState(Int.MAX_VALUE) }
+    val readingKey = if (turn != null && turn.historyOrigin.isNotEmpty())
+        draftKey(id, target, turn.historySession) else draftId
+    val scroll = remember(readingKey) { ScrollState(Int.MAX_VALUE) }
     val anchor = remember(scroll) { ConversationAnchor() }
     val destination = remember(draftId) { Destination(id, target, turn?.draftScope.orEmpty()) }
     val unreadCount = app.replies.count(destination)
     val reading = remember(scroll) {
-        Reading(scroll, app, draftId, ticket.isBlank(), app.replies.firstUnread(destination, pc))
+        Reading(scroll, app, readingKey, ticket.isBlank(), app.replies.firstUnread(destination, pc))
     }
     // A bare receipt (notably shared Steer) can precede both task and view.
     // Keep the local copy scoped to this conversation until either catches up.
@@ -502,12 +504,12 @@ fun Conversation(app: CourierApp, pc: Pc, target: String, back: () -> Unit, tick
         app.drafts.put(key, Draft(value.take(16000), turn?.revision.orEmpty(), previousTurn = turn?.turnId.orEmpty()))
     }
     var files by remember(turn?.draftScope) { mutableStateOf(false) }
-    var projectPicker by remember(live, turn?.draftScope) { mutableStateOf(false) }
+    var projectPicker by remember(id, target) { mutableStateOf(false) }
     val answerScope = key(draftId) { rememberCoroutineScope() }
     var submitting by remember(draftId) { mutableStateOf<QuestionAnswers?>(null) }
     var syncing by remember(draftId) { mutableStateOf(false) }
-    var historyEpoch by remember(draftId) { mutableIntStateOf(0) }
-    val canLoad = turn != null && turn.session.isNotBlank() && ("history" in pc.features || !live)
+    var historyEpoch by remember(readingKey) { mutableIntStateOf(0) }
+    val canLoad = turn != null && turn.historySession.isNotBlank() && ("history" in pc.features || !live)
     var historyStatus by remember(turn?.historyKey(id), historyEpoch, pc.lastOnline) { mutableStateOf("同步中") }
     val canSync = live && !syncing && pending == null && submitting == null
     fun syncConversation() {
@@ -539,8 +541,22 @@ fun Conversation(app: CourierApp, pc: Pc, target: String, back: () -> Unit, tick
     var custom by rememberSaveable(id, target) { mutableStateOf<AnswerTarget?>(null) }
     val issueKey = activity?.issueKey
     val failure = task?.takeIf { issueKey != null && it.status in issueStates }
-    var showList by remember(live) { mutableStateOf(false) }
-    var confirm by remember(target, live, turn?.stop) { mutableStateOf("") }
+    var showList by remember(id, target) { mutableStateOf(false) }
+    var confirm by remember(id, target) { mutableStateOf("") }
+    LaunchedEffect(live, turn?.stop) { if (confirm == "stop" && (!live || turn?.stop != true)) confirm = "" }
+    val switchScope = rememberCoroutineScope()
+    val switchAction = remember(id, target) { SwitchAction() }
+    LaunchedEffect(live, pc.lastOnline) { if (live) switchAction.clear() }
+    val switching = switchAction.pending
+    val switchProblem = switchAction.problem
+    fun switchTo(key: String?) {
+        if (!switchable || !live) return
+        switchAction.start(switchScope, { app.switchSession(pc, target, key) }) {
+            showList = false
+            projectPicker = false
+            confirm = ""
+        }
+    }
     fun command(type: String) = obj("type" to type, "target" to target, "revision" to (turn?.revision ?: ""))
     fun action(index: Int) {
         if (app.pcs[id]?.turns?.get(target)?.approval != null) return
@@ -594,7 +610,8 @@ fun Conversation(app: CourierApp, pc: Pc, target: String, back: () -> Unit, tick
         // A second tap may arrive before Compose has disabled the send button.
         val latestPc = app.pcs[id] ?: return
         val latest = latestPc.turns[target] ?: return
-        if (app.drafts[draftId] != saved || turn == null || !latestPc.live(target) ||
+        if (switching || (!steer && (latest.agentQueue != null || latest.agentQueueUnknown)) ||
+            app.drafts[draftId] != saved || turn == null || !latestPc.live(target) ||
             latest.draftScope != turn.draftScope || latest.revision != turn.revision || latest.turnId != turn.turnId) return
         val bound = if (source.locked) {
             if (steer || ticket != source.ticket || !source.canRetry(latestPc, turn)) return
@@ -626,6 +643,7 @@ fun Conversation(app: CourierApp, pc: Pc, target: String, back: () -> Unit, tick
             if (app.drafts[draftId] != outgoing) return@launch
             val selected = app.pcs[id]?.turns?.get(target)
             if (selected?.draftScope != turn.draftScope || selected.turnId != turn.turnId || selected.revision != turn.revision ||
+                (!steer && (selected.agentQueue != null || selected.agentQueueUnknown)) ||
                 !app.send(id, message)) app.drafts.receipt(id, ticket, false, rejected = true)
         }
     }
@@ -690,12 +708,13 @@ fun Conversation(app: CourierApp, pc: Pc, target: String, back: () -> Unit, tick
             }
             if ("files" in pc.features && turn != null) TextButton({ files = true }, enabled = pc.online) { Text("文件") }
             TextButton({
-                app.send(id, obj("type" to "sessions", "target" to target))
+                switchAction.clear()
                 showList = true
             }, enabled = live) { Text("会话") }
             IconButton({
+                switchAction.clear()
                 if (local && "codexProjects" in pc.features) {
-                    if (app.send(id, obj("type" to "sessions", "target" to target))) projectPicker = true
+                    if (app.loadSessions(id, target)) projectPicker = true
                 } else confirm = "new"
             }, enabled = if (nativeCursor) idle else switchable) { Icon(Icons.Default.Add, "新对话") }
         }
@@ -1104,25 +1123,34 @@ fun Conversation(app: CourierApp, pc: Pc, target: String, back: () -> Unit, tick
             } else Label(if (turn?.readOnly == true) "只读" else "请在上方选择答案")
         }
     }
-    if (projectPicker && turn != null) ProjectPicker(pc, turn, switchable, { projectPicker = false }) { key ->
-        val message = command("switch")
-        if (key.isNotEmpty()) message.put("key", key)
-        if (app.send(id, message)) projectPicker = false
-    }
-    if (showList) SessionPicker(app, pc, target, switchable, dismiss = { showList = false }) { key ->
-        if (app.send(id, command("switch").put("key", key))) showList = false
-    }
+    if (projectPicker && turn != null) ProjectPicker(pc, turn, switchable, switching, switchProblem,
+        { if (!switching) projectPicker = false }) { key -> switchTo(key.ifEmpty { null }) }
+    if (showList) SessionPicker(app, pc, target, switchable, switching, switchProblem,
+        dismiss = { if (!switching) showList = false }, choose = ::switchTo)
     if (confirm.isNotEmpty()) {
-        val revision = remember(confirm) { turn?.revision }
-        AlertDialog(onDismissRequest = { confirm = "" }, title = {
+        val revision = remember(confirm, switchProblem) { turn?.revision }
+        AlertDialog(onDismissRequest = { if (!switching) confirm = "" }, title = {
             Text(if (confirm != "new") "停止当前任务？" else if (local) "在 Courier 项目中新建对话？" else "在此窗口新建对话？")
-        }, text = { Text(pc.endpoint.name + " · " + (turn?.title ?: "")) }, confirmButton = {
+        }, text = {
+            Column {
+                Text(pc.endpoint.name + " · " + (turn?.title ?: ""))
+                if (switching) LinearProgressIndicator(Modifier.fillMaxWidth())
+                else if (confirm == "new" && switchProblem.isNotEmpty()) Label(switchProblem, rust)
+            }
+        }, confirmButton = {
             TextButton({
-                if (turn?.revision != revision) app.note("会话状态已变化，请重试。")
-                else if (confirm == "new") app.send(id, command("switch")) else action(-1)
-                confirm = ""
-            }, enabled = live) { Text(if (confirm == "stop") "停止任务" else "确认") }
-        }, dismissButton = { TextButton({ confirm = "" }) { Text("取消") } })
+                if (turn?.revision != revision) {
+                    app.note("会话状态已变化，请重试。")
+                    confirm = ""
+                } else if (confirm == "new") switchTo(null)
+                else {
+                    action(-1)
+                    confirm = ""
+                }
+            }, enabled = live && !switching && if (confirm == "new") switchable else turn?.stop == true) {
+                Text(if (confirm == "stop") "停止任务" else "确认")
+            }
+        }, dismissButton = { TextButton({ confirm = "" }, enabled = !switching) { Text("取消") } })
     }
 }
 

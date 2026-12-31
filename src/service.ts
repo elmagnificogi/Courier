@@ -35,8 +35,8 @@ async function main(): Promise<void> {
   bot.start();
   discord.start();
   email.start();
-  const mobileIdle = startMobile();
-  startHealthServer(mobileIdle);
+  const mobileBusyReason = startMobile();
+  startHealthServer(mobileBusyReason);
   const native = preferredLocal(local ?? [], target);
   const ideName = native ? localLabel(native) : target ? ideDisplayName(target) : "未连接 IDE";
   logger.info(

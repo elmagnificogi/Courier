@@ -15,76 +15,11 @@ import javax.crypto.spec.GCMParameterSpec
 // An allowlist deliberately excludes endpoints, credentials, control revisions,
 // question choices and file attachments. Only a fresh view can authorize writes.
 internal object SnapshotCodec {
-    fun encode(pc: Pc, limit: Int, now: Long, history: List<SavedHistory> = emptyList()): ByteArray? {
-        val windows = JSONArray()
-        val turns = JSONArray()
-        val tasks = JSONArray()
-        pc.windows.forEach { w ->
-            windows.put(obj("target" to w.target, "ide" to w.ide, "title" to w.title, "agentWindow" to w.agentWindow))
-            pc.turns[w.target]?.let { t ->
-                turns.put(obj("target" to t.target, "title" to t.title, "session" to t.session, "revision" to "",
-                    "prompt" to t.prompt, "finalStart" to t.finalStart, "text" to (if (t.cursorApproval) "" else t.text),
-                    "question" to t.question, "choices" to JSONArray(),
-                    "busy" to false, "stop" to false, "submit" to false, "readOnly" to true,
-                    "cursorApproval" to t.cursorApproval, "codexApproval" to t.codexApproval,
-                    "images" to JSONArray(t.images), "turnId" to t.turnId, "startedAt" to t.startedAt, "finishedAt" to t.finishedAt,
-                    "workspace" to t.workspace, "projectKey" to t.projectKey,
-                    "steers" to JSONArray(t.steers), "steerOffsets" to JSONArray(t.steerOffsets)))
-            }
+    fun encode(pc: Pc, limit: Int, now: Long, history: List<SavedHistory> = emptyList(),
+               rank: SessionRank = { _, _ -> 0 }): ByteArray? =
+        SnapshotWriter().build(pc, limit, now, history, rank)?.let { rows ->
+            CacheRows.join(rows.mapValues { it.value.bytes })
         }
-        val root = obj("v" to 1, "savedAt" to now, "windows" to windows, "turns" to turns, "tasks" to tasks)
-        var remaining = limit - root.toString().toByteArray().size - 64
-        if (remaining < 0) return null
-        fun addTask(t: Task) {
-            val row = obj("id" to t.id, "target" to t.target, "session" to t.session, "title" to t.title,
-                "prompt" to t.prompt, "finalStart" to t.finalStart, "text" to (t.approval?.notice ?: t.text), "status" to t.status, "startedAt" to t.startedAt,
-                "at" to t.at, "seq" to t.seq, "turnId" to t.turnId, "images" to JSONArray(t.images),
-                "artifacts" to JSONArray(t.artifacts.map { obj("name" to it.name, "size" to it.size, "at" to it.at, "key" to it.key) }))
-            if (t.waitingForDesktop) row.put("waitingForDesktop", true)
-            if (t.steers.isNotEmpty() && t.approval == null)
-                row.put("steers", JSONArray(t.steers)).put("steerOffsets", JSONArray(t.steerOffsets))
-            if (t.cursorApproval) row.put("cursorApproval", true)
-            if (t.codexApproval) row.put("codexApproval", true)
-            val size = row.toString().toByteArray().size + 1
-            if (size > remaining) return
-            remaining -= size
-            tasks.put(row)
-        }
-        pc.tasks.filter { it.unfinished }.forEach(::addTask)
-        // Most recently used pages first. Save only display fields, never
-        // continuation tokens, protocol stamps or approval controls.
-        val pages = JSONArray()
-        for ((key, page, savedAt) in history) {
-            if (key.pin != pc.endpoint.pin || key.session.isBlank() || page.source !in setOf("codex", "cursor")) continue
-            val active = pc.turns[key.target]?.takeIf { it.historyKey(key.pin) == key }
-            val rows = JSONArray()
-            var available = remaining - 512
-            for (row in (page.rows + page.older).take(120)) {
-                if (!row.hasContent() || row.id.isBlank()) continue
-                if (active != null && (active.approval != null || active.questionHidden) &&
-                    (active.turnId.isBlank() || row.id == active.turnId)) continue
-                val message = obj("id" to row.id, "taskId" to row.taskId, "at" to row.at, "finishedAt" to row.finishedAt,
-                    "prompt" to row.prompt, "text" to row.text, "steps" to row.steps, "images" to JSONArray(row.images),
-                    "steers" to JSONArray(row.steers), "steerOffsets" to JSONArray(row.steerOffsets))
-                available -= message.toString().toByteArray().size + 1
-                if (available < 0) break
-                rows.put(message)
-            }
-            if (rows.length() == 0) continue
-            val item = obj("target" to key.target, "session" to key.session, "workspace" to key.workspace,
-                "source" to page.source, "savedAt" to savedAt, "rows" to rows)
-            val size = item.toString().toByteArray().size + 1
-            if (size > remaining) continue
-            remaining -= size
-            pages.put(item)
-            if (pages.length() == 12) break
-        }
-        if (pages.length() > 0) root.put("history", pages)
-        pc.tasks.filterNot { it.unfinished }.forEach(::addTask)
-        // Truncated snapshots need full receipt replay.
-        root.put("sequence", if (tasks.length() == pc.tasks.size && !pc.replaying) pc.sequence else 0)
-        return root.toString().toByteArray()
-    }
 
     fun decode(pc: Pc, bytes: ByteArray, now: Long, days: Int,
                restoreHistory: (List<SavedHistory>) -> Unit = {}): Pc {
@@ -94,7 +29,23 @@ internal object SnapshotCodec {
             Window(it.getString("target"), it.getString("ide"), it.getString("title"), it.optBoolean("agentWindow"))
         }
         val turns = root.getJSONArray("turns").mapRows { Turn.read(it) }.associateBy { it.target }
+        val sessions = mutableMapOf<String, List<Session>>()
+        val versions = mutableMapOf<String, String>()
+        val saved = mutableMapOf<String, Long>()
+        val indexes = root.optJSONArray("sessions") ?: JSONArray()
+        for (i in 0 until indexes.length()) runCatching {
+            val item = indexes.getJSONObject(i)
+            val target = item.getString("target")
+            val at = item.getLong("savedAt")
+            require(windows.any { it.target == target } && now - at in 0L..days * 86_400_000L)
+            val rows = item.getJSONArray("rows").mapRows { it.sessionRow() }
+            require(rows.distinctBy { it.key }.size == rows.size)
+            sessions[target] = rows
+            saved[target] = at
+            item.optString("version").takeIf { it.isFingerprint() }?.let { versions[target] = it }
+        }
         val restored = pc.disconnected(pc.status).copy(windows = windows, turns = turns, sequence = root.getLong("sequence"),
+            sessions = sessions, stableLists = emptyMap(), staleSessions = sessions.keys, sessionVersions = versions, sessionSavedAt = saved,
             tasks = retainTasks(root.getJSONArray("tasks").mapRows { Task.read(it) }))
         val pages = root.optJSONArray("history")
         if (pages != null) restoreHistory((0 until minOf(12, pages.length())).mapNotNull { index ->
@@ -257,9 +208,11 @@ internal class OfflineCache(private val app: CourierApp) {
                         readBlocked.remove(pin)
                     }
                     // Reserve space for per-row metadata, encryption and SQLite pages.
-                    val bytes = SnapshotCodec.encode(pc, settings.limit * 3 / 4, System.currentTimeMillis(), history) ?: return@execute
                     directory.mkdirs()
-                    database(pin).write(bytes)
+                    val db = database(pin)
+                    val records = db.writer.build(pc, settings.limit * 3 / 4, System.currentTimeMillis(),
+                        history, app.cacheRank(pc)) ?: return@execute
+                    db.writeRecords(records)
                     file(pin).delete()
                     trim(settings)
                     if (issues[pin] != CacheIssue.INVALID) issues.remove(pin)
@@ -295,7 +248,7 @@ internal class OfflineCache(private val app: CourierApp) {
             pending.clear()
         }
         io.execute {
-            if (clear || !settings.cacheEnabled) { readBlocked.clear(); issues.clear() }
+            if (clear || !settings.cacheEnabled) { readBlocked.clear(); issues.clear(); databases.clear() }
             trim(if (clear) settings.copy(cacheEnabled = false) else settings)
             if (clear) main.post { app.note("已清除离线缓存") }
         }

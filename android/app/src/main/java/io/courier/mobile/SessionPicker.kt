@@ -11,6 +11,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import kotlinx.coroutines.flow.first
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -47,14 +48,30 @@ internal fun List<MarkedSession>.matchingSessions(query: String): List<MarkedSes
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun SessionPicker(app: CourierApp, pc: Pc, target: String, switchable: Boolean,
-                           dismiss: () -> Unit, choose: (String) -> Unit) {
+                           switching: Boolean, problem: String, dismiss: () -> Unit, choose: (String) -> Unit) {
     val pin = pc.endpoint.pin
+    val live = pc.live(target)
+    val legacyTab = pc.legacyTab(target)
+    LaunchedEffect(pin, target, pc.lastOnline, live, legacyTab) {
+        if (!live) return@LaunchedEffect
+        if (legacyTab != null && target in pc.sessionRequests) {
+            snapshotFlow { app.pcs[pin]?.sessionRequests?.get(target) }.first { it == null }
+            if (app.pcs[pin]?.legacyTab(target) != legacyTab) return@LaunchedEffect
+        }
+        app.loadSessions(pin, target, refresh = legacyTab != null)
+    }
     val sessions = pc.sessions[target]
+    val loading = target in pc.sessionRequests
+    val failed = target in pc.sessionErrors
     var query by rememberSaveable(pin, target) { mutableStateOf("") }
     var filter by rememberSaveable(pin, target) { mutableStateOf(SessionFilter.All) }
     var revision by remember(pin, target) { mutableIntStateOf(0) }
-    val rows = remember(pin, target, sessions, revision) {
-        sessions.orEmpty().map { MarkedSession(it, app.marks(pin, target, it.key)) }
+    val selected = pc.pickerSelection(target)
+    val rows = remember(pin, target, sessions, revision, selected) {
+        sessions.orEmpty().map { row ->
+            val current = row.key == selected
+            MarkedSession(if (current == row.selected) row else row.copy(selected = current), app.marks(pin, target, row.key))
+        }
             .sortedByDescending { it.marks }
     }
     val matches = remember(rows, query) { rows.matchingSessions(query) }
@@ -62,15 +79,32 @@ internal fun SessionPicker(app: CourierApp, pc: Pc, target: String, switchable: 
     val list = rememberLazyListState()
     LaunchedEffect(query, filter) { list.scrollToItem(0) }
 
-    ModalBottomSheet(onDismissRequest = dismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+    // A cached list can put the old tab first. LazyColumn normally keeps
+    // that key visible when the fresh list inserts the current tab above it.
+    // Preserve the top edge, but never move a reader already scrolling.
+    val topBeforeRefresh = remember(list) {
+        derivedStateOf { !list.canScrollBackward && !list.isScrollInProgress }
+    }.value
+    LaunchedEffect(visible.firstOrNull()?.row?.key) {
+        if (topBeforeRefresh && !list.isScrollInProgress) list.requestScrollToItem(0)
+    }
+
+    val locked by rememberUpdatedState(switching)
+    ModalBottomSheet(onDismissRequest = dismiss, sheetState = rememberModalBottomSheetState(
+        skipPartiallyExpanded = true, confirmValueChange = { !locked || it != SheetValue.Hidden }),
         containerColor = Color.White, contentColor = ink, dragHandle = null) {
         Column(Modifier.fillMaxWidth().fillMaxHeight(.91f)) {
             Row(Modifier.fillMaxWidth().padding(start = 20.dp, end = 8.dp, top = 8.dp),
                 verticalAlignment = Alignment.CenterVertically) {
                 Text("切换会话", Modifier.weight(1f), fontWeight = FontWeight.Bold, fontSize = 21.sp)
-                if (!switchable) Label("仅查看")
-                IconButton(dismiss) { Icon(Icons.Filled.Close, "关闭", tint = muted) }
+                if (!switchable && !switching) Label("仅查看")
+                IconButton({ app.loadSessions(pin, target, refresh = true) }, enabled = live && !loading && !switching) {
+                    Icon(Icons.Filled.Refresh, "刷新会话")
+                }
+                IconButton(dismiss, enabled = !switching) { Icon(Icons.Filled.Close, "关闭", tint = muted) }
             }
+            if (switching) LinearProgressIndicator(Modifier.fillMaxWidth())
+            else if (problem.isNotEmpty()) Label(problem, rust, modifier = Modifier.padding(horizontal = 16.dp))
             TextField(query, { query = it }, Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 6.dp),
                 singleLine = true, shape = RoundedCornerShape(14.dp),
                 placeholder = { Text("搜索标题或项目", color = muted, maxLines = 1, overflow = TextOverflow.Ellipsis) },
@@ -96,7 +130,7 @@ internal fun SessionPicker(app: CourierApp, pc: Pc, target: String, switchable: 
             }
             LazyColumn(Modifier.weight(1f).fillMaxWidth(), state = list,
                 contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp)) {
-                if (visible.isEmpty()) item {
+                if (visible.isEmpty() && !loading && !failed) item {
                     Label(when {
                         sessions == null -> "正在读取…"
                         query.isNotBlank() -> "没有匹配的会话"
@@ -107,10 +141,20 @@ internal fun SessionPicker(app: CourierApp, pc: Pc, target: String, switchable: 
                     }, modifier = Modifier.padding(horizontal = 12.dp, vertical = 24.dp))
                 }
                 items(visible, key = { it.row.key }) { item ->
-                    SessionRow(item, switchable, Modifier.animateItem(), choose) { flag ->
+                    SessionRow(item, !switching && switchable && live && (target !in pc.staleSessions || "sessionLookup" in pc.features), Modifier.animateItem(), choose) { flag ->
                         app.mark(pin, target, item.row.key, item.marks xor flag)
                         revision++
                     }
+                }
+                if (loading || failed || !live) item {
+                    Label(when {
+                        !live -> "等待重新连接"
+                        failed -> "会话读取未完成，点右上角刷新"
+                        sessions.isNullOrEmpty() -> "正在读取…"
+                        target in pc.staleSessions -> "正在核对会话…"
+                        else -> "正在加载剩余会话…"
+                    },
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp))
                 }
             }
         }

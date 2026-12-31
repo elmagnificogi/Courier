@@ -23,9 +23,9 @@ import { MobileStore, sha, type Task } from "../mobile/store";
 // same-title logs. No artificial gap between the terminal frame and next send.
 export async function testAgentsPhone(root:string, pin:string, tls:{key:string;cert:string;servername:string}) {
   const dir = join(root,"agents-phone");
-  const target = "cursor:uia-test", session = "tab-a", title = "Duplicate title";
+  const target = "cursor:uia-test", session = sha("agent:p:current"), title = "Duplicate title";
   const info = {target,title:"Cursor Agents",ide:"cursor" as const,agentWindow:true};
-  let frame: CursorFrame = {stamp:sha("ui"),tab:title,tabId:"tab",tabs:[{key:session,title,selected:true}],
+  let frame: CursorFrame = {stamp:sha("ui"),tab:title,tabId:"tab",activeChatKey:"agent:p:current",tabs:[{key:"tab-a",title,selected:true}],
     prompt:"",text:"",busy:false,stop:false,submit:false,freeform:false,question:"",choices:[],selected:[],
     hint:"",available:true,minimized:false};
   const file = join(dir,"selected.jsonl"), other = join(dir,"other.jsonl");
@@ -38,7 +38,8 @@ export async function testAgentsPhone(root:string, pin:string, tls:{key:string;c
   ].map(r=>JSON.stringify(r)+"\n").join("");
   const inputs:string[] = [];
   const sidebar=[{key:"agent:p:current",title,project:"p"},{key:"agent:p:next",title:"Another",project:"p"}];
-  let scans=0;
+  let scans=0, redrawReads=0;
+  let redraw=false;
   const access = {
     cursor:{windows:async()=>{scans++;return [info];},openAgents:async()=>{throw Error("unexpected launch");}},
     codex:()=>undefined, close:()=>{},
@@ -54,16 +55,28 @@ export async function testAgentsPhone(root:string, pin:string, tls:{key:string;c
       }
       if (op==="switch") {
         const next=sidebar.find(s=>s.key===prompt)!;
-        const key=next.title===title ? session : sha(next.key);
-        frame={...frame,tab:next.title,tabId:key,stamp:key,tabs:[{title:next.title,key,selected:true}],
+        const key="tab-"+next.key;
+        frame={...frame,activeChatKey:next.key,tab:next.title,tabId:key,stamp:key,tabs:[{title:next.title,key,selected:true}],
           text:next.title===title ? "" : "new chat body"};
         return frame;
       }
       if (op==="send") {
         inputs.push(prompt!);
+        if (inputs.length===2) {
+          redraw=true;
+          try {
+            for (let i=0; i<100 && !redrawReads; i++) await delay(20);
+          } finally { redraw=false; }
+        }
         await delay(20);
         appendFileSync(file,pair(Date.now(),prompt!,"answer "+inputs.length));
-      } else assert.equal(op,"read");
+      } else {
+        assert.equal(op,"read");
+        if (redraw) {
+          redrawReads++;
+          return {...frame,available:false,tabs:[],tab:"",tabId:"",activeChatKey:null};
+        }
+      }
       return frame;
     },undefined,undefined,{find:async(_title,_issue,choose)=>choose?.([row(other),row(file)])})
   };
@@ -151,7 +164,12 @@ export async function testAgentsPhone(root:string, pin:string, tls:{key:string;c
       for (const text of reopen ? prompts.slice(4) : prompts.slice(0,4)) {
         const id=randomUUID();
         socket.send(JSON.stringify({type:"send",target,revision:view!.revision,id,text}));
+        if (text===prompts[1]) {
+          await wait(()=>redraw || redrawReads>0);
+          socket.send(JSON.stringify({type:"refresh"}));
+        }
         await wait(()=>result?.id===id);
+        if (inputs.length===2) assert.ok(redrawReads>0,"poll raced the second send");
         assert.equal(result!.status,"done",result!.text);
         assert.equal(result!.text,"answer "+inputs.length);
         assert.ok(result!.turnId && result!.turnId!==lastTurn);

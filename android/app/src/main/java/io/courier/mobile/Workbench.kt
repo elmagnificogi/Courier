@@ -19,7 +19,6 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import java.util.UUID
-import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
@@ -57,6 +56,38 @@ fun CourierApp.rememberSession(d: Destination) {
     bookmarks.edit().putString("last",
         obj("pin" to d.pin, "target" to d.target, "session" to d.session).toString())
         .putString(key, recent.joinToString("\n")).apply()
+    cache.schedule(d.pin)
+}
+
+// Only immutable PC state and local preferences are read by the cache worker.
+internal fun CourierApp.cacheRank(pc: Pc): SessionRank {
+    val pin = pc.endpoint.pin
+    val last = lastOpened()?.tag
+    val recent = bookmarks.getString("$pin.recent", "").orEmpty().lines()
+    val active = mutableSetOf<Pair<String, String>>()
+    for (task in pc.tasks) if (task.unfinished) active.add(task.target to task.session)
+    for (turn in pc.turns.values) if (turn.busy || turn.approval != null || turn.question.isNotBlank())
+        active.add(turn.target to turn.historySession)
+    for (lane in pc.lanes) if (lane.items.isNotEmpty()) active.add(lane.target to lane.session)
+    val flags = mutableMapOf<String, Int>()
+    for ((key, value) in bookmarks.all) if (key.startsWith("$pin.") && value is Int) flags[key] = value
+    return CachePriority(pin, last, recent, flags, active)
+}
+
+// Value equality allows a truncated list to be reused across stream updates,
+// but a change in any of the ranking inputs immediately reselects its rows.
+internal data class CachePriority(
+    val pin: String, val last: String?, val recent: List<String>, val flags: Map<String, Int>,
+    val active: Set<Pair<String, String>>
+) : SessionRank {
+    override fun invoke(target: String, key: String): Int {
+        val session = key.removePrefix("history:")
+        val tag = Destination(pin, target, session).tag
+        val marks = if (flags.isEmpty()) 0 else flags.getOrDefault(draftKey(pin, target, session), 0) or
+            flags.getOrDefault(draftKey(pin, target, "history:$session"), 0)
+        return historyPriority(last == tag, false, marks, recent, tag) +
+            if (target to session in active || target to key in active) 2048 else 0
+    }
 }
 
 internal fun CourierApp.priorityHistory(pc: Pc): List<Turn> {
@@ -87,6 +118,7 @@ fun CourierApp.marks(pin: String, target: String, key: String) = bookmarks.getIn
 fun CourierApp.mark(pin: String, target: String, key: String, value: Int) {
     val id = draftKey(pin, target, key)
     bookmarks.edit().apply { if (value == 0) remove(id) else putInt(id, value) }.apply()
+    cache.schedule(pin)
 }
 
 fun messageTime(at: Long) = if (at > 0)
@@ -171,21 +203,23 @@ fun Pc.historyTargets() = windows.map { it.target }.filter {
     live(it) && (it == "codex:local" || it.startsWith("cursor:uia-"))
 }.distinct()
 
-// Cursor's live tab keys need not be session IDs. Only index its known history
-// records here. Opening an unrelated window by title would be ambiguous.
+// Agents exposes addressable project/chat keys. Ordinary Cursor's open
+// tab keys can differ from transcript IDs, so only index its history.
 fun Pc.searchDesk(query: String): List<DeskRow> {
     val rows = dashboard(this)
     if (query.isEmpty()) return rows
     val hostMatch = endpoint.name.contains(query, true)
     val indexed = historyTargets().flatMap { target ->
+        val agents = windows.any { it.target == target && it.agentWindow }
         sessions[target].orEmpty().mapNotNull { row ->
-            if (target != "codex:local" && !row.key.startsWith("history:")) return@mapNotNull null
+            if (row.key == "live" || row.key.startsWith("project:")) return@mapNotNull null
+            if (target != "codex:local" && !agents && !row.key.startsWith("history:")) return@mapNotNull null
             val session = row.key.removePrefix("history:")
             if (session.isBlank()) return@mapNotNull null
             val project = row.projectLabel.ifEmpty { row.project }
             if (!hostMatch && !row.title.contains(query, true) && !project.contains(query, true)) return@mapNotNull null
             DeskRow(Destination(endpoint.pin, target, session), row.title, project,
-                if (target == "codex:local") "本机会话" else "只读历史", 6, 0)
+                if (target == "codex:local") "本机会话" else if (agents) "Cursor Agents" else "只读历史", 6, 0)
         }
     }
     val ids = indexed.mapTo(mutableSetOf()) { it.dest.target to it.dest.session }
@@ -263,12 +297,27 @@ internal fun Destination.switchKey(rows: List<Session>): String? {
     return session.takeIf { rows.any { it.key == session } }
 }
 
+// Never synthesize a switch for a project, a new chat or an unverified CDP
+// tab. New PCs can resolve a saved ID themselves before changing selection.
+internal fun Destination.lookupKey(pc: Pc): String? {
+    if (pin != pc.endpoint.pin || !pc.live(target)) return null
+    val window = pc.windows.firstOrNull { it.target == target } ?: return null
+    if ("sessionLookup" in pc.features && "switchAck" in pc.features && session.isNotBlank() &&
+        session != "live" && !session.startsWith("history:") && !session.startsWith("project:")) {
+        if (target == "codex:local" || target.startsWith("cursor:uia-") && window.agentWindow) return session
+        if (target.startsWith("cursor:uia-") && session.matches(Regex("(?i)[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")))
+            return "history:$session"
+    }
+    if (target in pc.staleSessions) return null
+    return switchKey(pc.sessions[target].orEmpty())
+}
+
 internal fun Destination.switchCommand(from: Pc, current: Pc): JSONObject? {
     val turn = current.turns[target] ?: return null
     if (pin != current.endpoint.pin || pin != from.endpoint.pin || !current.live(target) ||
         !from.live(target) || from.lastOnline != current.lastOnline || matches(current) ||
         from.turns[target]?.draftScope != turn.draftScope) return null
-    val key = switchKey(current.sessions[target].orEmpty()) ?: return null
+    val key = lookupKey(current) ?: return null
     return obj("type" to "switch", "target" to target, "revision" to turn.revision, "key" to key)
 }
 
@@ -293,21 +342,15 @@ internal fun OpenSession(app: CourierApp, pc: Pc, d: Destination, back: () -> Un
             val ack = "switchAck" in pc.features
             if (!sent) {
                 val from = app.pcs[d.pin] ?: return@LaunchedEffect
-                if (attempt > 0 || d.switchKey(from.sessions[d.target].orEmpty()) == null) {
-                    val list = obj("type" to "sessions", "target" to d.target)
-                    val loaded = withTimeoutOrNull(12000) {
-                        if (ack) {
-                            app.request(d.pin, list.put("id", UUID.randomUUID().toString()))
-                            true
-                        } else {
-                            app.pcs[d.pin] = from.copy(sessions = from.sessions - d.target)
-                            if (!app.send(d.pin, list)) false else {
-                                snapshotFlow { app.pcs[d.pin]?.sessions?.get(d.target) }.filterNotNull().first()
-                                true
-                            }
-                        }
+                if (attempt > 0 || d.lookupKey(from) == null) {
+                    // The shared request owns its inactivity timeout. A large
+                    // index can legitimately arrive over many slower pages.
+                    val loaded = if (!app.loadSessions(d.pin, d.target, refresh = attempt > 0)) false else {
+                        val current = snapshotFlow { app.pcs[d.pin] }.first { it == null || d.target !in it.sessionRequests }
+                        current != null && current.live(d.target) && d.target !in current.sessionErrors &&
+                            d.target !in current.staleSessions && d.target in current.sessions
                     }
-                    if (loaded != true) {
+                    if (!loaded) {
                         error = "暂时无法读取会话列表。"
                         return@LaunchedEffect
                     }

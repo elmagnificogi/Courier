@@ -182,6 +182,7 @@ partial class CursorWindow {
         public int[] selected=new int[0];
         public object[] tabs=new object[0],sidebar;
         public bool sidebarIncomplete;
+        public string activeChatKey;
         public int queueCount;
         public string[] queueLabels=new string[0];
         [ScriptIgnore] public E queueButton;
@@ -391,6 +392,7 @@ partial class CursorWindow {
         f.tabNodes=tabs;
         f.tabs=tabs.Select(x=>(object)new{key=Hash(Id(x),Name(x)),title=Name(x),selected=x==active}).ToArray();
         f.tab=Name(active);
+        f.activeChatKey=ActiveChatKey(host,f.sidebarRoot,f.tab);
         // 3.37.7 exposes the editor and submit control under this container,
         // without the old wrapper. Scope both to the same unique composer.
         var inputs=all.Where(x=>Has(x,"ui-prompt-input")).ToArray();
@@ -897,6 +899,7 @@ partial class CursorWindow {
                 // verify a fresh message on this tab. Never click again.
                 break;
             }
+            Require(ready.queueCount==0,"Cursor 队列已变化，未点击发送。");
             Require(!ready.busy && ready.question=="" && SameDraftContext(before,ready,r.stoppedPrompt) &&
                 draft==Draft(r.text),"Cursor 对话或草稿已变化，未发送。");
             var button=ready.run;
@@ -945,15 +948,35 @@ partial class CursorWindow {
         var head=Only(Walk(section).Where(x=>Has(x,"ui-sidebar-section-head")));
         return Only(Walk(head).Where(x=>Has(x,"ui-sidebar-menu-button-trigger")&&x.Cached.ControlType==ControlType.Button));
     }
-    static IEnumerable<AgentChat> ProjectChats(E section,string prefix,string project) {
+    static IEnumerable<AgentChat> ProjectChats(E section,string prefix,string project,string filter=null) {
         foreach(var item in Walk(section).Where(x=>Has(x,"ui-sidebar-menu-item")&&x.Cached.ControlType==ControlType.ListItem)) {
             var trigger=Only(Walk(item).Where(x=>x.Cached.ControlType==ControlType.Button&&Has(x,"ui-sidebar-menu-button-trigger")));
             var title=Name(trigger);
-            if(title.Length==0 || title.Length>512 || !trigger.Cached.IsEnabled)continue;
+            if(title.Length==0 || title.Length>512 || (filter!=null&&title!=filter) || !trigger.Cached.IsEnabled)continue;
             var label=Only(Walk(trigger).Where(x=>Has(x,"ui-sidebar-menu-button-label")));
             if(label==null || Read(label)!=title)continue;
             yield return new AgentChat{key=prefix+Hash(prefix,title),title=title,project=project,trigger=trigger};
         }
+    }
+    // A tab title is only a filter. Require a single selected native
+    // sidebar trigger, scoped to the same project used by OpenAgentChat.
+    // Never expand hidden sections or focus controls during polling.
+    static string ActiveChatKey(Host host,E sidebar,string title) {
+        if(sidebar==null||title.Length==0)return null;
+        string match=null;
+        try {
+            foreach(var section in Walk(sidebar).Where(x=>Has(x,"ui-sidebar-section"))) {
+                var head=ProjectHeader(section);
+                if(head==null||Name(head)=="")continue;
+                var hits=ProjectChats(section,"",Name(head),title).Take(2).ToArray();
+                if(hits.Length!=1||!Selected(hits[0].trigger))continue;
+                if(match!=null)return null;
+                string prefix=ProjectPrefix(host,head);
+                match=prefix+Hash(prefix,title);
+            }
+        } catch(ElementNotAvailableException) { return null; }
+          catch(InvalidOperationException) { return null; }
+        return match;
     }
     static string ProjectPrefix(Host host,E head) {
         return "agent:"+Hash(host.target,Id(head),Name(head))+":";
@@ -1020,7 +1043,7 @@ partial class CursorWindow {
         // Keep sidebar order even if some sections take longer to render.
         // Don't guess between same-title siblings. Do not serialize UIA nodes.
         return pages.Where(p=>p!=null).SelectMany(p=>p).GroupBy(row=>row.key)
-            .Where(g=>g.Count()==1).Take(500).Select(g=>(object)g.First()).ToArray();
+            .Where(g=>g.Count()==1).Select(g=>(object)g.First()).ToArray();
     }
     static object[] AgentSessions(Host host,Frame f,bool preview=false) {
         var clock=Stopwatch.StartNew();
@@ -1068,15 +1091,21 @@ partial class CursorWindow {
                 for(int i=opened.Length-1;i>=0;i--)RestoreCollapsed(opened[i]);
             }
             if(preview && start==0 && sections.Length>batch) {
-                var first=UniqueChats(pages);
+                var first=UniqueChats(pages).Take(128).ToArray();
                 if(first.Length>1)Console.WriteLine(Json.Serialize(new{preview=new{tabs=f.tabs,sidebar=first}}));
             }
         }
-        return UniqueChats(pages);
+        // Keep each pipe frame under the serializer limit even for large projects.
+        var rows=UniqueChats(pages);
+        const int pageSize=128;
+        for(int i=0;i<rows.Length-pageSize;i+=pageSize)
+            Console.WriteLine(Json.Serialize(new{sidebarPage=rows.Skip(i).Take(pageSize)}));
+        return rows.Skip(rows.Length==0?0:((rows.Length-1)/pageSize)*pageSize).ToArray();
     }
     static Frame OpenAgentChat(Host h,Frame before,string key) {
         const string changed="会话列表已变化，请重新打开会话列表。";
         Require(CanBrowse(before),changed);
+        if(before.activeChatKey==key)return before;
         var section=Only(Walk(before.sidebarRoot).Where(x=>Has(x,"ui-sidebar-section")&&
             key.StartsWith(ProjectPrefix(h,ProjectHeader(x)),StringComparison.Ordinal)));
         var head=ProjectHeader(section);
@@ -1126,7 +1155,8 @@ partial class CursorWindow {
                     Thread.Sleep(j<2?30:100);
                     var after=Inspect(h);
                     if(after.available&&after.tab==chat.title&&after.stamp!=before.stamp&&after.tabId!=before.tabId&&
-                        (before.messageKey==""||after.messageKey!=before.messageKey))return after;
+                        (before.messageKey==""||after.messageKey!=before.messageKey)&&
+                        (after.activeChatKey==key||(after.activeChatKey==null&&before.tab!=chat.title)))return after;
                 }
                 throw new Fault("未能确认 Cursor Agents 已切换到所选会话，请刷新会话列表。");
             }
@@ -1264,6 +1294,7 @@ partial class CursorWindow {
         }else if(r.op=="new"&&!f.busy) {
             Invoke(f.create);
         }else if(r.op=="send"&&f.available&&!f.busy&&f.question=="") {
+            Require(f.queueCount==0,"Cursor 队列还有待处理的消息，请加入排队。");
             return SubmitDraft(h,f,r);
         }else throw new Fault("当前会话不支持此操作。");
         Thread.Sleep(180);

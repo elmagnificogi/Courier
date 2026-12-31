@@ -24,10 +24,17 @@ data class PastTurn(val id: String, val at: Long, val prompt: String, val steps:
 // Sending, approvals, drafts and queue operations always use the actual session.
 internal val Turn.historySession get() = historyOrigin.ifEmpty { session }
 
-internal fun Turn.keepHistory(previous: Turn?, tasks: List<Task>): Turn {
-    if (!cursorWindow || previous == null || target != previous.target || readOnly || !busy ||
-        turnId.isNotBlank() || tabKey.isBlank() || previous.tabKey != tabKey || workspace != previous.workspace ||
-        previous.historySession.isBlank() || previous.historySession == session || !session.isFingerprint()) return this
+internal fun Turn.keepHistory(previous: Turn?, tasks: List<Task>, agents: Boolean = false): Turn {
+    if (!cursorWindow || previous == null || target != previous.target || workspace != previous.workspace ||
+        previous.historySession.isBlank() || previous.historySession == session) return this
+    // A missing composer during an Agents redraw carries no session at all.
+    // Keep the reading key only. No draft, task, controls or live request can
+    // inherit the previous tab's identity, even across consecutive gaps.
+    if (agents && readOnly && session.isEmpty() && turnId.isEmpty() && prompt.isEmpty() &&
+        text.isEmpty() && question.isEmpty() && approval == null)
+        return copy(historyOrigin = previous.historySession)
+    if (readOnly || !busy || turnId.isNotBlank() || tabKey.isBlank() ||
+        previous.tabKey != tabKey || !session.isFingerprint()) return this
     if (previous.historyOrigin.isNotEmpty() && previous.session != session) return this
     val receipt = tasks.firstOrNull { it.target == target && it.session == previous.historySession } ?: return this
     if (!receipt.inFlight || receipt.waitingForDesktop || prompt.isBlank() || receipt.prompt.trim() != prompt.trim()) return this
@@ -355,6 +362,9 @@ internal fun conversationHistory(app: CourierApp, pc: Pc, turn: Turn, task: Task
                         it.copy(checkedAt = System.currentTimeMillis(), issue = null)
                     }
                 }
+                // A degraded result is the cached page, not a new boundary.
+                // Do not trim older pages or the live predecessor on that basis.
+                if (initial && result.degraded && rows.isNotEmpty()) return@launch
                 val page = result.rows
                 val origin = result.source
                 if (refresh) {
@@ -521,7 +531,9 @@ internal fun conversationHistory(app: CourierApp, pc: Pc, turn: Turn, task: Task
         (task.status == "done" || task.status == "interrupted") && recovered == null
     val behind = live && !pc.replaying && verifiedHead == head && !pc.caughtUp(verifiedSeq)
     val recheck = needsRead || degraded || auditError || behind || error.isNotEmpty() && verifiedHead != head
-    LaunchedEffect(recheck, head, app.visible, live) {
+    // A transfer on this PC postpones the final reconnect. Re-evaluate once it finishes.
+    val transferring = app.transfers.values.activeOn(key.pin)
+    LaunchedEffect(recheck, head, app.visible, live, transferring) {
         if (!recheck) { exhausted = false; return@LaunchedEffect }
         if (!app.visible || !live || head.busy || turn.questionHidden || turn.question.isNotBlank()) return@LaunchedEffect
         app.syncHealth.update(key) { it.copy(issue = when {
@@ -535,6 +547,7 @@ internal fun conversationHistory(app: CourierApp, pc: Pc, turn: Turn, task: Task
             snapshotFlow { loading }.first { !it }
             if (activeHead != head) return@LaunchedEffect
             if (stage < 3) loadPage(initial = true, repair = stage == 2, stage = stage + 1)
+            else if (transferring && !auditError && !turn.readOnly) return@LaunchedEffect
             else if (auditError || turn.readOnly || !app.repairLink(key, turn.turnId)) {
                 exhausted = true
                 app.syncHealth.update(key) { it.copy(issue = SyncProblem.RETRY) }
