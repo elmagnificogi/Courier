@@ -250,7 +250,7 @@ internal fun OutgoingMessage(prompt: String, at: Long, status: String = "", spin
             Label(if (at > 0) "我  " + messageTime(at) else "我")
         }
         SelectionContainer {
-            Text(prompt, Modifier.background(mint, rounded).padding(15.dp), color = ink, fontSize = CHAT_TEXT_SIZE_SP.sp)
+            Text(outgoingBubbleText(prompt), Modifier.background(mint, rounded).padding(15.dp), color = ink, fontSize = CHAT_TEXT_SIZE_SP.sp)
         }
         actions?.invoke()
     }

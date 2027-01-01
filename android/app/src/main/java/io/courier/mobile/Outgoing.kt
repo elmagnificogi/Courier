@@ -5,6 +5,10 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 
+// Codex attachment prompts can end in a blank line even in cached transcripts.
+// Trim only for rendering so receipt matching and retries keep the original text.
+internal fun outgoingBubbleText(prompt: String) = prompt.trimEnd()
+
 // A task receipt and a chat snapshot are separate events. Neither a busy
 // flag nor a repeated prompt is enough to identify the new message.
 internal fun Draft.inTranscript(turn: Turn, additions: List<String>): Boolean {
@@ -89,8 +93,8 @@ internal fun LocalMessage(message: Draft, pc: Pc, turn: Turn?, accepted: Boolean
                           retry: () -> Unit, restore: () -> Unit) {
     val sending = !accepted && !message.retry && pc.online
     val status = if (accepted) message.receiptLabel(pc) else message.deliveryLabel(pc.online)
-    if (sending || accepted) OutgoingMessage(message.text.trim(), message.sentAt, status, sending)
-    else OutgoingMessage(message.text.trim(), message.sentAt, status) {
+    if (sending || accepted) OutgoingMessage(message.text, message.sentAt, status, sending)
+    else OutgoingMessage(message.text, message.sentAt, status) {
         Row {
             if (turn != null && message.canRetry(pc, turn)) TextButton(retry) {
                 Text(if (message.rejected) "重试" else "用原编号重试")

@@ -29,11 +29,12 @@ class RecentHistoryTest {
 
             ## My request:
         """.trimIndent().replace("\n", "\r\n") + "\r\n"
-        val raw = metadata + "有一个报错了"
+        val raw = metadata + "有一个报错了\n"
         val item = row("one", raw).put("prompt", raw)
             .put("steers", JSONArray(listOf(metadata + "补充一张", "继续"))).put("steerOffsets", JSONArray(listOf(2, 4)))
         val history = readHistoryPage(key, page(item)).rows.single()
-        assertEquals("有一个报错了", history.prompt)
+        assertEquals("有一个报错了\n", history.prompt)
+        assertEquals("有一个报错了", outgoingBubbleText(history.prompt))
         assertEquals(raw, history.text)
         assertEquals(listOf("补充一张", "继续"), history.steers)
         assertEquals(listOf(2, 4), history.steerOffsets)

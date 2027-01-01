@@ -4,6 +4,13 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class OutgoingTest {
+    @Test fun outgoingBubbleDropsTrailingBlankLinesButPreservesIndentationAndParagraphs() {
+        assertEquals("有一个报错了", outgoingBubbleText("有一个报错了\n"))
+        val body = "    第一行\r\n\r\n  第二行"
+        assertEquals(body, outgoingBubbleText(body + "\r\n \t\r\n"))
+        assertEquals(body, outgoingBubbleText(body))
+    }
+
     private val old = Turn("codex:local", "test", "s", "r1", "继续", "旧结果",
         false, false, "", emptyList(), false, turnId = "one")
     private val draft = Draft("继续", "r1", "send", sentAt = 100, previousTurn = "one")
