@@ -91,6 +91,8 @@ npm run build
 
 在 Git 仓库上用离线包会留下未提交的文件改动。平时用 Git 的，建议继续用 Git 更新。
 
+如果 1.0.2 源码版因 GitHub 或 npm 连接问题无法在线更新，可用 [Git 离线升级工具](../scripts/windows/git-offline-1.0.4/README.md) 快进到 1.0.4，保留 Git 提交历史。
+
 ## 排查启动问题
 
 | 现象 | 先查什么 |
