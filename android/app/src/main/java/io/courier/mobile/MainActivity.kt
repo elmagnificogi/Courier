@@ -59,7 +59,7 @@ class MainActivity : ComponentActivity() {
     private fun receive(intent: Intent) {
         if (intent.action == Intent.ACTION_SEND || intent.action == Intent.ACTION_SEND_MULTIPLE) {
             app.incoming = runCatching { readShare(this, intent) }.getOrElse {
-                app.note("请分享文字或最多 8 个可读取的文件。")
+                app.note("请分享文字或最多 $MAX_ATTACHMENTS 个可读取的文件。")
                 null
             }
         } else if (intent.component?.className == SESSION_NOTIFICATION) {
@@ -132,6 +132,7 @@ fun Home(app: CourierApp) {
     val pcs = app.settings.ordered(app.pcs.values).sortedByDescending { it.endpoint.pin == app.settings.defaultPc }
     var requested by rememberSaveable { mutableStateOf<String?>(null) }
     var ticket by rememberSaveable { mutableStateOf("") }
+    fun closeDestination() { target = ""; requested = null; ticket = "" }
     LaunchedEffect(app.destination) {
         val d = app.destination ?: return@LaunchedEffect
         app.destination = null
@@ -146,6 +147,7 @@ fun Home(app: CourierApp) {
         requested = d.session
     }
     fun showComputer(pin: String) {
+        closeDestination()
         if (HomeTab.Computers in tabs) selectTab(HomeTab.Computers)
         else detailPin = pin
     }
@@ -166,18 +168,20 @@ fun Home(app: CourierApp) {
     }
     val current = app.pcs[selected]
     if (current != null && target.isNotEmpty()) {
-        val back = { target = ""; requested = null; ticket = "" }
-        BackHandler { back() }
-        val route = requested?.let { Destination(selected, target, it, ticket) }
+        BackHandler { closeDestination() }
+        // A second link to another message in the same chat only changes the scroll target.
+        val route = requested?.let { Destination(selected, target, it) }
         if (route != null && !route.matches(current)) key(route) {
-            OpenSession(app, current, route, back)
+            // Keep the original list, filters and scroll position until the exact chat arrives.
+            AwaitSession(app, current, route, ::closeDestination)
         }
         else {
             if (route != null && current.live(target)) LaunchedEffect(route) { requested = null }
-            key(selected, target) { Conversation(app, current, target, back, ticket) { ticket = "" } }
+            key(selected, target) { Conversation(app, current, target, ::closeDestination, ticket) { ticket = "" } }
+            return
         }
-        return
     }
+    val opening = current != null && target.isNotEmpty()
     @Composable
     fun computerCard(pc: Pc) {
         DeviceCard(app, pc, app.settings.hideIp, reconnect = { app.reconnect(pc.endpoint.pin) }) {
@@ -195,14 +199,17 @@ fun Home(app: CourierApp) {
                 Text("Courier", fontWeight = FontWeight.Bold, fontSize = 30.sp, letterSpacing = (-1).sp)
                 Label(pcs.count { it.online }.toString() + " 台在线  /  共 " + pcs.size + " 台电脑")
             }
-            FilledTonalIconButton(onClick = { pcs.forEach {
+            if (opening) IconButton({ closeDestination() }) {
+                CircularProgressIndicator(Modifier.size(32.dp), strokeWidth = 2.dp)
+                Icon(Icons.Default.Close, "取消等待会话", tint = pine)
+            } else FilledTonalIconButton(onClick = { pcs.forEach {
                 if (it.online) app.send(it.endpoint.pin, obj("type" to "refresh")) else app.reconnect(it.endpoint.pin)
             } }) { Icon(Icons.Default.Refresh, "刷新连接") }
-            Button(onClick = { pairing = true }, contentPadding = PaddingValues(horizontal = 14.dp)) {
+            Button(onClick = { closeDestination(); pairing = true }, contentPadding = PaddingValues(horizontal = 14.dp)) {
                 Icon(Icons.Default.Add, null); Text("配对")
             }
             val hasUpdate = app.hasUpdate
-            IconButton({ settingsOpen = true }) {
+            IconButton({ closeDestination(); settingsOpen = true }) {
                 BadgedBox(badge = { if (hasUpdate) UpdateDot() }) {
                     Icon(Icons.Default.Settings, if (hasUpdate) "设置，有可用更新" else "设置", tint = pine)
                 }
@@ -218,10 +225,11 @@ fun Home(app: CourierApp) {
         if (tabs.isNotEmpty()) Row(Modifier.fillMaxWidth().padding(horizontal = 18.dp), horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically) {
             tabs.forEach { tab ->
-                key(tab) { FilterChip(page == tab, { selectTab(tab) }, { Text(tab.label) }) }
+                key(tab) { FilterChip(page == tab, { closeDestination(); selectTab(tab) }, { Text(tab.label) }) }
             }
             Spacer(Modifier.weight(1f))
             if (canSearch) IconButton({
+                closeDestination()
                 searching = !searching
                 query = ""
                 focus = DeskFilter.All
@@ -229,7 +237,7 @@ fun Home(app: CourierApp) {
                 if (searching) "退出搜索" else "跨电脑搜索", tint = pine) }
         }
         if (showSearch) {
-            BackHandler { searching = false; query = "" }
+            BackHandler(enabled = !opening) { searching = false; query = "" }
             OutlinedTextField(query, { query = it.take(100) },
                 Modifier.fillMaxWidth().padding(horizontal = 16.dp), singleLine = true, shape = rounded,
                 placeholder = { Text(if (page == HomeTab.Workbench) "搜索电脑、项目、会话或任务" else "搜索电脑、提问或回复") })
@@ -270,7 +278,7 @@ fun Home(app: CourierApp) {
                 Column(Modifier.fillMaxWidth().padding(top = 24.dp), horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     Label("首页标签已全部隐藏")
-                    FilledTonalButton({ settingsOpen = true }) { Text("设置首页标签") }
+                    FilledTonalButton({ closeDestination(); settingsOpen = true }) { Text("设置首页标签") }
                 }
             }
             if (page == HomeTab.Workbench && pcs.isNotEmpty()) {

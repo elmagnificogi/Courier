@@ -662,9 +662,8 @@ fun Conversation(app: CourierApp, pc: Pc, target: String, back: () -> Unit, tick
     }
     if (files && turn != null) key(draftId) {
         FilePanel(app, pc, editable && !turn.readOnly && !answering && !approval, { files = false }) { attachment ->
-            val current = app.drafts[draftId]
-            val value = (current.text.trimEnd() + "\n" + attachment).trimStart()
-            if (current.locked || value.length > 16000) app.note("请先处理原草稿或减少输入内容。")
+            val value = app.drafts[draftId].appendAttachments(attachment)
+            if (value == null) app.note("请先处理原草稿或减少输入内容。")
             else {
                 edit(value)
                 files = false

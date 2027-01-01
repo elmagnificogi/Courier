@@ -15,7 +15,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import java.util.UUID
@@ -321,85 +321,83 @@ internal fun Destination.switchCommand(from: Pc, current: Pc): JSONObject? {
     return obj("type" to "switch", "target" to target, "revision" to turn.revision, "key" to key)
 }
 
-@Composable
-internal fun OpenSession(app: CourierApp, pc: Pc, d: Destination, back: () -> Unit) {
-    val live = pc.live(d.target)
-    var sent by rememberSaveable { mutableStateOf(false) }
-    var attempt by remember { mutableIntStateOf(0) }
-    var error by remember(live, pc.online, pc.lastOnline, attempt) { mutableStateOf("") }
+// A rejected Cursor switch can race a newer view. Re-read once, without
+// repeating the click or inferring success from a task, title or acknowledgement.
+internal suspend fun Destination.awaitSession(
+    origin: Pc, states: Flow<Pc?>, sent: Boolean, refresh: () -> Unit,
+    load: () -> Boolean, switch: suspend (JSONObject) -> Unit,
+    timeoutMs: Long = 12_000, refreshMs: Long = 2_500
+) {
+    if (matches(origin)) return
+    check(origin.online) { "电脑离线，请先重连。" }
+    fun connected(pc: Pc?) = pc != null && pc.endpoint.pin == pin && pc.online && pc.lastOnline == origin.lastOnline
+    suspend fun waitForView(timeout: Long): Boolean = withTimeoutOrNull(timeout) {
+        val result = states.first { !connected(it) || it != null && it.live(target) && matches(it) }
+        connected(result)
+    } == true
 
-    // Home opens Conversation only after the requested view arrives. Streaming
-    // frames, a rotation or a reconnect must not repeat an issued switch.
-    LaunchedEffect(live, pc.online, pc.lastOnline, attempt) {
-        if (!pc.online) return@LaunchedEffect
-        if (!live) {
-            if (attempt > 0) app.send(d.pin, obj("type" to "refresh"))
-            delay(8000)
-            error = "暂时无法读取原窗口。"
-            return@LaunchedEffect
+    if (!sent) {
+        val from = if (origin.live(target)) origin else {
+            refresh()
+            withTimeoutOrNull(8_000) { states.first { !connected(it) || it?.live(target) == true } }
         }
+        check(from != null && connected(from) && from.live(target)) { "暂时无法读取原窗口。" }
+        if (matches(from)) return
+        if (lookupKey(from) == null) {
+            check(load()) { "暂时无法读取会话列表。" }
+            val loaded = states.first { !connected(it) || it == null || target !in it.sessionRequests }
+            check(loaded != null && connected(loaded) && loaded.live(target) && target !in loaded.sessionErrors &&
+                target !in loaded.staleSessions && target in loaded.sessions) { "暂时无法读取会话列表。" }
+        }
+        val current = states.first()
+        check(current != null && connected(current)) { "连接已变化，请重新选择。" }
+        if (matches(current)) return
+        val command = checkNotNull(switchCommand(from, current)) { "未找到原会话，请从会话列表重新选择。" }
         try {
-            val ack = "switchAck" in pc.features
-            if (!sent) {
-                val from = app.pcs[d.pin] ?: return@LaunchedEffect
-                if (attempt > 0 || d.lookupKey(from) == null) {
-                    // The shared request owns its inactivity timeout. A large
-                    // index can legitimately arrive over many slower pages.
-                    val loaded = if (!app.loadSessions(d.pin, d.target, refresh = attempt > 0)) false else {
-                        val current = snapshotFlow { app.pcs[d.pin] }.first { it == null || d.target !in it.sessionRequests }
-                        current != null && current.live(d.target) && d.target !in current.sessionErrors &&
-                            d.target !in current.staleSessions && d.target in current.sessions
-                    }
-                    if (!loaded) {
-                        error = "暂时无法读取会话列表。"
-                        return@LaunchedEffect
-                    }
-                }
-                val current = app.pcs[d.pin] ?: return@LaunchedEffect
-                if (d.matches(current)) return@LaunchedEffect
-                val command = d.switchCommand(from, current)
-                if (command == null) {
-                    error = "无法打开原会话，请重试或在电脑上查看。"
-                    return@LaunchedEffect
-                }
-                sent = true
-                if (ack) {
-                    // Another refresh may be in flight when the switch succeeds.
-                    // Reject immediately on error, but allow the matching view to follow its ack.
-                    val matched = withTimeoutOrNull(12000) {
-                        app.request(d.pin, command.put("id", UUID.randomUUID().toString()))
-                        snapshotFlow { app.pcs[d.pin]?.let(d::matches) == true }.first { it }
-                    }
-                    if (matched == true) return@LaunchedEffect
-                    error = "尚未收到原会话的内容。"
-                    return@LaunchedEffect
-                }
-                if (!app.send(d.pin, command)) {
-                    error = "无法打开原会话，请重试。"
-                    return@LaunchedEffect
-                }
-            }
-            delay(12000)
-            error = "尚未收到原会话的内容。"
-        } catch (failure: Exception) {
+            switch(command)
+        } catch (failure: IllegalStateException) {
             currentCoroutineContext().ensureActive()
-            error = (failure as? IllegalStateException)?.message.orEmpty().ifBlank { "连接中断，请重试。" }
+            val latest = states.first()
+            if (!target.startsWith("cursor:uia-") || latest == null || !connected(latest)) throw failure
+            if (latest.live(target) && matches(latest)) return
+            refresh()
+            if (waitForView(refreshMs)) return
+            throw failure
         }
     }
-    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(18.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        TextButton(back) { Text("‹  返回") }
-        if (pc.online && error.isEmpty()) {
-            LinearProgressIndicator(Modifier.fillMaxWidth())
-            return@Column
+    check(waitForView(timeoutMs)) { "尚未收到原会话的内容。" }
+}
+
+@Composable
+internal fun AwaitSession(app: CourierApp, pc: Pc, d: Destination, cancel: () -> Unit) {
+    var sent by rememberSaveable { mutableStateOf(false) }
+    // Keep a single action across recompositions. After rotation, only observe
+    // the pending result. Home owns navigation as well as the Back action.
+    LaunchedEffect(d) {
+        try {
+            d.awaitSession(pc, snapshotFlow { app.pcs[d.pin] }, sent,
+                refresh = { app.send(d.pin, obj("type" to "refresh")) },
+                load = { app.loadSessions(d.pin, d.target) },
+                switch = { command ->
+                    sent = true
+                    if ("switchAck" in pc.features) {
+                        val id = UUID.randomUUID().toString()
+                        val ack = withTimeoutOrNull(12_000) { app.request(d.pin, command.put("id", id)) }
+                            ?: error("暂未收到切换回执。")
+                        check(ack.optString("type") == "switchResult" && ack.optString("id") == id &&
+                            ack.optString("target") == d.target) { "未收到对应窗口的切换回执。" }
+                    } else check(app.send(d.pin, command)) { "连接中断，请重试。" }
+                })
+        } catch (failure: Exception) {
+            currentCoroutineContext().ensureActive()
+            if (app.pcs[d.pin]?.let(d::matches) == true) return@LaunchedEffect
+            cancel()
+            val reason = (failure as? IllegalStateException)?.message.orEmpty()
+            app.note(when (reason) {
+                "Cursor 窗口、会话或提问已变化，请核对后再操作。" -> "未能打开原会话，请从 Cursor 会话列表重新选择。"
+                "" -> "暂时无法打开会话，请重试。"
+                else -> reason
+            })
         }
-        Text(pc.endpoint.name, fontSize = 22.sp, fontWeight = FontWeight.Bold)
-        Label(if (pc.online) error else "电脑离线")
-        if (pc.online) OutlinedButton({ sent = false; attempt++ }) { Text("重试") }
-        else OutlinedButton({ app.reconnect(d.pin) }) { Text("重连电脑") }
-        val task = pc.tasks.find { (d.task.isEmpty() || it.id == d.task) && it.session == d.session && it.target == d.target }
-        LaunchedEffect(task?.id) { if (task != null) app.markRead(d.tag) }
-        if (task != null) TaskCard(task, pc.endpoint.name, showOpen = false, pc = pc, open = back)
-        else if (d.task.isNotBlank()) Label("原任务未同步或已过期。")
     }
 }

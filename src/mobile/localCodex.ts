@@ -8,7 +8,8 @@ import { createInterface } from "node:readline";
 import { TextSecurityGuard } from "../security/TextSecurityGuard";
 import type { BridgeResponse, SendPromptOptions } from "../types";
 import type { View, WindowInfo } from "./desktop";
-import { CodexQuestions, type QuestionDelivery, displayPrompt, itemPrompt, openQuestions, validAnswer, type AsyncQuestion, type QuestionItem } from "./codexQuestions";
+import { CodexQuestions, type QuestionDelivery, attachmentPrompt, displayPrompt, itemPrompt, openQuestions,
+  readAnswers, validAnswer, type AsyncQuestion, type QuestionItem } from "./codexQuestions";
 import { sha, type MobileStore, type Task } from "./store";
 
 import { activityLabel, type StepDetails } from "./steps";
@@ -302,8 +303,8 @@ function turnSteers(items: Item[], visible: Item[], length: number) {
       continue;
     }
     const raw = itemPrompt(item);
-    if (!raw.trim() || displayPrompt(raw) !== raw) continue;
-    const text = sanitize(raw).slice(0, 16000);
+    if (!raw.trim() || readAnswers(raw).length) continue;
+    const text = sanitize(attachmentPrompt(raw)).slice(0, 16000);
     if (text.length > remaining) break;
     remaining -= text.length;
     steers.push(text);
@@ -451,7 +452,7 @@ export class LocalCodex {
     return data.map(t => {
       const project = this.projects.get(t.cwd);
       return { key: t.id, project: sanitize(basename(t.cwd)), ...(project ? {projectKey: project.key, projectLabel: project.label} : {}),
-        title: sanitize((t.name || t.preview || "无标题").slice(0, 160)), selected: t.id === this.selected?.id };
+        title: sanitize((t.name || attachmentPrompt(t.preview || "无标题")).slice(0, 160)), selected: t.id === this.selected?.id };
     });
   }
 
@@ -645,7 +646,7 @@ export class LocalCodex {
     const view: View = { target, ...(phase ? {agentPhase:phase} : {}), ...(!pending ? answerBoundary(display, visible.filter(itemText).at(-1)) : {}),
       ...turnSteers(turn?.items ?? [], visible, display.length), ...this.store?.images.collect(session, turn?.items ?? []), turnId: turn?.id ?? "", startedAt: timestamp(turn?.startedAt), finishedAt: timestamp(turn?.completedAt),
       ...(project ? { projectKey: project.key } : {}), ...(workspace ? { workspace } : {}),
-      title: thread ? sanitize((thread.name || thread.preview || "本机会话").slice(0, 160)) :
+      title: thread ? sanitize((thread.name || attachmentPrompt(thread.preview || "本机会话")).slice(0, 160)) :
       "新任务 · " + (project?.label ?? basename(process.cwd())), session, prompt: sanitize(displayPrompt(prompt)).slice(0, 16000), text: display,
       busy: pending, stop: false, stopped: !pending && turn?.status === "interrupted",
       failed: turn?.status === "failed", question: "", choices: [], submit: false,

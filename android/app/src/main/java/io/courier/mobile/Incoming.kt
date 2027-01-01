@@ -24,11 +24,11 @@ internal fun readShare(context: Context, intent: Intent): Incoming {
     else listOfNotNull(intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM))
     val files = streams.ifEmpty {
         intent.clipData?.let { data ->
-            require(data.itemCount <= 8)
+            require(data.itemCount <= MAX_ATTACHMENTS)
             (0 until data.itemCount).mapNotNull { data.getItemAt(it).uri }
         }.orEmpty()
     }.distinct()
-    require(text.length <= 16000 && files.size <= 8 && (files.isNotEmpty() || text.isNotBlank()))
+    require(text.length <= 16000 && files.size <= MAX_ATTACHMENTS && (files.isNotEmpty() || text.isNotBlank()))
     for (uri in files) {
         require(uri.scheme == "content" && !uri.authority.isNullOrBlank())
         val provider = context.packageManager.resolveContentProvider(uri.authority!!, 0)
@@ -66,6 +66,7 @@ internal fun ImportShare(app: CourierApp, pc: Pc, turn: Turn, share: Incoming, d
     val uploading = share.id in app.importing
     var progress by remember { mutableStateOf("") }
     val pin = pc.endpoint.pin
+    val batch = remember(pin, share.id) { AttachmentBatch(pin, share.files) }
     val available = enabled && (share.files.isEmpty() || "files" in pc.features)
     Column(Modifier.fillMaxWidth().background(mint).padding(horizontal = 16.dp, vertical = 6.dp)) {
         Label(progress.ifBlank { "分享至 " + pc.endpoint.name + " · " + turn.title + "  附件 " + share.files.size })
@@ -76,26 +77,15 @@ internal fun ImportShare(app: CourierApp, pc: Pc, turn: Turn, share: Incoming, d
                 app.importing[share.id] = true
                 app.transferScope.launch {
                     try {
-                        val pieces = mutableListOf(share.text)
-                        for (uri in share.files) {
-                            val id = UUID.randomUUID().toString()
-                            try {
-                                val path = app.upload(pin, uri, id) { progress = it }
-                                val image = app.contentResolver.getType(uri)?.startsWith("image/") == true
-                                pieces.add((if (image) "请分析图片" else "请查看文件") + "「" + path + "」")
-                            } catch (e: Exception) {
-                                app.cancelFile(pin, id)
-                                throw e
-                            }
-                        }
+                        val attachments = app.uploadAttachments(batch) { progress = it }
                         if (pin !in app.pcs) return@launch
                         val prior = app.drafts[draftId]
-                        val result = (listOf(prior.text) + pieces).filter { it.isNotBlank() }.joinToString("\n")
-                        check(!prior.locked && result.length <= 16000)
+                        val result = checkNotNull(prior.appendAttachments(share.text, attachments))
                         check(app.drafts.persist(draftId, Draft(result, turn.revision, previousTurn = turn.turnId)))
                         if (app.incoming == share) app.incoming = null
                         if (share.files.isNotEmpty()) app.note("附件已加入原会话草稿。")
                     } catch (e: Exception) {
+                        progress = ""
                         currentCoroutineContext().ensureActive()
                         progress = "导入未完成，请检查文件权限、连接或草稿长度。"
                         app.note(progress)

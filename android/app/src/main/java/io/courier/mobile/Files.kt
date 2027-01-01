@@ -33,7 +33,7 @@ internal fun fileSizeLabel(bytes: Long) = when {
     else -> "%.1f MiB".format(bytes / 1048576.0)
 }
 
-internal suspend fun CourierApp.upload(pin: String, uri: Uri, id: String, progress: (String) -> Unit): String = transfer(pin,id,"上传文件") {
+internal suspend fun CourierApp.upload(pin: String, uri: Uri, id: String, label: String, progress: (String) -> Unit): String = transfer(pin,id,label) {
     val resume = "fileResume" in pcs[pin]?.features.orEmpty()
     val digest = MessageDigest.getInstance("SHA-256")
     withContext(Dispatchers.IO) {
@@ -116,26 +116,20 @@ fun FilePanel(app: CourierApp, pc: Pc, attach: Boolean, close: () -> Unit, inser
     var diff by remember { mutableStateOf<String?>(null) }
     var status by remember { mutableStateOf("") }
     var working by remember { mutableStateOf(false) }
+    var retry by remember(pin) { mutableStateOf<AttachmentBatch<Uri>?>(null) }
     val download = rememberDownload(app, pin)
     val channelBusy = "fileResume" !in pc.features && app.transfers.values.any { it.pin == pin }
     val onInsert by rememberUpdatedState(insert)
     val canAttach by rememberUpdatedState(attach)
-    fun run(transfer: Boolean = false, action: suspend (String) -> Unit) {
+    fun run(action: suspend (String) -> Unit) {
         if (working) return
         working = true
         status = "正在连接…"
-        (if (transfer) app.transferScope else scope).launch {
-            val id = UUID.randomUUID().toString()
+        scope.launch {
             try {
-                // Android may stop the activity while the system file picker is open.
-                // Wait for the original computer to reconnect before opening a destination.
-                if (transfer) withTimeout(30000) {
-                    snapshotFlow { app.pcs[pin] }.first { it?.online == true }
-                }
-                action(id)
+                action(UUID.randomUUID().toString())
                 status = ""
             } catch (e: Exception) {
-                if (transfer) app.cancelFile(pin, id)
                 currentCoroutineContext().ensureActive()
                 status = if (e is IllegalStateException) e.message.orEmpty() else "传输中断，请重试。"
             } finally { working = false }
@@ -155,12 +149,38 @@ fun FilePanel(app: CourierApp, pc: Pc, attach: Boolean, close: () -> Unit, inser
         total = if (page.isEmpty()) next else result.optInt("total", next)
         applied = query
     }
-    val pick = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null) run(true) { id ->
-            val image = withContext(Dispatchers.IO) { app.contentResolver.getType(uri)?.startsWith("image/") == true }
-            val path = app.upload(pin, uri, id) { status = it }
-            if (canAttach) onInsert((if (image) "请分析图片" else "请查看文件") + "「" + path + "」")
-            else app.note("已上传到电脑收件箱，请在原会话核对后引用。")
+    fun uploadSelection(batch: AttachmentBatch<Uri>) {
+        if (working || batch.pin != pin) return
+        working = true
+        retry = null
+        status = "正在连接…"
+        app.transferScope.launch {
+            try {
+                // Android can stop the activity while the system picker is open.
+                withTimeout(30_000) { snapshotFlow { app.pcs[pin] }.first { it?.online == true } }
+                // Transfers already shows this file's index, size and controls.
+                status = ""
+                val references = app.uploadAttachments(batch)
+                if (pin in app.pcs && canAttach) onInsert(references)
+                else app.note("已上传到电脑收件箱，请在原会话核对后引用。")
+            } catch (e: Exception) {
+                status = ""
+                currentCoroutineContext().ensureActive()
+                retry = batch
+                status = when (e) {
+                    is TimeoutCancellationException -> "连接超时，请重试。"
+                    is IllegalStateException -> e.message.orEmpty()
+                    else -> "上传中断，请检查文件权限和连接。"
+                }
+            } finally { working = false }
+        }
+    }
+    val pick = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { selection ->
+        val selected = selection.distinct()
+        when {
+            selected.isEmpty() -> Unit
+            selected.size > MAX_ATTACHMENTS -> status = "一次最多选择 $MAX_ATTACHMENTS 个附件，请重新选择。"
+            else -> uploadSelection(AttachmentBatch(pin, selected))
         }
     }
     LaunchedEffect(pin) { refresh() }
@@ -177,10 +197,16 @@ fun FilePanel(app: CourierApp, pc: Pc, attach: Boolean, close: () -> Unit, inser
             if (working) LinearProgressIndicator(Modifier.fillMaxWidth())
             if (status.isNotEmpty()) Label(status, if (working) pine else rust)
             if (diff == null) {
-                Button({ pick.launch(arrayOf("*/*")) }, Modifier.fillMaxWidth(), enabled = attach && !working && pc.online && !channelBusy) {
+                val canUpload = attach && !working && pc.online && !channelBusy
+                retry?.let { batch ->
+                    OutlinedButton({ uploadSelection(batch) }, Modifier.fillMaxWidth(), enabled = canUpload) {
+                        Text("重试上传 · 已完成 ${batch.completed}/${batch.size}")
+                    }
+                }
+                Button({ pick.launch(arrayOf("*/*")) }, Modifier.fillMaxWidth(), enabled = canUpload) {
                     Text("上传图片或文件到草稿")
                 }
-                Label("单个文件上限 128 MiB")
+                Label("可多选，最多 $MAX_ATTACHMENTS 个附件，每个不超过 128 MiB")
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text("电脑共享文件", Modifier.weight(1f), fontWeight = FontWeight.Bold)
                     RecentDownloadsButton(app, pin)

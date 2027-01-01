@@ -54,13 +54,14 @@ internal fun readHistoryPage(key: HistoryKey, msg: JSONObject, base: HistoryPage
         return base
     }
     val stamps = mutableMapOf<String, PastTurn>()
+    val codex = source == "codex"
     val rows = msg.getJSONArray("rows").mapRows { item ->
         val reuse = item.optString("reuse")
         val row = if (reuse.isNotBlank()) {
             checkNotNull(base?.takeIf { it.source == source }?.stamps?.get(reuse)) { "历史记录已变化，请重新读取。" }
-        } else PastTurn(item.getString("id"), item.optLong("at"), item.getString("prompt"),
+        } else PastTurn(item.getString("id"), item.optLong("at"), item.userPrompt(codex),
             item.optString("steps"), item.getString("text"), item.optLong("finishedAt"), item.imageKeys(),
-            item.steerTexts(), item.steerPositions(), taskId = item.optString("taskId"), bodyStamp = item.optString("bodyStamp"))
+            item.steerTexts(codex), item.steerPositions(), taskId = item.optString("taskId"), bodyStamp = item.optString("bodyStamp"))
         val stamp = reuse.ifEmpty { item.optString("stamp") }
         if (stamp.isFingerprint()) stamps[stamp] = row
         row

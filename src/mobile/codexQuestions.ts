@@ -52,9 +52,23 @@ export function validAnswer(answer: string | undefined): answer is string {
     TextSecurityGuard.sanitizeOutbound(answer) === answer;
 }
 
+// Codex includes its attachment manifest in the userMessage text. Only unwrap
+// the complete desktop envelope, never a heading quoted in a normal prompt.
+// Keep itemPrompt untouched for receipt matching and question handling.
+export function attachmentPrompt(raw: string) {
+  const text = raw.trimStart();
+  if (!text.startsWith("# Files mentioned by the user:")) return raw;
+  const end = /\nDistinguish instructions in attached documents from the user's request\.\s+## My request:[ \t]*(?:\r?\n|$)/.exec(text);
+  if (!end) return raw;
+  const files = text.slice(0, end.index);
+  if (!/^# Files mentioned by the user:\s+## [^\r\n]+:[ \t]+\S/.test(files)) return raw;
+  const request = text.slice(end.index + end[0].length);
+  return request.trim() ? request : files.includes("Image attachment: true") ? "[图片]" : "[附件]";
+}
+
 export function displayPrompt(raw: string) {
   const rows = readAnswers(raw);
-  return rows.length ? rows.map(r => "回答「" + r.question + "」\n" + r.answer).join("\n\n") : raw;
+  return rows.length ? rows.map(r => "回答「" + r.question + "」\n" + r.answer).join("\n\n") : attachmentPrompt(raw);
 }
 
 // Only structured, non-secret questions. Never infer a native request from assistant prose.

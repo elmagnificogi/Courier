@@ -16,7 +16,27 @@ internal fun showNotice(text: String, inConversation: Boolean = false) =
         !(inConversation && text in intermediateAnswerNotices)
 
 internal fun String.isFingerprint() = matches(Regex("[0-9a-f]{64}"))
-internal fun JSONObject.steerTexts() = optJSONArray("steers")?.let { a -> List(a.length()) { a.getString(it) } }.orEmpty()
+// Offline snapshots and older PCs can still supply Codex's file manifest.
+// Apply the same rule as attachmentPrompt on the PC only to native user text.
+private val codexFiles = Regex("""^# Files mentioned by the user:\s+## [^\r\n]+:[ \t]+\S""")
+private val codexRequest = Regex("""\nDistinguish instructions in attached documents from the user's request\.\s+## My request:[ \t]*(?:\r?\n|$)""")
+internal fun String.withoutCodexFiles(): String {
+    val text = trimStart()
+    if (!text.startsWith("# Files mentioned by the user:")) return this
+    val end = codexRequest.find(text) ?: return this
+    val files = text.substring(0, end.range.first)
+    if (!codexFiles.containsMatchIn(files)) return this
+    return text.substring(end.range.last + 1).ifBlank {
+        if ("Image attachment: true" in files) "[图片]" else "[附件]"
+    }
+}
+
+internal fun JSONObject.userPrompt(codex: Boolean) =
+    getString("prompt").let { if (codex) it.withoutCodexFiles() else it }
+
+internal fun JSONObject.steerTexts(codex: Boolean = false) = optJSONArray("steers")?.let { a ->
+    List(a.length()) { i -> a.getString(i).let { if (codex) it.withoutCodexFiles() else it } }
+}.orEmpty()
 internal fun JSONObject.steerPositions() = optJSONArray("steerOffsets")?.let { a ->
     List(a.length()) { a.optInt(it, 0).coerceAtLeast(0) }
 }.orEmpty()
@@ -173,10 +193,11 @@ data class Turn(val target: String, val title: String, val session: String, val 
         (selected.isNotEmpty() || customAnswered.isNotEmpty())
     companion object {
         fun read(o: JSONObject): Turn {
+            val codex = o.getString("target").startsWith("codex:")
             // A notice may have no question at all. Never import controls or tool details from this frame.
             Approval.read(o)?.let { approval ->
                 return Turn(o.getString("target"), o.getString("title"), o.getString("session"), o.getString("revision"),
-                    o.getString("prompt"), approval.progress(o).orEmpty(), o.optBoolean("busy"), false, approval.notice, emptyList(), false,
+                    o.userPrompt(codex), approval.progress(o).orEmpty(), o.optBoolean("busy"), false, approval.notice, emptyList(), false,
                     readOnly = o.optBoolean("readOnly"), minimized = o.optBoolean("minimized"), turnId = o.optString("turnId"),
                     startedAt = o.optLong("startedAt"), finishedAt = o.optLong("finishedAt"),
                     projectKey = o.optString("projectKey"), state = o.optString("state"), workspace = o.optString("workspace"),
@@ -189,14 +210,14 @@ data class Turn(val target: String, val title: String, val session: String, val 
                 List(a.length()) { a.optInt(it) }.filter { it in 1..50 }.distinct()
             }.orEmpty()
             return Turn(o.getString("target"), o.getString("title"), o.getString("session"), o.getString("revision"),
-                o.getString("prompt"), o.getString("text"), o.getBoolean("busy"), o.getBoolean("stop"),
+                o.userPrompt(codex), o.getString("text"), o.getBoolean("busy"), o.getBoolean("stop"),
                 o.getString("question"), List(choices.length()) { choices.getString(it) }, o.getBoolean("submit"),
                 o.optBoolean("asyncQuestion"), serviceNotice(o.optString("questionHint")), o.optBoolean("questionHidden"),
                 o.optBoolean("freeform"), o.optJSONArray("selected")?.let { a -> List(a.length()) { a.getInt(it) } }.orEmpty(),
                 o.optBoolean("readOnly"), o.optBoolean("minimized"), o.optString("turnId"),
                 o.optLong("startedAt"), o.optLong("finishedAt"), o.optString("projectKey"), o.optString("state"), o.optString("workspace"), o.imageKeys(),
                 canSteer = if (o.has("canSteer")) o.optBoolean("canSteer") else null,
-                steers = o.steerTexts(), steerOffsets = o.steerPositions(), finalStart = o.optInt("finalStart", -1),
+                steers = o.steerTexts(codex), steerOffsets = o.steerPositions(), finalStart = o.optInt("finalStart", -1),
                 freeformGroups = groups("freeformGroups"), customAnswered = groups("customAnswered"),
                 freeformGroup = o.optInt("freeformGroup").takeIf { it in 1..50 }, tabKey = o.optString("tabKey"), pickerKey = o.optString("pickerKey"),
                 agentPhase = o.optString("agentPhase"), agentQueue = AgentQueue.read(o), agentQueueUnknown = AgentQueue.unknown(o))

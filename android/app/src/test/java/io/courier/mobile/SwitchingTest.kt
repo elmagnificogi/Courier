@@ -24,6 +24,50 @@ class SwitchingTest {
     private fun ack(request: JSONObject) = obj("type" to "switchResult", "target" to target,
         "id" to request.getString("id"), "session" to "b")
 
+    @Test fun workbenchRechecksRejectedAgentSwitchWithoutReplayingIt() = runBlocking {
+        val cursor = "cursor:uia-agents"
+        val origin = pc(turn.copy(target = cursor), true).copy(features = setOf("sessionLookup", "switchAck"),
+            tasks = listOf(Task("old", cursor, "b", "同名", "拉取、更新，重启", "已完成", "done", 10)))
+        val destination = Destination(origin.endpoint.pin, cursor, "b", "old")
+        for (session in listOf("b", "other")) {
+            val states = MutableStateFlow<Pc?>(origin)
+            var sends = 0
+            var reads = 0
+            val result = runCatching {
+                destination.awaitSession(origin, states, false, refresh = {
+                    reads++
+                    states.value = pc(turn.copy(target = cursor, session = session, revision = "r2"), true)
+                }, load = { error("direct lookup") }, switch = {
+                    assertEquals("b", it.getString("key"))
+                    sends++
+                    error("Cursor 窗口、会话或提问已变化，请核对后再操作。")
+                }, refreshMs = 50)
+            }
+            assertEquals(session == "b", result.isSuccess)
+            assertEquals(1, sends)
+            assertEquals(1, reads)
+        }
+    }
+
+    @Test fun workbenchWaitsForExactViewAndDoesNotResendAfterRotationOrReconnect() = runBlocking {
+        val origin = a.copy(features = setOf("sessionLookup", "switchAck"))
+        val d = Destination(origin.endpoint.pin, target, "b")
+        val states = MutableStateFlow<Pc?>(origin)
+        var sends = 0
+        suspend fun open(sent: Boolean) = d.awaitSession(origin, states, sent, refresh = { error("refresh") },
+            load = { error("lookup") }, switch = { sends++ }, timeoutMs = 500)
+        val first = async(start = CoroutineStart.UNDISPATCHED) { open(false) }
+        assertEquals(1, sends)
+        assertFalse(first.isCompleted)
+        first.cancel()
+        val restored = async(start = CoroutineStart.UNDISPATCHED) { open(true) }
+        states.value = b
+        restored.await()
+        states.value = b.copy(lastOnline = 12)
+        assertTrue(runCatching { open(false) }.isFailure)
+        assertEquals(1, sends)
+    }
+
     @Test fun liveViewWinsOverOldListEvenWhenTheListArrivesLater() {
         for (t in listOf(target, "cursor:uia-agents", "cursor:debug")) {
             val state = pc(turn.copy(target=t,session="b"), t.endsWith("agents")).copy(features=emptySet())
